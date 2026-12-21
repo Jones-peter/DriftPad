@@ -1,31 +1,29 @@
 ---
 title: Pairing & Trust Model
-description: How Driftpad pairs devices with SPAKE2 and pins Ed25519 keys over TLS 1.3.
+description: How Driftpad connects devices by 9-digit connection number over TLS 1.3 and pins Ed25519 keys.
 ---
 
 Driftpad encrypts every packet between computers by default. There are no user accounts, no cloud relay servers, and no unencrypted fallback mode.
 
-## Device Identity
+## Device Identity & Connection Number
 
-On first launch, each computer generates a long-term Ed25519 X.509 certificate stored in its local user data directory and derives:
+On first launch, each computer generates a local Ed25519 X.509 certificate stored in its user data directory and derives:
 
 - A 256-bit **BLAKE3 certificate fingerprint** used for mutual TLS pinning.
-- A permanent **9-digit Connection Number** displayed on the Home screen and status bar.
+- A permanent **9-digit Connection number** (for example `134 418 255`) advertised on the local network via mDNS (`_driftpad._udp.local.`).
 
-## One-Time 6-Digit SPAKE2 Pairing
+## Direct LAN Connection Flow
 
-1. Clicking **Generate 6-digit code** opens a single-use pairing window that expires in **60 seconds** and locks out after **3 failed attempts**.
-2. Both peers perform a **TLS 1.3** handshake over QUIC (`quinn` + `rustls` + `ring`) and export channel-binding keying material (**RFC 9266**).
-3. Both peers run **SPAKE2 (`Ed25519Group`)** bound to the TLS channel exporter and both certificate fingerprints, preventing active man-in-the-middle attacks.
-4. Once confirmation tags match, each device pins the remote certificate's BLAKE3 fingerprint in `trusted_peers.json`.
+1. On the server computer (the one with your mouse), enter the target computer's 9-digit Connection number and click **Connect**.
+2. Driftpad resolves the target computer's local LAN address automatically via mDNS (with an optional Manual IP fallback if multicast is blocked).
+3. Both peers establish a **QUIC + TLS 1.3** connection (`quinn` + `rustls` + `ring`) and run **SPAKE2 (`Ed25519Group`)** bound to the TLS 1.3 channel exporter (**RFC 9266**) using the target computer's 9-digit Connection number.
+4. Once key confirmation succeeds, both computers pin each other's BLAKE3 certificate fingerprints in `trusted_peers.json`.
 
 ## Revoking a Device
 
-Revoke any paired computer immediately from the **Home** screen (**Previously Connected Systems -> Revoke**) or from the command line:
+Revoke any paired computer from the **Home** screen (**Previously connected systems -> Revoke**) or from the CLI:
 
 ```bash
 driftpad peers
 driftpad revoke <peer-id-hex>
 ```
-
-Revoked or unknown certificates are rejected during the TLS 1.3 handshake before any input, clipboard, or file stream is opened.

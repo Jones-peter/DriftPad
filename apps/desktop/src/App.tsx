@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { DriftpadLogo } from "./components/DriftpadLogo";
 import {
-  connectToPeer,
+  connectByConnectionNumber,
   createFallbackSnapshot,
   exportAuditLogJson,
   exportRedactedDiagnostics,
+  fetchDiscoveredLanPeers,
   fetchUiSnapshot,
   panicRelease,
   persistUiConfig,
-  requestPairingCode,
   revokePeer,
   type DaemonPersistentConfig,
+  type DiscoveredLanPeer,
   type UiSnapshotData,
 } from "./daemonClient";
 import {
@@ -98,7 +99,7 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     id: "lan_discovery_enabled",
     category: "network",
     title: "LAN mDNS discovery",
-    description: "Advertise this computer on your local network for one-click pairing.",
+    description: "Advertise this computer's connection number on your local network.",
   },
   {
     id: "auto_reconnect",
@@ -121,44 +122,36 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
   {
     id: "cursor_ripple",
     category: "appearance",
-    title: "Cursor 'find me' ripple",
+    title: "Cursor crossing indicator",
     description: "Briefly highlight the cursor when crossing onto another computer.",
   },
   {
     id: "diagnostics_export",
     category: "diagnostics",
-    title: "One-click diagnostics export",
+    title: "Export diagnostics",
     description: "Export OS capabilities, layout geometry, and link settings with zero private data.",
   },
   {
     id: "audit_export",
     category: "security",
-    title: "Local audit log export (JSON)",
-    description: "Export tamper-evident BLAKE3-chained pairing, connection, and transfer metadata.",
+    title: "Export audit log (JSON)",
+    description: "Export BLAKE3-chained pairing, connection, and file transfer metadata.",
   },
 ];
-
-function deriveDefaultRemotePlaceholder(localLan: string): string {
-  const parts = localLan.split(":");
-  const ip = parts[0] ?? "192.168.1.42";
-  const port = parts[1] ?? "24800";
-  const octets = ip.split(".");
-  if (octets.length === 4) {
-    return `${octets[0]}.${octets[1]}.${octets[2]}.:${port}`;
-  }
-  return `192.168.1.42:${port}`;
-}
 
 export function App() {
   const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(() => createFallbackSnapshot());
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("home");
-  const [pairingCode, setPairingCode] = useState<string | null>(null);
-  const [peerAddress, setPeerAddress] = useState("");
-  const [peerCodeInput, setPeerCodeInput] = useState("");
-  const [pairNotice, setPairNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
+  const [remoteNumberInput, setRemoteNumberInput] = useState("");
+  const [manualIpInput, setManualIpInput] = useState("");
+  const [connectNotice, setConnectNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(
+    null,
+  );
   const [connecting, setConnecting] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [identifyScreenNum, setIdentifyScreenNum] = useState<number | null>(null);
   const [dragState, setDragState] = useState<{
     key: string;
     startClientX: number;
@@ -171,28 +164,31 @@ export function App() {
   const [settingsQuery, setSettingsQuery] = useState("");
   const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
-  const [transferTarget, setTransferTarget] = useState("Laptop (unpaired preview)");
+  const [transferTarget, setTransferTarget] = useState("Screen 2");
 
   useEffect(() => {
     let active = true;
     const minDelay = new Promise((resolve) => window.setTimeout(resolve, 350));
-    void Promise.all([fetchUiSnapshot(), minDelay]).then(([loaded]) => {
-      if (!active) return;
-      setSnapshot(loaded);
-      if (loaded.active_pairing_code) {
-        setPairingCode(loaded.active_pairing_code);
-      }
-      setIsLoading(false);
-    });
+    void Promise.all([fetchUiSnapshot(), fetchDiscoveredLanPeers(), minDelay]).then(
+      ([loaded, nearby]) => {
+        if (!active) return;
+        setSnapshot(loaded);
+        setDiscoveredPeers(nearby);
+        setIsLoading(false);
+      },
+    );
+
+    const pollId = window.setInterval(() => {
+      void fetchDiscoveredLanPeers().then((nearby) => {
+        if (active) setDiscoveredPeers(nearby);
+      });
+    }, 2500);
+
     return () => {
       active = false;
+      window.clearInterval(pollId);
     };
   }, []);
-
-  const theme = snapshot.config.settings.theme;
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
 
   useEffect(() => {
     if (!previewCursor) return;
@@ -208,6 +204,11 @@ export function App() {
     }
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+  };
+
+  const triggerIdentify = () => {
+    setIdentifyScreenNum(1);
+    window.setTimeout(() => setIdentifyScreenNum(null), 3500);
   };
 
   const updateConfig = (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => {
@@ -281,46 +282,24 @@ export function App() {
     }));
   };
 
-  const handleGenerateCode = async () => {
-    setPairNotice(null);
-    try {
-      const code = await requestPairingCode(60);
-      setPairingCode(code);
-      setPairNotice({
-        kind: "ok",
-        text: `Pairing window open for 60s. On the other computer, enter ${snapshot.local_lan_address} and code ${code.slice(0, 3)} ${code.slice(3)}.`,
-      });
-    } catch (err) {
-      setPairNotice({
-        kind: "warn",
-        text: err instanceof Error ? err.message : "Could not generate pairing code.",
-      });
-    }
-  };
-
-  const handlePairConnect = async () => {
-    const trimmedAddr = peerAddress.trim();
-    const trimmedCode = peerCodeInput.replace(/\s+/g, "");
-    if (!trimmedAddr.includes(":")) {
-      setPairNotice({ kind: "warn", text: t("error.invalidAddress") });
-      return;
-    }
-    if (!/^\d{6}$/.test(trimmedCode)) {
-      setPairNotice({ kind: "warn", text: t("error.invalidCode") });
+  const handleConnect = async (overrideNumber?: string, overrideIp?: string) => {
+    const rawNum = (overrideNumber ?? remoteNumberInput).trim();
+    const digits = rawNum.replace(/\D/g, "");
+    if (digits.length !== 9) {
+      setConnectNotice({ kind: "warn", text: t("error.invalidNumber") });
       return;
     }
     setConnecting(true);
-    setPairNotice(null);
+    setConnectNotice(null);
     try {
-      const message = await connectToPeer(trimmedAddr, trimmedCode);
-      setPairNotice({ kind: "ok", text: message });
-      setPeerCodeInput("");
-      const refreshed = await fetchUiSnapshot();
-      setSnapshot(refreshed);
+      const msg = await connectByConnectionNumber(rawNum, overrideIp ?? manualIpInput);
+      setConnectNotice({ kind: "ok", text: msg });
+      setRemoteNumberInput("");
+      setSnapshot(await fetchUiSnapshot());
     } catch (err) {
-      setPairNotice({
+      setConnectNotice({
         kind: "warn",
-        text: err instanceof Error ? err.message : "Pairing failed.",
+        text: err instanceof Error ? err.message : "Connection failed.",
       });
     } finally {
       setConnecting(false);
@@ -330,7 +309,7 @@ export function App() {
   if (isLoading) {
     return (
       <div className="dp-splash" role="status" aria-live="polite">
-        <DriftpadLogo size={54} />
+        <DriftpadLogo size={52} />
         <h1 className="dp-splash-title">{t("loading.title")}</h1>
         <p className="dp-splash-status">{t("loading.status")}</p>
         <div className="dp-splash-bar" aria-hidden="true" />
@@ -365,35 +344,12 @@ export function App() {
         </div>
 
         <div className="dp-controls">
-          <select
-            className="dp-select"
-            aria-label="Computer role"
-            value={snapshot.config.role}
-            onChange={(e) =>
-              updateConfig((cfg) => ({
-                ...cfg,
-                role: e.target.value === "client" ? "client" : "server",
-              }))
-            }
-          >
-            <option value="server">{t("role.server.title")}</option>
-            <option value="client">{t("role.client.title")}</option>
-          </select>
-
           <button
             type="button"
             className="dp-button dp-button--sm"
-            onClick={() =>
-              updateConfig((cfg) => ({
-                ...cfg,
-                settings: {
-                  ...cfg.settings,
-                  theme: cfg.settings.theme === "dark" ? "light" : "dark",
-                },
-              }))
-            }
+            onClick={triggerIdentify}
           >
-            {theme === "dark" ? t("theme.toggle.toLight") : t("theme.toggle.toDark")}
+            {t("action.identify")}
           </button>
 
           <button
@@ -411,13 +367,13 @@ export function App() {
           <main className="dp-page">
             {snapshot.quic_error && (
               <div className="dp-notice dp-notice--warn" style={{ marginBottom: "1rem" }}>
-                <strong>Network listener warning:</strong> {snapshot.quic_error}
+                <strong>Listener error:</strong> {snapshot.quic_error}
               </div>
             )}
 
-            <section className="dp-home-split" aria-label="Connection workspace">
-              <div className="dp-home-pane">
-                <span className="dp-label">{t("home.thisComputer")}</span>
+            <section className="dp-home-grid" aria-label="Connection workspace">
+              <div className="dp-home-col">
+                <span className="dp-section-label">{t("home.thisComputer")}</span>
 
                 <div>
                   <div className="dp-setting-desc">{t("home.connectionNumber")}</div>
@@ -433,8 +389,10 @@ export function App() {
                   </div>
                 </div>
 
-                <div className="dp-kv-row">
-                  <span>{t("home.lanAddress")}</span>
+                <p className="dp-setting-desc">{t("home.thisComputerHint")}</p>
+
+                <div className="dp-inline-meta">
+                  <span className="dp-setting-desc">{t("home.lanAddress")}</span>
                   <div className="dp-controls">
                     <span className="dp-mono">{snapshot.local_lan_address}</span>
                     <button
@@ -446,77 +404,82 @@ export function App() {
                     </button>
                   </div>
                 </div>
-
-                <div className="dp-pairing-strip">
-                  <div>
-                    <div className="dp-label">{t("home.pairingCode")}</div>
-                    {pairingCode ? (
-                      <div className="dp-pairing-digits">
-                        {pairingCode.slice(0, 3)} {pairingCode.slice(3)}
-                      </div>
-                    ) : (
-                      <p className="dp-setting-desc">{t("onboarding.pair.expires")}</p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="dp-button"
-                    onClick={() => void handleGenerateCode()}
-                  >
-                    {t("action.generateCode")}
-                  </button>
-                </div>
               </div>
 
-              <div className="dp-home-pane">
-                <span className="dp-label">{t("home.connectRemote")}</span>
+              <div className="dp-home-col">
+                <span className="dp-section-label">{t("home.connectRemote")}</span>
                 <p className="dp-setting-desc">{t("home.connectHint")}</p>
 
                 <div className="dp-field-stack">
-                  <label className="dp-label" htmlFor="remote-lan-input">
-                    {t("onboarding.pair.addressLabel")}
-                  </label>
-                  <input
-                    id="remote-lan-input"
-                    className="dp-input dp-mono"
-                    value={peerAddress}
-                    onChange={(e) => setPeerAddress(e.target.value)}
-                    placeholder={deriveDefaultRemotePlaceholder(snapshot.local_lan_address)}
-                  />
-                </div>
-
-                <div className="dp-field-stack">
-                  <label className="dp-label" htmlFor="remote-code-input">
-                    {t("onboarding.pair.codeLabel")}
+                  <label className="dp-section-label" htmlFor="remote-conn-number">
+                    {t("home.remoteNumberLabel")}
                   </label>
                   <div className="dp-field-row">
                     <input
-                      id="remote-code-input"
+                      id="remote-conn-number"
                       className="dp-input dp-mono"
-                      maxLength={7}
-                      value={peerCodeInput}
-                      onChange={(e) => setPeerCodeInput(e.target.value)}
-                      placeholder="482 915"
+                      maxLength={11}
+                      value={remoteNumberInput}
+                      onChange={(e) => setRemoteNumberInput(e.target.value)}
+                      placeholder="482 194 703"
                     />
                     <button
                       type="button"
                       className="dp-button dp-button--primary"
                       disabled={connecting}
-                      onClick={() => void handlePairConnect()}
+                      onClick={() => void handleConnect()}
                     >
-                      {connecting ? "Connecting..." : t("action.connectPair")}
+                      {connecting ? "Connecting..." : t("action.connect")}
                     </button>
                   </div>
                 </div>
 
-                {pairNotice && (
+                {discoveredPeers.length > 0 && (
+                  <div className="dp-nearby-list">
+                    <span className="dp-section-label">{t("home.nearbyLan")}</span>
+                    {discoveredPeers.map((peer) => (
+                      <div key={peer.connection_digits} className="dp-nearby-row">
+                        <span>
+                          <strong>{peer.display_name}</strong>{" "}
+                          <span className="dp-mono">{peer.connection_number}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="dp-button dp-button--sm"
+                          onClick={() => {
+                            setRemoteNumberInput(peer.connection_number);
+                            void handleConnect(peer.connection_number, peer.lan_address);
+                          }}
+                        >
+                          {t("action.connect")}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <details className="dp-details">
+                  <summary>{t("home.manualIpSummary")}</summary>
+                  <div className="dp-field-stack" style={{ marginTop: "0.5rem" }}>
+                    <label htmlFor="manual-ip-input">{t("home.manualIpLabel")}</label>
+                    <input
+                      id="manual-ip-input"
+                      className="dp-input dp-mono"
+                      value={manualIpInput}
+                      onChange={(e) => setManualIpInput(e.target.value)}
+                      placeholder="192.168.1.42:24800"
+                    />
+                  </div>
+                </details>
+
+                {connectNotice && (
                   <div
                     className={`dp-notice ${
-                      pairNotice.kind === "ok" ? "dp-notice--ok" : "dp-notice--warn"
+                      connectNotice.kind === "ok" ? "dp-notice--ok" : "dp-notice--warn"
                     }`}
                     role="status"
                   >
-                    {pairNotice.text}
+                    {connectNotice.text}
                   </div>
                 )}
               </div>
@@ -528,7 +491,7 @@ export function App() {
                   {t("home.recentSystems")}
                 </h2>
                 <span className="dp-setting-desc">
-                  {activePeers.length} active · {snapshot.peers.length} total
+                  Screen 1 (this computer) + {activePeers.length} connected
                 </span>
               </div>
 
@@ -538,6 +501,7 @@ export function App() {
                 <table className="dp-table">
                   <thead>
                     <tr>
+                      <th>Screen</th>
                       <th>Computer</th>
                       <th>{t("devices.fingerprint")}</th>
                       <th>Status</th>
@@ -545,14 +509,17 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {snapshot.peers.map((peer) => (
+                    {snapshot.peers.map((peer, idx) => (
                       <tr key={peer.peer_id_hex}>
+                        <td>
+                          <span className="dp-screen-num">{idx + 2}</span>
+                        </td>
                         <td>
                           <strong>{peer.display_name}</strong>
                         </td>
                         <td className="dp-mono">{peer.peer_id_hex.slice(0, 12)}</td>
                         <td>
-                          <span className={`dp-badge ${peer.revoked ? "" : "dp-badge--ok"}`}>
+                          <span className={`dp-tag ${peer.revoked ? "" : "dp-tag--ok"}`}>
                             {peer.revoked ? t("devices.status.revoked") : t("devices.status.pinned")}
                           </span>
                         </td>
@@ -597,7 +564,7 @@ export function App() {
               aria-label={t("desk.ariaLabel")}
               onPointerUp={() => setDragState(null)}
             >
-              {monitors.map((mon) => {
+              {monitors.map((mon, idx) => {
                 const { widthDip, heightDip } = computeDipDimensions(
                   mon.phys_width,
                   mon.phys_height,
@@ -612,8 +579,8 @@ export function App() {
                     style={{
                       left: `${CANVAS_ORIGIN_X + mon.desk_x_dip * CANVAS_SCALE}px`,
                       top: `${CANVAS_ORIGIN_Y + mon.desk_y_dip * CANVAS_SCALE}px`,
-                      width: `${Math.max(120, widthDip * CANVAS_SCALE)}px`,
-                      height: `${Math.max(76, heightDip * CANVAS_SCALE)}px`,
+                      width: `${Math.max(128, widthDip * CANVAS_SCALE)}px`,
+                      height: `${Math.max(82, heightDip * CANVAS_SCALE)}px`,
                     }}
                     onPointerDown={(e) => handleMonitorPointerDown(mon, e)}
                     onPointerMove={handleMonitorPointerMove}
@@ -621,11 +588,8 @@ export function App() {
                     onKeyDown={(e) => handleMonitorKeyDown(mon, e)}
                   >
                     <div className="dp-monitor-head">
+                      <span className="dp-screen-num">{idx + 1}</span>
                       <span>{mon.machine_name}</span>
-                      <span
-                        className={`dp-dot ${mon.online ? "" : "dp-dot--warn"}`}
-                        aria-hidden="true"
-                      />
                     </div>
                     <div className="dp-monitor-sub dp-mono">
                       {mon.phys_width}x{mon.phys_height} · {mon.scale_percent}%
@@ -677,6 +641,13 @@ export function App() {
                 <button
                   type="button"
                   className="dp-button dp-button--sm"
+                  onClick={triggerIdentify}
+                >
+                  {t("action.identify")}
+                </button>
+                <button
+                  type="button"
+                  className="dp-button dp-button--sm"
                   onClick={() => setPreviewCursor((v) => !v)}
                 >
                   {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
@@ -702,10 +673,10 @@ export function App() {
                     value={transferTarget}
                     onChange={(e) => setTransferTarget(e.target.value)}
                   >
-                    <option value="Laptop (unpaired preview)">Laptop (unpaired preview)</option>
-                    {activePeers.map((p) => (
+                    <option value="Screen 2">Screen 2</option>
+                    {activePeers.map((p, idx) => (
                       <option key={p.peer_id_hex} value={p.display_name}>
-                        {p.display_name}
+                        Screen {idx + 2} · {p.display_name}
                       </option>
                     ))}
                   </select>
@@ -788,34 +759,36 @@ export function App() {
           <main className="dp-page">
             <h2 className="dp-page-title">{t("settings.title")}</h2>
 
-            <section className="dp-setting-row" aria-label={t("settings.networkSummary")}>
-              <div className="dp-setting-meta">
-                <span className="dp-setting-cat">{t("settings.networkSummary")}</span>
-                <strong>
-                  {t("home.lanAddress")}:{" "}
-                  <span className="dp-mono">{snapshot.local_lan_address}</span>
-                </strong>
-                <span className="dp-setting-desc">
-                  {t("home.connectionNumber")}:{" "}
-                  <span className="dp-mono">{snapshot.connection_number}</span> · UDP Port{" "}
-                  <span className="dp-mono">{snapshot.config.settings.listen_port}</span> ·{" "}
-                  {snapshot.quic_listening ? t("status.listening") : t("status.offline")}
-                </span>
+            <div className="dp-setting-list" style={{ marginBottom: "1rem" }}>
+              <div className="dp-setting-row">
+                <div className="dp-setting-meta">
+                  <span className="dp-setting-cat">{t("settings.networkSummary")}</span>
+                  <strong>
+                    {t("home.lanAddress")}:{" "}
+                    <span className="dp-mono">{snapshot.local_lan_address}</span>
+                  </strong>
+                  <span className="dp-setting-desc">
+                    {t("home.connectionNumber")}:{" "}
+                    <span className="dp-mono">{snapshot.connection_number}</span> · UDP{" "}
+                    <span className="dp-mono">{snapshot.config.settings.listen_port}</span> ·{" "}
+                    {snapshot.quic_listening ? t("status.listening") : t("status.offline")}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="dp-button dp-button--sm"
+                  onClick={() => copyText("settings-lan", snapshot.local_lan_address)}
+                >
+                  {copiedKey === "settings-lan" ? t("action.copied") : t("action.copy")}
+                </button>
               </div>
-              <button
-                type="button"
-                className="dp-button dp-button--sm"
-                onClick={() => copyText("settings-lan", snapshot.local_lan_address)}
-              >
-                {copiedKey === "settings-lan" ? t("action.copied") : t("action.copy")}
-              </button>
-            </section>
+            </div>
 
             {snapshot.locked_settings.length > 0 && (
               <div
                 className="dp-notice dp-notice--warn"
                 role="status"
-                style={{ marginBottom: "0.75rem" }}
+                style={{ marginBottom: "1rem" }}
               >
                 <strong>{t("settings.policyBanner")}</strong>{" "}
                 <span className="dp-mono">({snapshot.policy_source})</span> —{" "}
@@ -835,7 +808,7 @@ export function App() {
             {filteredSettings.length === 0 ? (
               <p className="dp-setting-desc">{t("settings.emptySearch")}</p>
             ) : (
-              <div>
+              <div className="dp-setting-list">
                 {filteredSettings.map((item) => {
                   const locked = isSettingLocked(item.id, snapshot.locked_settings);
                   return (
@@ -845,7 +818,7 @@ export function App() {
                         <strong>
                           {item.title}
                           {locked && (
-                            <span className="dp-badge dp-badge--lock">
+                            <span className="dp-tag dp-tag--lock">
                               {t("settings.lockedBadge")}
                             </span>
                           )}
@@ -1018,6 +991,18 @@ export function App() {
         )}
       </div>
 
+      {identifyScreenNum !== null && (
+        <div
+          className="dp-identify-toast"
+          role="status"
+          aria-live="assertive"
+          aria-label={`Screen ${identifyScreenNum}`}
+        >
+          <span className="dp-identify-digit">{identifyScreenNum}</span>
+          <span className="dp-identify-label">{snapshot.config.machine_name}</span>
+        </div>
+      )}
+
       <footer className="dp-statusbar" role="contentinfo" aria-label="Application status bar">
         <div className="dp-status-group">
           <span className="dp-status-item">
@@ -1038,7 +1023,11 @@ export function App() {
         </div>
 
         <div className="dp-status-group">
-          <span className="dp-status-item">{activePeers.length} paired</span>
+          <span className="dp-status-item">
+            {activePeers.length > 0
+              ? `Screen 1 (Server) · ${activePeers.length} connected`
+              : "Ready on LAN"}
+          </span>
           <span className="dp-sep" aria-hidden="true" />
           <span className="dp-status-item dp-mono">{snapshot.config.settings.panic_hotkey}</span>
           <span className="dp-sep" aria-hidden="true" />

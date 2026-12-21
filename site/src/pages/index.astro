@@ -2,9 +2,9 @@
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/jetbrains-mono";
 
-const title = "Driftpad — Your computers, one desk.";
+const title = "Driftpad — One mouse and keyboard across your desk";
 const description =
-  "Open-source software KVM for Windows, macOS, and Linux. One mouse and keyboard across computers, encrypted on your local network by default, with resumable file transfer.";
+  "Open-source software KVM for Windows, macOS, and Linux. Connect computers on your local network by 9-digit connection number with TLS 1.3 encryption and resumable file transfer.";
 const rawBase = import.meta.env.BASE_URL || "/";
 const baseUrl = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 const releaseUrl = "https://github.com/Jones-peter/DriftPad/releases/tag/continuous";
@@ -22,14 +22,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <style>
       :root {
         --bg: #ffffff;
-        --bg-alt: #f5f5f7;
-        --ink: #1d1d1f;
-        --ink-muted: #6e6e73;
-        --hairline: #e2e4ea;
-        --blue: #3b6cff;
-        --blue-dark: #2854db;
-        --green: #1f9d6b;
-        --amber: #c98300;
+        --bg-alt: #f6f7f9;
+        --ink: #141821;
+        --muted: #4a5262;
+        --border: #d8dde6;
+        --blue: #2558e8;
+        --blue-hover: #1d47c2;
+        --green: #178257;
         --font-ui: "Instrument Sans Variable", "Instrument Sans", -apple-system, BlinkMacSystemFont,
           "Segoe UI", sans-serif;
         --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular,
@@ -51,7 +50,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         background-color: var(--bg);
         color: var(--ink);
         font-family: var(--font-ui);
-        line-height: 1.55;
+        line-height: 1.6;
         -webkit-font-smoothing: antialiased;
       }
 
@@ -59,15 +58,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         color: inherit;
       }
 
-      /* Apple-style Frosted Sticky Nav */
+      /* Solid, crisp top bar — zero glassmorphism */
       .nav-wrap {
         position: sticky;
         top: 0;
-        z-index: 50;
-        background-color: rgba(255, 255, 255, 0.84);
-        backdrop-filter: saturate(180%) blur(18px);
-        -webkit-backdrop-filter: saturate(180%) blur(18px);
-        border-bottom: 1px solid var(--hairline);
+        z-index: 40;
+        background-color: var(--bg);
+        border-bottom: 1px solid var(--border);
       }
 
       .nav {
@@ -87,42 +84,41 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         gap: 0.55rem;
         text-decoration: none;
         font-weight: 700;
-        font-size: 1rem;
+        font-size: 0.98rem;
         letter-spacing: -0.02em;
       }
 
       .nav-links {
         display: flex;
         align-items: center;
-        gap: 1.6rem;
+        gap: 1.5rem;
         font-size: 0.88rem;
-        color: var(--ink-muted);
+        color: var(--muted);
       }
 
       .nav-links a {
         text-decoration: none;
-        transition: color 0.15s ease;
       }
 
       .nav-links a:hover {
         color: var(--ink);
       }
 
+      /* Buttons — crisp 4px radius */
       .btn {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 0.45rem;
-        padding: 0.72rem 1.35rem;
-        border-radius: 999px;
-        font-size: 0.94rem;
+        padding: 0.65rem 1.2rem;
+        border-radius: 4px;
+        font-size: 0.92rem;
         font-weight: 600;
         text-decoration: none;
-        transition: transform 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+        border: 1px solid transparent;
       }
 
       .btn--sm {
-        padding: 0.4rem 0.95rem;
+        padding: 0.36rem 0.85rem;
         font-size: 0.82rem;
       }
 
@@ -132,98 +128,74 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       }
 
       .btn--primary:hover {
-        background-color: var(--blue-dark);
+        background-color: var(--blue-hover);
       }
 
-      .btn--ghost {
-        background-color: transparent;
+      .btn--secondary {
+        background-color: var(--bg);
         color: var(--ink);
-        border: 1px solid var(--hairline);
+        border-color: var(--border);
       }
 
-      .btn--ghost:hover {
+      .btn--secondary:hover {
         border-color: var(--ink);
       }
 
-      /* Hero */
+      /* Left-aligned editorial hero */
       .hero {
         max-width: 1120px;
         margin: 0 auto;
-        padding: 5.5rem 1.5rem 4rem;
-        text-align: center;
-      }
-
-      .eyebrow {
-        display: inline-flex;
+        padding: 4.5rem 1.5rem 4rem;
+        display: grid;
+        grid-template-columns: 1fr 1.15fr;
         align-items: center;
-        gap: 0.45rem;
-        padding: 0.28rem 0.78rem;
-        border-radius: 999px;
-        background-color: var(--bg-alt);
-        border: 1px solid var(--hairline);
-        font-size: 0.78rem;
-        font-weight: 600;
-        color: var(--ink-muted);
-        margin-bottom: 1.4rem;
+        gap: 3rem;
       }
 
-      .eyebrow-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background-color: var(--green);
+      .hero-kicker {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        color: var(--muted);
+        margin-bottom: 0.85rem;
       }
 
       .hero h1 {
-        margin: 0 auto 1.15rem;
-        max-width: 14ch;
-        font-size: clamp(2.75rem, 6.2vw, 4.75rem);
+        margin: 0 0 1rem;
+        font-size: clamp(2.4rem, 4.6vw, 3.6rem);
         font-weight: 700;
-        line-height: 1.04;
-        letter-spacing: -0.038em;
+        line-height: 1.08;
+        letter-spacing: -0.032em;
         color: var(--ink);
       }
 
       .hero-lead {
-        max-width: 54ch;
-        margin: 0 auto 2rem;
-        font-size: clamp(1.06rem, 1.8vw, 1.26rem);
-        color: var(--ink-muted);
-        line-height: 1.55;
+        margin: 0 0 1.75rem;
+        font-size: 1.06rem;
+        color: var(--muted);
+        max-width: 48ch;
       }
 
       .hero-actions {
         display: flex;
         flex-wrap: wrap;
-        justify-content: center;
         gap: 0.75rem;
-        margin-bottom: 3.25rem;
-      }
-
-      .hero-stage {
-        max-width: 940px;
-        margin: 0 auto;
-        padding: 1rem;
       }
 
       .studio-art {
         width: 100%;
         height: auto;
         display: block;
-        border-radius: 16px;
-        transform: scale(var(--hero-scale, 1));
-        transition: transform 0.2s ease-out;
       }
 
-      /* Scroll-reveal Chapters */
+      /* Alternating flat light sections */
       .band {
-        padding: 6rem 1.5rem;
+        padding: 4.75rem 1.5rem;
+        border-top: 1px solid var(--border);
       }
 
       .band--alt {
         background-color: var(--bg-alt);
-        border-top: 1px solid var(--hairline);
-        border-bottom: 1px solid var(--hairline);
       }
 
       .container {
@@ -231,22 +203,23 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         margin: 0 auto;
       }
 
-      .chapter-grid {
+      .split {
         display: grid;
-        grid-template-columns: 1fr 1.15fr;
+        grid-template-columns: 1fr 1.1fr;
         align-items: center;
-        gap: 4rem;
+        gap: 3.5rem;
       }
 
-      .chapter-grid--reverse {
-        grid-template-columns: 1.15fr 1fr;
+      .split--media-left {
+        grid-template-columns: 1.1fr 1fr;
       }
 
       @media (max-width: 860px) {
-        .chapter-grid,
-        .chapter-grid--reverse {
+        .hero,
+        .split,
+        .split--media-left {
           grid-template-columns: 1fr;
-          gap: 2.25rem;
+          gap: 2rem;
         }
         .nav-links {
           display: none;
@@ -255,156 +228,146 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
 
       .kicker {
         display: block;
-        font-size: 0.8rem;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        font-weight: 600;
         color: var(--blue);
-        margin-bottom: 0.65rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        margin-bottom: 0.6rem;
       }
 
       .section-title {
-        margin: 0 0 1rem;
-        font-size: clamp(1.85rem, 3.6vw, 2.8rem);
+        margin: 0 0 0.9rem;
+        font-size: clamp(1.75rem, 3.2vw, 2.35rem);
         font-weight: 700;
-        line-height: 1.1;
-        letter-spacing: -0.03em;
+        line-height: 1.14;
+        letter-spacing: -0.025em;
       }
 
       .section-copy {
-        margin: 0 0 1.4rem;
-        font-size: 1.05rem;
-        color: var(--ink-muted);
+        margin: 0 0 1.25rem;
+        font-size: 1rem;
+        color: var(--muted);
+        max-width: 56ch;
       }
 
-      .mono-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.65rem;
-        padding: 0.55rem 0.9rem;
-        border-radius: 10px;
+      .mono-line {
+        display: inline-block;
+        padding: 0.45rem 0.75rem;
+        border-radius: 4px;
         background-color: var(--bg-alt);
-        border: 1px solid var(--hairline);
+        border: 1px solid var(--border);
         font-family: var(--font-mono);
-        font-size: 0.88rem;
+        font-size: 0.84rem;
         color: var(--ink);
       }
 
-      .band--alt .mono-pill {
-        background-color: #ffffff;
+      .band--alt .mono-line {
+        background-color: var(--bg);
       }
 
-      /* Signature Interactive Scroll Crossing Stage */
-      .crossing-header {
-        text-align: center;
-        max-width: 680px;
-        margin: 0 auto 2.5rem;
-      }
-
+      /* Scroll-driven edge crossing diagram */
       .crossing-svg {
         width: 100%;
         height: auto;
         display: block;
-        border-radius: 18px;
-        background-color: #ffffff;
-        border: 1px solid var(--hairline);
-        box-shadow: 0 20px 50px rgba(20, 24, 33, 0.06);
+        border-radius: 8px;
+        background-color: var(--bg);
+        border: 1px solid var(--border);
+        margin-top: 2rem;
       }
 
-      .crossing-caption {
-        margin-top: 1rem;
+      .crossing-meta {
+        margin-top: 0.85rem;
         display: flex;
         justify-content: space-between;
         flex-wrap: wrap;
         gap: 0.75rem;
-        font-size: 0.85rem;
-        color: var(--ink-muted);
+        font-size: 0.84rem;
+        color: var(--muted);
       }
 
-      /* Enterprise / Spec Table (Clean Apple-style hairline spec grid) */
-      .spec-list {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        border-top: 1px solid var(--hairline);
-        margin-top: 2.5rem;
-      }
-
-      @media (max-width: 820px) {
-        .spec-list {
-          grid-template-columns: 1fr;
-        }
-      }
-
-      .spec-item {
-        padding: 1.75rem 1.5rem 1.75rem 0;
-        border-bottom: 1px solid var(--hairline);
-      }
-
-      .spec-item h3 {
-        margin: 0 0 0.45rem;
-        font-size: 1.05rem;
-        font-weight: 700;
-        letter-spacing: -0.015em;
-      }
-
-      .spec-item p {
-        margin: 0;
-        font-size: 0.93rem;
-        color: var(--ink-muted);
-      }
-
-      /* Downloads Band */
-      .download-grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 1.25rem;
+      /* Editorial key-value specification rows (replaces generic 3-col icon cards) */
+      .spec-rows {
         margin-top: 2.25rem;
+        border-top: 1px solid var(--border);
       }
 
-      @media (max-width: 820px) {
-        .download-grid {
+      .spec-row {
+        display: grid;
+        grid-template-columns: 260px 1fr;
+        gap: 1.5rem;
+        padding: 1.15rem 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      @media (max-width: 720px) {
+        .spec-row {
           grid-template-columns: 1fr;
+          gap: 0.35rem;
         }
       }
 
-      .dl-card {
-        padding: 1.6rem;
-        border-radius: 14px;
-        background-color: #ffffff;
-        border: 1px solid var(--hairline);
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        gap: 1rem;
+      .spec-term {
+        font-weight: 700;
+        font-size: 0.96rem;
+        color: var(--ink);
       }
 
-      .dl-card[data-recommended="true"] {
-        border: 2px solid var(--blue);
+      .spec-desc {
+        margin: 0;
+        font-size: 0.94rem;
+        color: var(--muted);
       }
 
-      .dl-card h3 {
-        margin: 0 0 0.3rem;
-        font-size: 1.12rem;
+      /* Download table rows */
+      .dl-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 1.75rem;
+        background-color: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        overflow: hidden;
       }
 
-      .dl-meta {
-        font-family: var(--font-mono);
-        font-size: 0.8rem;
-        color: var(--ink-muted);
+      .dl-table th,
+      .dl-table td {
+        text-align: left;
+        padding: 0.9rem 1.1rem;
+        border-bottom: 1px solid var(--border);
+        font-size: 0.92rem;
+      }
+
+      .dl-table tr:last-child td {
+        border-bottom: none;
+      }
+
+      .dl-table th {
+        background-color: var(--bg-alt);
+        font-size: 0.76rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .dl-table tr[data-recommended="true"] {
+        background-color: #f2f5ff;
       }
 
       .dl-note {
-        margin-top: 1.5rem;
+        margin-top: 1.15rem;
         font-size: 0.86rem;
-        color: var(--ink-muted);
+        color: var(--muted);
+        max-width: 74ch;
       }
 
-      /* Scroll Reveal Animation */
+      /* Subtle scroll reveal */
       .reveal {
         opacity: 0;
-        transform: translateY(22px);
-        transition: opacity 0.65s cubic-bezier(0.22, 1, 0.36, 1),
-          transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+        transform: translateY(14px);
+        transition: opacity 0.45s ease-out, transform 0.45s ease-out;
       }
 
       .reveal.is-visible {
@@ -412,13 +375,11 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         transform: translateY(0);
       }
 
-      /* Footer */
       footer {
-        border-top: 1px solid var(--hairline);
-        padding: 2.5rem 1.5rem;
-        background-color: var(--bg);
-        font-size: 0.86rem;
-        color: var(--ink-muted);
+        border-top: 1px solid var(--border);
+        padding: 2rem 1.5rem;
+        font-size: 0.85rem;
+        color: var(--muted);
       }
 
       .footer-inner {
@@ -454,10 +415,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           transform: none;
           transition: none;
         }
-        .studio-art {
-          transform: none !important;
-          transition: none !important;
-        }
       }
     </style>
   </head>
@@ -465,13 +422,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <div class="nav-wrap">
       <nav class="nav" aria-label="Primary">
         <a class="nav-brand" href={baseUrl}>
-          <img src={`${baseUrl}logo.svg`} alt="" width="26" height="26" />
+          <img src={`${baseUrl}logo.svg`} alt="" width="24" height="24" />
           <span>Driftpad</span>
         </a>
         <div class="nav-links">
           <a href="#crossing">How it works</a>
-          <a href="#transfers">File Transfer</a>
-          <a href="#security">Security</a>
+          <a href="#transfers">File transfer</a>
+          <a href="#security">Security & policy</a>
           <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
           <a href={repoUrl}>GitHub</a>
         </div>
@@ -481,31 +438,29 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
 
     <main>
       <section class="hero">
-        <span class="eyebrow">
-          <span class="eyebrow-dot" aria-hidden="true"></span>
-          Open-Source Software KVM · MIT / Apache-2.0
-        </span>
-        <h1>Your computers, one desk.</h1>
-        <p class="hero-lead">
-          Move one mouse and keyboard seamlessly across Windows, macOS, and Linux. Encrypted on your
-          local network by default, with clipboard sync and resumable file transfer built in.
-        </p>
-
-        <div class="hero-actions">
-          <a id="hero-dl-cta" class="btn btn--primary" href={releaseUrl}>
-            Download for your OS
-          </a>
-          <a class="btn btn--ghost" href={`${baseUrl}docs/getting-started/`}>
-            Read the Documentation
-          </a>
+        <div>
+          <span class="hero-kicker">Windows · macOS · Linux · MIT / Apache-2.0</span>
+          <h1>Your computers, one desk.</h1>
+          <p class="hero-lead">
+            Control multiple computers on your local network with a single mouse and keyboard.
+            Connect by 9-digit connection number over encrypted QUIC TLS 1.3, sync clipboard text
+            and images, and transfer folders with BLAKE3 verification.
+          </p>
+          <div class="hero-actions">
+            <a id="hero-dl-cta" class="btn btn--primary" href={releaseUrl}>
+              Download installer
+            </a>
+            <a class="btn btn--secondary" href={`${baseUrl}docs/getting-started/`}>
+              Read the documentation
+            </a>
+          </div>
         </div>
 
-        <div class="hero-stage">
+        <div>
           <img
-            id="hero-art"
             class="studio-art"
             src={`${baseUrl}illustrations/hero-desk.png`}
-            alt="Desktop display and laptop side by side with a signal blue cursor gliding seamlessly across the edge"
+            alt="Desktop monitor and laptop side by side with a blue pointer crossing from one screen to the other"
             width="1344"
             height="756"
             loading="eager"
@@ -514,136 +469,141 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       </section>
 
       <section id="crossing" class="band band--alt">
-        <div class="container">
-          <div class="crossing-header reveal">
-            <span class="kicker">Zero-friction switching</span>
-            <h2 class="section-title">Scroll to watch the cursor cross the seam.</h2>
-            <p class="section-copy">
-              Snap mixed-DPI displays together on your desk canvas. Corner dead-zones prevent
-              accidental switches when closing windows, and cumulative QUIC datagrams preserve
-              every pixel of motion.
-            </p>
-          </div>
+        <div class="container reveal">
+          <span class="kicker">Screen arrangement</span>
+          <h2 class="section-title">Move across mixed-DPI screens without losing distance.</h2>
+          <p class="section-copy">
+            Connect another computer by its 9-digit number and this machine becomes Screen 1. Click
+            <strong>Identify</strong> to display numbered markers (1, 2, 3, 4) in the bottom-right
+            corner of each connected screen.
+          </p>
 
           <div id="crossing-track">
             <svg
               class="crossing-svg"
-              viewBox="0 0 920 380"
+              viewBox="0 0 920 350"
               role="img"
-              aria-label="Two mixed-DPI screens snapped at a signal blue seam with a cursor gliding across"
+              aria-label="Two displays labeled Screen 1 and Screen 2 snapped at a vertical crossing seam"
             >
-              <rect x="0" y="0" width="920" height="380" fill="#FFFFFF" />
-              <g opacity="0.55">
-                <line x1="0" y1="95" x2="920" y2="95" stroke="#ECEEF4" stroke-width="1" />
-                <line x1="0" y1="190" x2="920" y2="190" stroke="#ECEEF4" stroke-width="1" />
-                <line x1="0" y1="285" x2="920" y2="285" stroke="#ECEEF4" stroke-width="1" />
-              </g>
-
-              <!-- Left Display (4K @ 200%) -->
+              <rect x="0" y="0" width="920" height="350" fill="#FFFFFF" />
               <rect
                 x="110"
-                y="64"
+                y="54"
                 width="330"
-                height="230"
-                rx="14"
-                fill="#1E2430"
-                stroke="#141821"
+                height="220"
+                rx="8"
+                fill="#F6F7F9"
+                stroke="#2558E8"
                 stroke-width="2"
               />
-              <text x="132" y="96" fill="#F7F8FA" font-size="14" font-weight="600">
+              <rect x="130" y="72" width="26" height="26" rx="4" fill="#141821" />
+              <text
+                x="143"
+                y="90"
+                text-anchor="middle"
+                fill="#FFFFFF"
+                font-size="14"
+                font-weight="700"
+                font-family="JetBrains Mono Variable, monospace"
+              >
+                1
+              </text>
+              <text x="166" y="90" fill="#141821" font-size="14" font-weight="700">
                 Workstation (Server)
               </text>
               <text
-                x="132"
-                y="116"
-                fill="#A9B4C7"
+                x="130"
+                y="118"
+                fill="#4A5262"
                 font-size="11.5"
                 font-family="JetBrains Mono Variable, monospace"
               >
-                3840x2160 · 200% · 192.168.1.10:24800
+                3840x2160 · 200% · ID 134 418 255
               </text>
 
-              <!-- Right Display (1440p @ 100%) -->
               <rect
                 x="456"
-                y="84"
+                y="74"
                 width="354"
-                height="210"
-                rx="14"
-                fill="#1E2430"
-                stroke="#3B6CFF"
-                stroke-width="2.5"
+                height="200"
+                rx="8"
+                fill="#F6F7F9"
+                stroke="#D8DDE6"
+                stroke-width="2"
               />
-              <text x="478" y="116" fill="#F7F8FA" font-size="14" font-weight="600">
+              <rect x="476" y="92" width="26" height="26" rx="4" fill="#141821" />
+              <text
+                x="489"
+                y="110"
+                text-anchor="middle"
+                fill="#FFFFFF"
+                font-size="14"
+                font-weight="700"
+                font-family="JetBrains Mono Variable, monospace"
+              >
+                2
+              </text>
+              <text x="512" y="110" fill="#141821" font-size="14" font-weight="700">
                 Laptop (Client)
               </text>
               <text
-                x="478"
-                y="136"
-                fill="#A9B4C7"
+                x="476"
+                y="138"
+                fill="#4A5262"
                 font-size="11.5"
                 font-family="JetBrains Mono Variable, monospace"
               >
-                2560x1440 · 100% · Pinned TLS 1.3
+                2560x1440 · 100% · TLS 1.3 pinned
               </text>
 
-              <!-- Signal Blue Seam -->
               <line
                 x1="448"
-                y1="92"
+                y1="78"
                 x2="448"
-                y2="286"
-                stroke="#3B6CFF"
+                y2="270"
+                stroke="#2558E8"
                 stroke-width="4"
                 stroke-linecap="round"
               />
-
-              <!-- Cursor Track -->
               <line
                 x1="210"
-                y1="196"
+                y1="184"
                 x2="680"
-                y2="196"
-                stroke="#3B6CFF"
-                stroke-width="2.5"
+                y2="184"
+                stroke="#2558E8"
+                stroke-width="2"
                 stroke-dasharray="6 6"
-                opacity="0.7"
               />
-
-              <!-- Scroll-Driven Moving Cursor Group -->
-              <g id="scroll-cursor" transform="translate(490, 196)">
-                <circle cx="0" cy="0" r="18" fill="#3B6CFF" opacity="0.16" />
-                <circle cx="0" cy="0" r="7" fill="#3B6CFF" stroke="#FFFFFF" stroke-width="2.5" />
+              <g id="scroll-cursor" transform="translate(490, 184)">
+                <circle cx="0" cy="0" r="7" fill="#2558E8" stroke="#FFFFFF" stroke-width="2.5" />
               </g>
             </svg>
-            <div class="crossing-caption">
-              <span>Headless Rust engine · zero heap allocations on input hot path</span>
-              <span style="font-family: var(--font-mono);">Fail-safe panic: Ctrl+Alt+Shift+Esc</span>
+            <div class="crossing-meta">
+              <span>Rust engine · zero heap allocations on the input hot path</span>
+              <span style="font-family: var(--font-mono);">Local panic hotkey: Ctrl+Alt+Shift+Esc</span>
             </div>
           </div>
         </div>
       </section>
 
       <section id="transfers" class="band">
-        <div class="container chapter-grid reveal">
+        <div class="container split reveal">
           <div>
-            <span class="kicker">Files that actually move</span>
-            <h2 class="section-title">Drop files and folders across computers.</h2>
+            <span class="kicker">File transfer</span>
+            <h2 class="section-title">Resumable folder transfers verified with BLAKE3.</h2>
             <p class="section-copy">
-              Send gigabyte folders over a dedicated low-priority QUIC stream. Every file streams
-              through BLAKE3 verification into a staging file and resumes automatically if Wi-Fi
-              drops — while RTT pacing keeps mouse movement responsive.
+              Files stream over a lower-priority QUIC channel into a <code>.driftpad.part</code>
+              staging file. If Wi-Fi drops mid-transfer, Driftpad resumes from the verified byte
+              offset and renames the file only after the full BLAKE3 hash matches. Received files
+              are never auto-opened.
             </p>
-            <div class="mono-pill">
-              <span style="color: var(--green);">●</span>
-              <span>BLAKE3 verified · .driftpad.part auto-resume</span>
-            </div>
+            <span class="mono-line">QUIC stream priority: Input +100 · Clipboard +10 · Files -50</span>
           </div>
           <div>
             <img
               class="studio-art"
               src={`${baseUrl}illustrations/file-transfer.png`}
-              alt="Frosted blue folder gliding across the gap between two minimalist displays with a green verification badge"
+              alt="Folder moving across the gap between two screens with a green verification checkmark"
               width="1344"
               height="756"
               loading="lazy"
@@ -653,52 +613,53 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       </section>
 
       <section id="security" class="band band--alt">
-        <div class="container chapter-grid chapter-grid--reverse reveal">
+        <div class="container split split--media-left reveal">
           <div>
             <img
               class="studio-art"
               src={`${baseUrl}illustrations/local-security.png`}
-              alt="Two laptops connected directly on a local network with a translucent padlock showing TLS 1.3 encryption"
+              alt="Two computers linked directly on a local network through a padlock representing TLS 1.3"
               width="1344"
               height="756"
               loading="lazy"
             />
           </div>
           <div>
-            <span class="kicker">Encrypted by default</span>
-            <h2 class="section-title">Everything stays on your local network.</h2>
+            <span class="kicker">Local network security</span>
+            <h2 class="section-title">Direct LAN encryption. No accounts, no relay servers.</h2>
             <p class="section-copy">
-              Pair in seconds with a one-time 6-digit SPAKE2 code bound to the TLS 1.3 channel.
-              Devices pin each other's Ed25519 certificate fingerprints — unknown keys are always
-              refused. Zero accounts, zero cloud relays, zero telemetry.
+              Each computer generates a local Ed25519 X.509 certificate and derives a 9-digit
+              connection number. First connection runs SPAKE2 bound to the TLS 1.3 channel
+              (RFC 9266) and pins the remote certificate fingerprint. Unknown or revoked keys are
+              rejected during the handshake.
             </p>
-            <div class="mono-pill">
-              <span>UDP 24800 · QUIC TLS 1.3 mTLS · SPAKE2</span>
-            </div>
+            <span class="mono-line">UDP 24800 · QUIC TLS 1.3 mTLS · mDNS LAN discovery</span>
           </div>
         </div>
 
         <div class="container reveal">
-          <div class="spec-list">
-            <div class="spec-item">
-              <h3>Managed Policy & GPO</h3>
-              <p>
+          <div class="spec-rows">
+            <div class="spec-row">
+              <div class="spec-term">Managed policy &amp; GPO</div>
+              <p class="spec-desc">
                 Lock clipboard direction, file transfer limits, blocked extensions, and LAN
-                discovery offline via <code>policy.json</code> or Windows Registry.
+                discovery offline with <code>policy.json</code> or Windows Registry
+                (<code>HKLM\SOFTWARE\Policies\Driftpad</code>).
               </p>
             </div>
-            <div class="spec-item">
-              <h3>Device Allow-Lists</h3>
-              <p>
-                Restrict connections to approved cryptographic peer keys and revoke any machine in
-                one click or via <code>driftpad revoke</code>.
+            <div class="spec-row">
+              <div class="spec-term">Device key allow-lists</div>
+              <p class="spec-desc">
+                Restrict pairing and connections to approved peer IDs and revoke any computer with
+                one click or <code>driftpad revoke &lt;id&gt;</code>.
               </p>
             </div>
-            <div class="spec-item">
-              <h3>Tamper-Evident Audit Export</h3>
-              <p>
-                Export BLAKE3 hash-chained JSON logs of pairing, connections, and file digests —
-                never keystrokes, clipboard text, or file contents.
+            <div class="spec-row">
+              <div class="spec-term">BLAKE3-chained audit export</div>
+              <p class="spec-desc">
+                Export tamper-evident JSON logs of pairing, connections, and file digests via
+                <code>driftpad audit-export</code>. Keystrokes, clipboard text, and file contents
+                are never logged.
               </p>
             </div>
           </div>
@@ -707,43 +668,44 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
 
       <section id="download" class="band">
         <div class="container reveal">
-          <span class="kicker">Get Driftpad</span>
-          <h2 class="section-title">Install on every computer on your desk.</h2>
+          <span class="kicker">Download</span>
+          <h2 class="section-title">Install Driftpad on each computer on your desk.</h2>
           <p class="section-copy">
-            One lightweight installer per machine. Choose Server or Client right in the header, and
-            pair using the LAN address shown in your status bar.
+            Open Driftpad on both computers on the same local network, enter the other computer's
+            9-digit connection number, and click Connect.
           </p>
 
-          <div class="download-grid">
-            <div class="dl-card" data-os="windows">
-              <div>
-                <h3>Windows 10 / 11</h3>
-                <div class="dl-meta">.msi · .exe setup (x64)</div>
-              </div>
-              <a class="btn btn--primary" href={releaseUrl}>Download for Windows</a>
-            </div>
-
-            <div class="dl-card" data-os="macos">
-              <div>
-                <h3>macOS 13+</h3>
-                <div class="dl-meta">Universal .dmg (Apple Silicon & Intel)</div>
-              </div>
-              <a class="btn btn--ghost" href={releaseUrl}>Download for macOS</a>
-            </div>
-
-            <div class="dl-card" data-os="linux">
-              <div>
-                <h3>Linux</h3>
-                <div class="dl-meta">.deb · .AppImage (X11 & Wayland)</div>
-              </div>
-              <a class="btn btn--ghost" href={releaseUrl}>Download for Linux</a>
-            </div>
-          </div>
+          <table class="dl-table">
+            <thead>
+              <tr>
+                <th>Platform</th>
+                <th>Format</th>
+                <th>Download</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-os="windows">
+                <td><strong>Windows 10 / 11</strong></td>
+                <td style="font-family: var(--font-mono); font-size: 0.84rem;">.msi · .exe setup (x64)</td>
+                <td><a class="btn btn--primary btn--sm" href={releaseUrl}>Download Windows</a></td>
+              </tr>
+              <tr data-os="macos">
+                <td><strong>macOS 13+</strong></td>
+                <td style="font-family: var(--font-mono); font-size: 0.84rem;">.dmg (Apple Silicon)</td>
+                <td><a class="btn btn--secondary btn--sm" href={releaseUrl}>Download macOS</a></td>
+              </tr>
+              <tr data-os="linux">
+                <td><strong>Linux</strong></td>
+                <td style="font-family: var(--font-mono); font-size: 0.84rem;">.deb · .AppImage</td>
+                <td><a class="btn btn--secondary btn--sm" href={releaseUrl}>Download Linux</a></td>
+              </tr>
+            </tbody>
+          </table>
 
           <p class="dl-note">
             Continuous builds are published directly from GitHub Actions and are currently unsigned;
-            Windows SmartScreen and macOS Gatekeeper may display an unidentified developer notice.
-            See the <a href={`${baseUrl}docs/install/`} style="text-decoration: underline;">Install guide</a>{" "}
+            Windows SmartScreen and macOS Gatekeeper may show an unidentified developer prompt. See
+            the <a href={`${baseUrl}docs/install/`} style="text-decoration: underline;">Install guide</a>{" "}
             and <a href={`${baseUrl}docs/firewall/`} style="text-decoration: underline;">Firewall ports</a>.
           </p>
         </div>
@@ -757,7 +719,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <a href={`${baseUrl}docs/getting-started/`}>Getting Started</a>
           <a href={`${baseUrl}docs/support-matrix/`}>Support Matrix</a>
           <a href={`${baseUrl}docs/protocol-spec/`}>Protocol v1</a>
-          <a href={`${baseUrl}docs/company-deployment/`}>Enterprise Policy</a>
+          <a href={`${baseUrl}docs/company-deployment/`}>Company Deployment</a>
           <a href={repoUrl}>GitHub</a>
         </div>
       </div>
@@ -766,7 +728,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <script>
       const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-      // OS Auto-Detect for primary download emphasis
       const ua = navigator.userAgent.toLowerCase();
       let detectedOs = "windows";
       let detectedLabel = "Download for Windows";
@@ -782,16 +743,15 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       if (heroCta) {
         heroCta.textContent = detectedLabel;
       }
-      document.querySelectorAll<HTMLElement>(".dl-card").forEach((card) => {
-        const isMatch = card.dataset.os === detectedOs;
-        card.dataset.recommended = isMatch ? "true" : "false";
-        const link = card.querySelector("a");
+      document.querySelectorAll<HTMLTableRowElement>(".dl-table tbody tr").forEach((row) => {
+        const isMatch = row.dataset.os === detectedOs;
+        row.dataset.recommended = isMatch ? "true" : "false";
+        const link = row.querySelector("a");
         if (link) {
-          link.className = isMatch ? "btn btn--primary" : "btn btn--ghost";
+          link.className = isMatch ? "btn btn--primary btn--sm" : "btn btn--secondary btn--sm";
         }
       });
 
-      // Scroll-driven reveal + signature cursor crossing
       if (!reducedMotion) {
         const observer = new IntersectionObserver(
           (entries) => {
@@ -801,41 +761,33 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               }
             }
           },
-          { threshold: 0.14 },
+          { threshold: 0.12 },
         );
         document.querySelectorAll(".reveal").forEach((el) => observer.observe(el));
 
         const cursorEl = document.getElementById("scroll-cursor");
         const trackEl = document.getElementById("crossing-track");
-        const heroArt = document.getElementById("hero-art");
-
         let ticking = false;
-        const updateScrollScene = () => {
+        const updateCursor = () => {
           ticking = false;
-          if (heroArt) {
-            const heroRatio = Math.min(1, Math.max(0, window.scrollY / 520));
-            heroArt.style.setProperty("--hero-scale", String(1 - heroRatio * 0.035));
-          }
-          if (cursorEl && trackEl) {
-            const rect = trackEl.getBoundingClientRect();
-            const vh = window.innerHeight || 800;
-            const progress = Math.min(1, Math.max(0, (vh - rect.top) / (vh + rect.height * 0.5)));
-            const x = 210 + progress * 470;
-            cursorEl.setAttribute("transform", `translate(${x.toFixed(1)}, 196)`);
-          }
+          if (!cursorEl || !trackEl) return;
+          const rect = trackEl.getBoundingClientRect();
+          const vh = window.innerHeight || 800;
+          const progress = Math.min(1, Math.max(0, (vh - rect.top) / (vh + rect.height * 0.5)));
+          const x = 210 + progress * 470;
+          cursorEl.setAttribute("transform", `translate(${x.toFixed(1)}, 184)`);
         };
-
         window.addEventListener(
           "scroll",
           () => {
             if (!ticking) {
               ticking = true;
-              window.requestAnimationFrame(updateScrollScene);
+              window.requestAnimationFrame(updateCursor);
             }
           },
           { passive: true },
         );
-        updateScrollScene();
+        updateCursor();
       } else {
         document.querySelectorAll(".reveal").forEach((el) => el.classList.add("is-visible"));
       }

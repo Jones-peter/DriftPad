@@ -203,10 +203,27 @@ struct PairingWindowState {
     consumed: bool,
 }
 
-/// Thread-safe, expiring, rate-limited gate for one-time 6-digit SPAKE2 pairing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
+struct PairingGateInner {
+    one_time: Option<PairingWindowState>,
+    permanent_connection_code: Option<String>,
+}
+
+/// Thread-safe, expiring, rate-limited gate for one-time 6-digit or permanent 9-digit SPAKE2 pairing.
+#[derive(Debug, Clone)]
 pub struct PairingGate {
-    inner: Arc<Mutex<Option<PairingWindowState>>>,
+    inner: Arc<Mutex<PairingGateInner>>,
+}
+
+impl Default for PairingGate {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PairingGateInner {
+                one_time: None,
+                permanent_connection_code: None,
+            })),
+        }
+    }
 }
 
 impl PairingGate {
@@ -214,6 +231,24 @@ impl PairingGate {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables permanent LAN Connection Number pairing (9 ASCII digits) without closing on use.
+    ///
+    /// # Errors
+    /// Returns [`NetError::PairingFailed`] if `digits` is not 9 ASCII digits.
+    pub fn enable_permanent_connection_number(&self, digits: &str) -> Result<(), NetError> {
+        let clean: String = digits.chars().filter(char::is_ascii_digit).collect();
+        if clean.len() != 9 {
+            return Err(NetError::PairingFailed(
+                "connection number must be 9 ASCII digits",
+            ));
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return Err(NetError::PairingClosed);
+        };
+        guard.permanent_connection_code = Some(clean);
+        Ok(())
     }
 
     /// Opens a one-time pairing window for `code` (must be 6 ASCII digits) with `ttl` and `max_attempts`.
@@ -229,7 +264,7 @@ impl PairingGate {
         let Ok(mut guard) = self.inner.lock() else {
             return Err(NetError::PairingClosed);
         };
-        *guard = Some(PairingWindowState {
+        guard.one_time = Some(PairingWindowState {
             code: code.to_owned(),
             expires_at: Instant::now() + ttl,
             failed_attempts: 0,
@@ -239,36 +274,38 @@ impl PairingGate {
         Ok(())
     }
 
-    /// Returns `true` if a non-expired, non-consumed, non-locked-out pairing window is currently open.
+    /// Returns `true` if a non-expired one-time window or permanent Connection Number is active.
     #[must_use]
     pub fn is_open(&self) -> bool {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
-        guard.as_ref().is_some_and(|w| {
+        let one_time_open = guard.one_time.as_ref().is_some_and(|w| {
             !w.consumed && w.failed_attempts < w.max_attempts && Instant::now() < w.expires_at
-        })
+        });
+        one_time_open || guard.permanent_connection_code.is_some()
     }
 
-    /// Returns the active 6-digit code if the pairing window is currently open.
+    /// Returns the active pairing secret (one-time 6-digit code if open, else permanent 9-digit Connection Number).
     #[must_use]
     pub fn active_code(&self) -> Option<String> {
         let Ok(guard) = self.inner.lock() else {
             return None;
         };
-        guard.as_ref().and_then(|w| {
-            if !w.consumed && w.failed_attempts < w.max_attempts && Instant::now() < w.expires_at {
-                Some(w.code.clone())
-            } else {
-                None
-            }
-        })
+        if let Some(w) = guard.one_time.as_ref()
+            && !w.consumed
+            && w.failed_attempts < w.max_attempts
+            && Instant::now() < w.expires_at
+        {
+            return Some(w.code.clone());
+        }
+        guard.permanent_connection_code.clone()
     }
 
-    /// Records a failed SPAKE2 confirmation attempt, locking out the window once `max_attempts` is reached.
+    /// Records a failed SPAKE2 confirmation attempt, locking out a one-time window once `max_attempts` is reached.
     pub fn record_failure(&self) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(w) = guard.as_mut()
+            && let Some(w) = guard.one_time.as_mut()
         {
             w.failed_attempts = w.failed_attempts.saturating_add(1);
             if w.failed_attempts >= w.max_attempts {
@@ -277,19 +314,19 @@ impl PairingGate {
         }
     }
 
-    /// Consumes and closes the pairing window after successful key pinning.
+    /// Consumes and closes a one-time pairing window after successful key pinning (keeps permanent Connection Number active).
     pub fn consume(&self) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(w) = guard.as_mut()
+            && let Some(w) = guard.one_time.as_mut()
         {
             w.consumed = true;
         }
     }
 
-    /// Closes the pairing window immediately.
+    /// Closes any active one-time pairing window immediately.
     pub fn close(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
+            guard.one_time = None;
         }
     }
 }

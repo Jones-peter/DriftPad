@@ -50,6 +50,13 @@ export interface TrustedPeer {
   revoked: boolean;
 }
 
+export interface DiscoveredLanPeer {
+  connection_number: string;
+  connection_digits: string;
+  display_name: string;
+  lan_address: string;
+}
+
 export interface UiSnapshotData {
   version: string;
   protocol_version: number;
@@ -196,6 +203,37 @@ export async function requestPairingCode(ttlSecs = 60): Promise<string> {
     return reply.code;
   }
   throw new Error(reply.message ?? "Could not open pairing window");
+}
+
+export async function fetchDiscoveredLanPeers(): Promise<DiscoveredLanPeer[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  try {
+    return await invoke<DiscoveredLanPeer[]>("list_discovered_lan_peers");
+  } catch {
+    return [];
+  }
+}
+
+export async function connectByConnectionNumber(
+  connectionNumber: string,
+  manualAddress?: string,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Preview mode: would connect to Connection Number ${connectionNumber}`;
+  }
+  const reply = await invoke<{ status: string; message?: string }>(
+    "connect_by_connection_number",
+    {
+      connectionNumber,
+      manualAddress: manualAddress?.trim() ? manualAddress.trim() : null,
+    },
+  );
+  if (reply.status === "ok") {
+    return reply.message ?? "Connected";
+  }
+  throw new Error(reply.message ?? "Connection failed");
 }
 
 export async function connectToPeer(address: string, code: string): Promise<string> {

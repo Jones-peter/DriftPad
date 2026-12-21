@@ -1,13 +1,16 @@
 //! Driftpad Tauri v2 desktop shell (talks to `driftpadd` over IPC; never on the input hot path).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 
 use driftpad_daemon::{
     AuditEventKind, DaemonCommand, DaemonIpcState, DaemonPersistentConfig, IpcEnvelope,
     IpcResponse, send_ipc_command,
 };
 use driftpad_net::{
-    DeviceIdentity, IncomingQuicEvent, LanDiscovery, PairingGate, QuicEndpoint, TrustStore,
+    DeviceIdentity, DiscoveredLanPeer, IncomingQuicEvent, LanDiscovery, PairingGate, QuicEndpoint,
+    TrustStore,
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use serde::Serialize;
@@ -33,6 +36,7 @@ struct DesktopBridgeState {
     ipc_config: IpcEndpointConfig,
     embedded_token: String,
     embedded_state: DaemonIpcState,
+    discovered_peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
 }
 
 impl DesktopBridgeState {
@@ -47,10 +51,14 @@ impl DesktopBridgeState {
             trust_store,
             PairingGate::new(),
         );
+        let _ = embedded_state
+            .pairing_gate()
+            .enable_permanent_connection_number(embedded_state.connection_number());
         Self {
             ipc_config,
             embedded_token,
             embedded_state,
+            discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -112,6 +120,121 @@ async fn open_pairing_window(
     Ok(bridge
         .dispatch(DaemonCommand::OpenPairing { ttl_secs })
         .await)
+}
+
+#[tauri::command]
+fn list_discovered_lan_peers(bridge: State<'_, DesktopBridgeState>) -> Vec<DiscoveredLanPeer> {
+    bridge
+        .discovered_peers
+        .read()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn connect_by_connection_number(
+    bridge: State<'_, DesktopBridgeState>,
+    connection_number: String,
+    manual_address: Option<String>,
+) -> Result<IpcResponse, String> {
+    let digits: String = connection_number
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    if digits.len() != 9 {
+        return Ok(IpcResponse::Error {
+            message: "Enter a 9-digit Connection Number (for example 482 194 703).".to_owned(),
+        });
+    }
+
+    let own_digits: String = bridge
+        .embedded_state
+        .connection_number()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    if digits == own_digits {
+        return Ok(IpcResponse::Error {
+            message:
+                "That is this computer's own Connection Number. Enter the other computer's Connection Number."
+                    .to_owned(),
+        });
+    }
+
+    let resolved_addr_str = if let Some(manual) = manual_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if manual.contains(':') {
+            manual.to_owned()
+        } else {
+            format!("{manual}:{}", bridge.embedded_state.listen_port())
+        }
+    } else if let Some(peer) = bridge
+        .discovered_peers
+        .read()
+        .ok()
+        .and_then(|g| g.get(&digits).cloned())
+    {
+        peer.lan_address
+    } else {
+        return Ok(IpcResponse::Error {
+            message: format!(
+                "Connection Number {} was not found via LAN discovery yet. Confirm Driftpad is open on the other computer on the same local network, or enter its IP in Manual IP fallback.",
+                connection_number.trim()
+            ),
+        });
+    };
+
+    let remote_addr: SocketAddr = resolved_addr_str
+        .parse()
+        .map_err(|e| format!("Invalid LAN address '{resolved_addr_str}': {e}"))?;
+    let bind_addr: SocketAddr = "0.0.0.0:0"
+        .parse()
+        .map_err(|_| "invalid local UDP bind address".to_owned())?;
+    let data_dir = bridge.embedded_state.data_dir();
+    let identity =
+        DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
+            .map_err(|e| e.to_string())?;
+    let trust = bridge.embedded_state.trust_store().clone();
+    let ep = QuicEndpoint::bind(bind_addr, identity, trust.clone(), PairingGate::new())
+        .map_err(|e| e.to_string())?;
+    let res = ep.connect_and_pair(remote_addr, &digits).await;
+    ep.close();
+
+    match res {
+        Ok(peer) => {
+            let _ = trust.save_to_dir(data_dir);
+            bridge.embedded_state.set_role_server();
+            let _ = bridge
+                .dispatch(DaemonCommand::RecordAuditEvent {
+                    event: AuditEventKind::PeerPaired {
+                        peer_id_hex: peer.peer_id_hex.clone(),
+                        display_name: peer.display_name.clone(),
+                    },
+                })
+                .await;
+            Ok(IpcResponse::Ok {
+                message: format!(
+                    "Connected to {} ({}). This computer is Screen 1 (Server).",
+                    peer.display_name, resolved_addr_str
+                ),
+            })
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let friendly = if msg.contains("timed out") {
+                format!(
+                    "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
+                    remote_addr.port()
+                )
+            } else {
+                msg
+            };
+            Ok(IpcResponse::Error { message: friendly })
+        }
+    }
 }
 
 #[tauri::command]
@@ -206,17 +329,18 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
 pub fn run() -> Result<(), tauri::Error> {
     let bridge_state = DesktopBridgeState::initialize();
     let quic_state = bridge_state.embedded_state.clone();
+    let shared_discovered = Arc::clone(&bridge_state.discovered_peers);
 
     tauri::Builder::default()
         .manage(bridge_state)
         .setup(move |app| {
-            // Spawn the live background QUIC UDP listener & mDNS announcer so incoming
-            // 6-digit SPAKE2 pairing requests and pinned peers succeed immediately.
             let listener_state = quic_state.clone();
+            let discovered_handle = Arc::clone(&shared_discovered);
             tauri::async_runtime::spawn(async move {
                 let data_dir = listener_state.data_dir().to_path_buf();
                 let port = listener_state.listen_port();
                 let machine_name = listener_state.machine_name();
+                let conn_num = listener_state.connection_number().to_owned();
                 let bind_addr: SocketAddr = match format!("0.0.0.0:{port}").parse() {
                     Ok(addr) => addr,
                     Err(err) => {
@@ -243,11 +367,27 @@ pub fn run() -> Result<(), tauri::Error> {
                         return;
                     }
                 };
-                let _discovery = LanDiscovery::start(
+                let discovery = LanDiscovery::start_with_connection_number(
                     listener_state.lan_discovery_enabled(),
                     &machine_name,
+                    &conn_num,
                     port,
                 );
+                if let Ok(ref disc) = discovery {
+                    let src_map = disc.peers_handle();
+                    let dst_map = Arc::clone(&discovered_handle);
+                    tauri::async_runtime::spawn(async move {
+                        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                        loop {
+                            interval.tick().await;
+                            if let Ok(src) = src_map.read()
+                                && let Ok(mut dst) = dst_map.write()
+                            {
+                                *dst = src.clone();
+                            }
+                        }
+                    });
+                }
                 listener_state.set_quic_status(true, None);
 
                 loop {
@@ -326,6 +466,8 @@ pub fn run() -> Result<(), tauri::Error> {
             get_ui_snapshot,
             save_ui_config,
             open_pairing_window,
+            list_discovered_lan_peers,
+            connect_by_connection_number,
             pair_with_peer,
             revoke_paired_peer,
             trigger_panic_release,

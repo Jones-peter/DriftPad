@@ -7,7 +7,7 @@ pub mod pairing;
 pub mod transport;
 pub mod trust;
 
-pub use discovery::{LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4};
+pub use discovery::{DiscoveredLanPeer, LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4};
 pub use error::NetError;
 pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};
 pub use pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};

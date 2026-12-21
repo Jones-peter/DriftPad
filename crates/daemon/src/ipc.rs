@@ -258,6 +258,20 @@ impl DaemonIpcState {
         }
     }
 
+    /// Returns this computer's permanent 9-digit Connection Number (`"XXX XXX XXX"`).
+    #[must_use]
+    pub fn connection_number(&self) -> &str {
+        &self.connection_number
+    }
+
+    /// Automatically promotes this computer to `"server"` (has mouse) and persists the role.
+    pub fn set_role_server(&self) {
+        if let Ok(mut guard) = self.config.write() {
+            guard.role = "server".to_owned();
+            let _ = guard.save_to_dir(&self.data_dir);
+        }
+    }
+
     /// Returns a reference to the backing trust store.
     #[must_use]
     pub const fn trust_store(&self) -> &TrustStore {

@@ -135,7 +135,10 @@ pub struct DeskMonitorEntry {
 /// Persistent daemon configuration saved to `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonPersistentConfig {
-    /// Operating role (`"server"` or `"client"`).
+    /// Schema version (`2` enforces light-theme default migration from v0.1.0 configs).
+    #[serde(default)]
+    pub config_schema: u32,
+    /// Operating role (`"server"` or `"client"` — derived automatically on connect).
     pub role: String,
     /// Whether the user has completed the sub-60s onboarding wizard.
     pub onboarding_completed: bool,
@@ -209,8 +212,9 @@ impl DaemonPersistentConfig {
         });
 
         Self {
+            config_schema: 2,
             role: "server".to_owned(),
-            onboarding_completed: false,
+            onboarding_completed: true,
             machine_name: "This computer".to_owned(),
             desk_monitors,
             settings: AppSettings::default(),
@@ -222,8 +226,13 @@ impl DaemonPersistentConfig {
     pub fn load_or_default(dir: &Path) -> Self {
         let path = dir.join("config.json");
         if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
+            if parsed.config_schema < 2 {
+                parsed.config_schema = 2;
+                parsed.settings.theme = "light".to_owned();
+                let _ = parsed.save_to_dir(dir);
+            }
             return parsed;
         }
         Self::default_with_detected_monitors()
