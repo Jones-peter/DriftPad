@@ -1,0 +1,11 @@
+{
+  "name": "driftpad-monorepo",
+  "private": true,
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "lint": "pnpm -r run lint",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "build": "pnpm -r run build"
+  }
+}

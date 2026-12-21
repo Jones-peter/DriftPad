@@ -1,0 +1,18 @@
+{
+  "app.title": "Driftpad",
+  "app.tagline": "Your computers, one desk.",
+  "nav.arrange": "Arrange",
+  "nav.transfers": "Transfers",
+  "nav.devices": "Devices",
+  "nav.settings": "Settings",
+  "theme.toggle.toDark": "Switch to dark desk",
+  "theme.toggle.toLight": "Switch to light desk",
+  "status.local": "Local control",
+  "status.protocol": "Protocol",
+  "role.server": "Server (this computer has the mouse)",
+  "desk.ariaLabel": "Monitor arrangement desk",
+  "desk.primaryScreen": "This computer",
+  "desk.remoteScreen": "Remote computer (unpaired)",
+  "desk.primaryResolution": "Primary display",
+  "desk.remoteHint": "Pair a second machine in Phase 4"
+}

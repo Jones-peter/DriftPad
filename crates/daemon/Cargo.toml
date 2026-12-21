@@ -1,0 +1,21 @@
+[package]
+name = "driftpad-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "driftpadd"
+path = "src/main.rs"
+
+[dependencies]
+driftpad-protocol.workspace = true
+driftpad-core.workspace = true
+driftpad-net.workspace = true
+driftpad-platform.workspace = true
+driftpad-transfer.workspace = true
+
+[lints]
+workspace = true

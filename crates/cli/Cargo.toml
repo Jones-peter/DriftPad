@@ -1,0 +1,18 @@
+[package]
+name = "driftpad-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "driftpad"
+path = "src/main.rs"
+
+[dependencies]
+driftpad-protocol.workspace = true
+driftpad-daemon.workspace = true
+
+[lints]
+workspace = true
