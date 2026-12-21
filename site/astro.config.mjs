@@ -10,7 +10,10 @@ export default defineConfig({
       sidebar: [
         {
           label: "Guide",
-          items: [{ label: "Getting Started", slug: "docs/getting-started" }],
+          items: [
+            { label: "Getting Started", slug: "docs/getting-started" },
+            { label: "Platform Support Matrix", slug: "docs/support-matrix" },
+          ],
         },
       ],
     }),

@@ -6,5 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "codec_bench"
+harness = false
+
 [lints]
 workspace = true

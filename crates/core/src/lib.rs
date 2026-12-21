@@ -1,6 +1,19 @@
 //! Pure, OS-independent layout geometry, switching state machine, and fail-safe input tracking.
 
+pub mod layout;
+pub mod session;
+
 use driftpad_protocol::HidUsage;
+
+pub use layout::{
+    CursorStep, DEFAULT_CORNER_DEAD_ZONE_DIP, DEFAULT_SEAM_SNAP_TOLERANCE_DIP, DipRect,
+    EdgeCrossing, LayoutError, PlacedMonitor, VirtualDesk, phys_to_dip,
+};
+pub use session::{
+    ACTION_BATCH_CAPACITY, ActionBatch, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SILENCE_TIMEOUT_MS,
+    EngineAction, HID_ESCAPE, HID_LEFT_ALT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HID_RIGHT_ALT,
+    HID_RIGHT_CTRL, HID_RIGHT_SHIFT, PanicHotkey, PeerSessionEngine,
+};
 
 /// Operating role of a Driftpad machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +52,29 @@ impl HeldInputSet {
             keys: [0; 4],
             buttons: 0,
         }
+    }
+
+    /// Clears all tracked held keys and buttons without invoking callbacks.
+    pub fn clear(&mut self) {
+        self.keys = [0; 4];
+        self.buttons = 0;
+    }
+
+    /// Returns `true` if `usage` is currently marked as pressed.
+    #[must_use]
+    pub const fn is_key_held(&self, usage: HidUsage) -> bool {
+        let Some(index) = usage.tracked_index() else {
+            return false;
+        };
+        let word = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        (self.keys[word] & bit) != 0
+    }
+
+    /// Returns an 8-bit USB HID modifier bitmask corresponding to usages `0xE0..=0xE7`.
+    #[must_use]
+    pub const fn modifier_mask(&self) -> u8 {
+        ((self.keys[3] >> 32) & 0xFF) as u8
     }
 
     /// Records a physical HID key as pressed. Returns `true` if the key was newly pressed.
@@ -125,7 +161,7 @@ impl HeldInputSet {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceRole, HeldInputSet, SwitchState};
+    use super::{DeviceRole, HID_LEFT_CTRL, HID_LEFT_SHIFT, HeldInputSet, SwitchState};
     use driftpad_protocol::HidUsage;
 
     #[test]
@@ -135,7 +171,9 @@ mod tests {
 
         assert!(held.press_key(HidUsage(0x04)));
         assert!(!held.press_key(HidUsage(0x04)));
-        assert!(held.press_key(HidUsage(0xE0))); // Left Ctrl
+        assert!(held.press_key(HID_LEFT_CTRL));
+        assert!(held.press_key(HID_LEFT_SHIFT));
+        assert_eq!(held.modifier_mask(), 0b0000_0011);
         assert!(held.press_button(0));
         assert!(held.press_button(2));
         assert!(!held.is_empty());
@@ -145,7 +183,10 @@ mod tests {
         held.drain_all(|k| released_keys.push(k), |b| released_buttons.push(b));
 
         assert!(held.is_empty());
-        assert_eq!(released_keys, vec![HidUsage(0x04), HidUsage(0xE0)]);
+        assert_eq!(
+            released_keys,
+            vec![HidUsage(0x04), HID_LEFT_CTRL, HID_LEFT_SHIFT]
+        );
         assert_eq!(released_buttons, vec![0, 2]);
     }
 

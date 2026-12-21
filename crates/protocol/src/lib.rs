@@ -1,4 +1,24 @@
-//! Wire protocol version, canonical USB HID keycodes, and message types.
+//! Wire protocol version, canonical USB HID keycodes, message types, and zero-alloc codec.
+
+pub mod clipboard;
+pub mod codec;
+pub mod messages;
+
+pub use clipboard::{
+    CLIPBOARD_MAGIC, ClipboardPayload, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    MAX_CLIPBOARD_TEXT_BYTES,
+};
+
+pub use codec::{
+    ControlStreamDecoder, decode_control_payload, encode_control_vec, encode_fast_control,
+    encode_fast_msg,
+};
+pub use messages::{
+    CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_MAGIC, DATAGRAM_WIRE_LEN,
+    FAST_CONTROL_BUF_LEN, FastControlMsg, MAX_CONTROL_FRAME_BYTES, MAX_MONITOR_DIM_PX,
+    MAX_MONITORS_PER_PEER, MAX_MOUSE_BUTTONS, MAX_PEER_NAME_BYTES, MAX_SCALE_PERCENT,
+    MIN_SCALE_PERCENT, MonitorId, MonitorSpec, MotionDatagram, PeerId, ProtocolError, ScreenEdge,
+};
 
 /// Current Driftpad wire protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;

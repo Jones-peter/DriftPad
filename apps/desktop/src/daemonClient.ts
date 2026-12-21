@@ -1,0 +1,246 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { DeskMonitorEntry } from "./deskLayout";
+
+export interface AppSettings {
+  corner_dead_zone_dip: number;
+  switch_delay_ms: number;
+  double_tap_edge: boolean;
+  lock_cursor_to_screen: boolean;
+  fullscreen_protection: boolean;
+  translate_ctrl_cmd: boolean;
+  natural_scroll: boolean;
+  clipboard_direction: string;
+  clipboard_max_mb: number;
+  file_transfer_direction: string;
+  max_file_mb: number;
+  blocked_extensions: string[];
+  listen_port: number;
+  lan_discovery_enabled: boolean;
+  auto_reconnect: boolean;
+  panic_hotkey: string;
+  theme: "dark" | "light";
+  autostart: boolean;
+  cursor_ripple: boolean;
+}
+
+export interface DaemonPersistentConfig {
+  role: "server" | "client";
+  onboarding_completed: boolean;
+  machine_name: string;
+  desk_monitors: DeskMonitorEntry[];
+  settings: AppSettings;
+}
+
+export interface PlatformSupportReport {
+  os: string;
+  session: string;
+  compositor_detail: string;
+  can_capture_input: boolean;
+  can_inject_input: boolean;
+  can_sync_clipboard: boolean;
+  can_native_drag: boolean;
+  required_permissions: string[];
+  notes: string[];
+}
+
+export interface TrustedPeer {
+  peer_id_hex: string;
+  display_name: string;
+  paired_at_unix_s: number;
+  revoked: boolean;
+}
+
+export interface UiSnapshotData {
+  version: string;
+  protocol_version: number;
+  state: string;
+  pairing_open: boolean;
+  active_pairing_code: string | null;
+  config: DaemonPersistentConfig;
+  platform_report: PlatformSupportReport;
+  peers: TrustedPeer[];
+  locked_settings: string[];
+  policy_source: string;
+}
+
+export function createFallbackSnapshot(): UiSnapshotData {
+  return {
+    version: "0.1.0",
+    protocol_version: 1,
+    state: "Local",
+    pairing_open: false,
+    active_pairing_code: null,
+    config: {
+      role: "server",
+      onboarding_completed: true,
+      machine_name: "This computer",
+      desk_monitors: [
+        {
+          key: "local:1",
+          peer_id_hex: "local",
+          machine_name: "This computer",
+          monitor_id: 1,
+          phys_width: 1920,
+          phys_height: 1080,
+          scale_percent: 100,
+          desk_x_dip: 0,
+          desk_y_dip: 0,
+          is_local: true,
+          online: true,
+        },
+        {
+          key: "preview:10",
+          peer_id_hex: "preview",
+          machine_name: "Laptop (unpaired preview)",
+          monitor_id: 10,
+          phys_width: 3840,
+          phys_height: 2160,
+          scale_percent: 200,
+          desk_x_dip: 1920,
+          desk_y_dip: 0,
+          is_local: false,
+          online: false,
+        },
+      ],
+      settings: {
+        corner_dead_zone_dip: 8,
+        switch_delay_ms: 0,
+        double_tap_edge: false,
+        lock_cursor_to_screen: false,
+        fullscreen_protection: true,
+        translate_ctrl_cmd: true,
+        natural_scroll: false,
+        clipboard_direction: "bidirectional",
+        clipboard_max_mb: 32,
+        file_transfer_direction: "bidirectional",
+        max_file_mb: 0,
+        blocked_extensions: [],
+        listen_port: 24800,
+        lan_discovery_enabled: true,
+        auto_reconnect: true,
+        panic_hotkey: "Ctrl+Alt+Shift+Esc",
+        theme: "dark",
+        autostart: false,
+        cursor_ripple: true,
+      },
+    },
+    platform_report: {
+      os: "windows",
+      session: "win32",
+      compositor_detail: "Browser preview mode",
+      can_capture_input: true,
+      can_inject_input: true,
+      can_sync_clipboard: true,
+      can_native_drag: true,
+      required_permissions: [],
+      notes: [],
+    },
+    peers: [],
+    locked_settings: [],
+    policy_source: "none",
+  };
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
+  if (!isTauriRuntime()) {
+    return createFallbackSnapshot();
+  }
+  const reply = await invoke<{ status: string } & Partial<UiSnapshotData>>("get_ui_snapshot");
+  if (reply.status === "ui_snapshot" && reply.config && reply.platform_report) {
+    return {
+      version: reply.version ?? "0.1.0",
+      protocol_version: reply.protocol_version ?? 1,
+      state: reply.state ?? "Local",
+      pairing_open: Boolean(reply.pairing_open),
+      active_pairing_code: reply.active_pairing_code ?? null,
+      config: reply.config,
+      platform_report: reply.platform_report,
+      peers: reply.peers ?? [],
+      locked_settings: reply.locked_settings ?? [],
+      policy_source: reply.policy_source ?? "none",
+    };
+  }
+  return createFallbackSnapshot();
+}
+
+export async function persistUiConfig(config: DaemonPersistentConfig): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("save_ui_config", { config });
+}
+
+export async function requestPairingCode(ttlSecs = 60): Promise<string> {
+  if (!isTauriRuntime()) {
+    return String(Math.floor(100000 + Math.random() * 900000));
+  }
+  const reply = await invoke<{ status: string; code?: string; message?: string }>(
+    "open_pairing_window",
+    { ttlSecs },
+  );
+  if (reply.status === "pairing_opened" && reply.code) {
+    return reply.code;
+  }
+  throw new Error(reply.message ?? "Could not open pairing window");
+}
+
+export async function connectToPeer(address: string, code: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Preview mode: would pair with ${address} using code ${code}`;
+  }
+  const reply = await invoke<{ status: string; message?: string }>("pair_with_peer", {
+    address,
+    code,
+  });
+  if (reply.status === "ok") {
+    return reply.message ?? "Paired";
+  }
+  throw new Error(reply.message ?? "Pairing failed");
+}
+
+export async function revokePeer(peerIdHex: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("revoke_paired_peer", { peerIdHex });
+}
+
+export async function panicRelease(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("trigger_panic_release");
+}
+
+export async function exportRedactedDiagnostics(fallback: UiSnapshotData): Promise<string> {
+  if (!isTauriRuntime()) {
+    return JSON.stringify(
+      {
+        version: fallback.version,
+        protocol_version: fallback.protocol_version,
+        role: fallback.config.role,
+        paired_peer_count: fallback.peers.length,
+        monitor_count: fallback.config.desk_monitors.length,
+        platform: fallback.platform_report,
+        settings: fallback.config.settings,
+      },
+      null,
+      2,
+    );
+  }
+  return invoke<string>("export_diagnostics_json");
+}
+
+export async function exportAuditLogJson(fallback: UiSnapshotData): Promise<string> {
+  if (!isTauriRuntime()) {
+    return JSON.stringify(
+      {
+        record_count: 0,
+        chain_valid: true,
+        policy_source: fallback.policy_source,
+        records: [],
+      },
+      null,
+      2,
+    );
+  }
+  return invoke<string>("export_audit_log_json");
+}

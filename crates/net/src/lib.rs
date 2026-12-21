@@ -1,4 +1,23 @@
-//! LAN discovery (mDNS), SPAKE2 pairing, and QUIC transport configuration.
+//! LAN discovery (mDNS), channel-bound SPAKE2 pairing, key pinning, and QUIC TLS 1.3 transport.
+
+pub mod discovery;
+pub mod error;
+pub mod identity;
+pub mod pairing;
+pub mod transport;
+pub mod trust;
+
+pub use discovery::{LanDiscovery, MDNS_SERVICE_TYPE};
+pub use error::NetError;
+pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};
+pub use pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};
+pub use transport::{
+    LatencySummary, PeerConnection, QuicBiStream, QuicEndpoint, benchmark_loopback_quic,
+};
+pub use trust::{
+    DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, TrustStore, TrustedPeer,
+    generate_pairing_code,
+};
 
 /// Default link heartbeat and pairing timing constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

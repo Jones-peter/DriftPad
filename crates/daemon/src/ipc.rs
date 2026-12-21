@@ -1,0 +1,483 @@
+//! Authenticated JSON-line local IPC protocol between `driftpadd` and CLI/UI clients.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use driftpad_net::{
+    DEFAULT_MAX_PAIRING_ATTEMPTS, PairingGate, TrustStore, TrustedPeer, generate_pairing_code,
+};
+use driftpad_platform::{
+    IpcEndpointConfig, LocalIpcListener, ManagedPolicy, PlatformSupportReport, connect_local_ipc,
+    default_data_dir, load_effective_policy, native_monitor_backend, probe_current_session,
+    read_ipc_line, write_ipc_line,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::audit::{AuditEventKind, AuditLogger};
+use crate::config::{DaemonPersistentConfig, RedactedDiagnostics, apply_managed_policy};
+use crate::snapshot;
+
+/// Authenticated IPC request envelope sent over Named Pipe / Unix Domain Socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEnvelope {
+    /// Per-user local bearer token read from `ipc.token`.
+    pub token: String,
+    /// Requested daemon command.
+    pub command: DaemonCommand,
+}
+
+/// Commands accepted by the headless Driftpad daemon over local IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonCommand {
+    /// Health check.
+    Ping,
+    /// Returns daemon version, protocol version, role, and switching state.
+    GetStatus,
+    /// Returns complete UI snapshot (status, config, desk monitors, platform report, peers).
+    GetUiSnapshot,
+    /// Persists updated configuration and desk monitor arrangement.
+    SaveConfig {
+        /// Updated configuration.
+        config: DaemonPersistentConfig,
+    },
+    /// Queries local physical monitors and DPI scales.
+    ListMonitors,
+    /// Probes OS display server, permissions, and feature capability matrix.
+    GetPlatformReport,
+    /// Opens a time-limited, rate-limited 6-digit SPAKE2 pairing window.
+    OpenPairing {
+        /// Time-to-live in seconds (`10..=300`).
+        ttl_secs: u64,
+    },
+    /// Lists all paired and revoked peers in the trust store.
+    ListPeers,
+    /// Revokes a paired peer by its 32-char hex peer ID.
+    RevokePeer {
+        /// Hex peer ID to revoke.
+        peer_id_hex: String,
+    },
+    /// Triggers local fail-safe release of all remote input.
+    PanicRelease,
+    /// Generates a redacted JSON diagnostics bundle with zero private data.
+    ExportDiagnostics,
+    /// Returns the effective organization managed policy and locked setting keys.
+    GetPolicy,
+    /// Exports the local tamper-evident BLAKE3-chained audit log as pretty JSON.
+    ExportAuditLog,
+    /// Appends a non-sensitive security or transfer audit event to `audit.jsonl`.
+    RecordAuditEvent {
+        /// Event payload (never keystrokes, clipboard contents, or file contents).
+        event: AuditEventKind,
+    },
+}
+
+/// Serializable monitor summary returned over local IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSummary {
+    /// Peer-local monitor ID.
+    pub id: u32,
+    /// Physical X origin.
+    pub phys_x: i32,
+    /// Physical Y origin.
+    pub phys_y: i32,
+    /// Physical width in pixels.
+    pub phys_width: u32,
+    /// Physical height in pixels.
+    pub phys_height: u32,
+    /// DPI scale in percent.
+    pub scale_percent: u16,
+}
+
+/// Structured response returned by the daemon over local IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IpcResponse {
+    /// Request rejected due to invalid bearer token.
+    Unauthorized,
+    /// Ping reply.
+    Pong,
+    /// Daemon status snapshot.
+    Status {
+        /// Daemon semantic version.
+        version: String,
+        /// Wire protocol major version.
+        protocol_version: u16,
+        /// Configured device role.
+        role: String,
+        /// Active switching state.
+        state: String,
+        /// Whether a one-time pairing window is currently open.
+        pairing_open: bool,
+    },
+    /// Complete Desktop UI snapshot.
+    UiSnapshot {
+        /// Daemon semantic version.
+        version: String,
+        /// Wire protocol major version.
+        protocol_version: u16,
+        /// Active switching state.
+        state: String,
+        /// Whether a one-time pairing window is currently open.
+        pairing_open: bool,
+        /// Active 6-digit pairing code if open.
+        active_pairing_code: Option<String>,
+        /// Persistent user config and desk layout.
+        config: Box<DaemonPersistentConfig>,
+        /// Active OS capability & permission report.
+        platform_report: Box<PlatformSupportReport>,
+        /// Paired/revoked peer list.
+        peers: Vec<TrustedPeer>,
+        /// Setting IDs locked by organization managed policy.
+        locked_settings: Vec<String>,
+        /// Policy source (`"none"`, `"policy_file"`, `"windows_registry"`, `"merged"`).
+        policy_source: String,
+    },
+    /// Local monitor list.
+    Monitors {
+        /// Detected physical monitors.
+        monitors: Vec<MonitorSummary>,
+    },
+    /// OS capability and permission diagnostics.
+    PlatformReport {
+        /// Structured platform support report.
+        report: PlatformSupportReport,
+    },
+    /// Pairing window opened with a fresh 6-digit code.
+    PairingOpened {
+        /// 6-digit one-time pairing code.
+        code: String,
+        /// Window TTL in seconds.
+        ttl_secs: u64,
+    },
+    /// Trusted/revoked peer list.
+    Peers {
+        /// Known peers.
+        peers: Vec<TrustedPeer>,
+    },
+    /// Redacted JSON diagnostics bundle.
+    Diagnostics {
+        /// Pretty-printed redacted JSON.
+        json: String,
+    },
+    /// Active organization managed policy snapshot.
+    Policy {
+        /// Effective managed policy.
+        policy: Box<ManagedPolicy>,
+        /// Setting IDs locked by policy.
+        locked_settings: Vec<String>,
+    },
+    /// Verified JSON audit log export.
+    AuditLog {
+        /// Pretty-printed JSON export containing `record_count`, `chain_valid`, and `records`.
+        json: String,
+        /// Number of audit records.
+        record_count: usize,
+        /// Whether the BLAKE3 hash chain verified cleanly.
+        chain_valid: bool,
+    },
+    /// Generic success confirmation.
+    Ok {
+        /// Short status note.
+        message: String,
+    },
+    /// Structured error response.
+    Error {
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+/// Shared daemon state handled by the local IPC server.
+#[derive(Debug, Clone)]
+pub struct DaemonIpcState {
+    expected_token_hash: blake3::Hash,
+    data_dir: PathBuf,
+    trust_store: TrustStore,
+    pairing_gate: PairingGate,
+    config: Arc<RwLock<DaemonPersistentConfig>>,
+    policy: ManagedPolicy,
+    audit: AuditLogger,
+}
+
+impl DaemonIpcState {
+    /// Creates IPC state authenticated by `token` using the default user data directory.
+    #[must_use]
+    pub fn new(token: &str, trust_store: TrustStore, pairing_gate: PairingGate) -> Self {
+        Self::with_data_dir(token, default_data_dir(), trust_store, pairing_gate)
+    }
+
+    /// Creates IPC state backed by a specific `data_dir` (useful for tests and embedded UI mode).
+    #[must_use]
+    pub fn with_data_dir(
+        token: &str,
+        data_dir: PathBuf,
+        trust_store: TrustStore,
+        pairing_gate: PairingGate,
+    ) -> Self {
+        let policy = load_effective_policy(&data_dir);
+        trust_store.set_allowed_peer_ids(policy.allowed_peer_ids.clone());
+        let mut loaded = DaemonPersistentConfig::load_or_default(&data_dir);
+        apply_managed_policy(&policy, &mut loaded.settings);
+        let audit = AuditLogger::new(data_dir.clone());
+        if policy.is_active() {
+            let _ = audit.append(AuditEventKind::PolicyLoaded {
+                source: policy.source.clone(),
+                locked_settings: policy.locked_setting_keys(),
+            });
+        }
+        Self {
+            expected_token_hash: blake3::hash(token.as_bytes()),
+            data_dir,
+            trust_store,
+            pairing_gate,
+            config: Arc::new(RwLock::new(loaded)),
+            policy,
+            audit,
+        }
+    }
+
+    /// Returns a reference to the backing trust store.
+    #[must_use]
+    pub const fn trust_store(&self) -> &TrustStore {
+        &self.trust_store
+    }
+
+    /// Returns a reference to the active managed policy.
+    #[must_use]
+    pub const fn policy(&self) -> &ManagedPolicy {
+        &self.policy
+    }
+
+    /// Returns a reference to the local audit logger.
+    #[must_use]
+    pub const fn audit_logger(&self) -> &AuditLogger {
+        &self.audit
+    }
+
+    /// Returns a reference to the backing data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    /// Evaluates one authenticated IPC envelope and produces a response.
+    #[must_use]
+    pub fn handle(&self, envelope: IpcEnvelope) -> IpcResponse {
+        if blake3::hash(envelope.token.as_bytes()) != self.expected_token_hash {
+            return IpcResponse::Unauthorized;
+        }
+        match envelope.command {
+            DaemonCommand::Ping => IpcResponse::Pong,
+            DaemonCommand::GetStatus => {
+                let info = snapshot();
+                let role = self
+                    .config
+                    .read()
+                    .map(|c| c.role.clone())
+                    .unwrap_or_else(|_| format!("{:?}", info.role));
+                IpcResponse::Status {
+                    version: info.version.to_owned(),
+                    protocol_version: info.protocol_version,
+                    role,
+                    state: format!("{:?}", info.state),
+                    pairing_open: self.pairing_gate.is_open(),
+                }
+            }
+            DaemonCommand::GetUiSnapshot => {
+                let info = snapshot();
+                let mut cfg =
+                    self.config.read().map(|c| c.clone()).unwrap_or_else(|_| {
+                        DaemonPersistentConfig::default_with_detected_monitors()
+                    });
+                apply_managed_policy(&self.policy, &mut cfg.settings);
+                IpcResponse::UiSnapshot {
+                    version: info.version.to_owned(),
+                    protocol_version: info.protocol_version,
+                    state: format!("{:?}", info.state),
+                    pairing_open: self.pairing_gate.is_open(),
+                    active_pairing_code: self.pairing_gate.active_code(),
+                    config: Box::new(cfg),
+                    platform_report: Box::new(probe_current_session()),
+                    peers: self.trust_store.list_peers(),
+                    locked_settings: self.policy.locked_setting_keys(),
+                    policy_source: self.policy.source.clone(),
+                }
+            }
+            DaemonCommand::SaveConfig { mut config } => {
+                apply_managed_policy(&self.policy, &mut config.settings);
+                if let Ok(mut guard) = self.config.write() {
+                    *guard = config.clone();
+                }
+                match config.save_to_dir(&self.data_dir) {
+                    Ok(()) => IpcResponse::Ok {
+                        message: "configuration saved".to_owned(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("failed to persist config: {err}"),
+                    },
+                }
+            }
+            DaemonCommand::ListMonitors => match native_monitor_backend() {
+                Ok(backend) => match backend.monitors() {
+                    Ok(list) => IpcResponse::Monitors {
+                        monitors: list
+                            .into_iter()
+                            .map(|m| MonitorSummary {
+                                id: m.id.0,
+                                phys_x: m.phys_x,
+                                phys_y: m.phys_y,
+                                phys_width: m.phys_width,
+                                phys_height: m.phys_height,
+                                scale_percent: m.scale_percent,
+                            })
+                            .collect(),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            DaemonCommand::GetPlatformReport => IpcResponse::PlatformReport {
+                report: probe_current_session(),
+            },
+            DaemonCommand::OpenPairing { ttl_secs } => {
+                let clamped = ttl_secs.clamp(10, 300);
+                match generate_pairing_code() {
+                    Ok(code) => match self.pairing_gate.open(
+                        &code,
+                        Duration::from_secs(clamped),
+                        DEFAULT_MAX_PAIRING_ATTEMPTS,
+                    ) {
+                        Ok(()) => {
+                            let _ = self
+                                .audit
+                                .append(AuditEventKind::PairingWindowOpened { ttl_secs: clamped });
+                            IpcResponse::PairingOpened {
+                                code,
+                                ttl_secs: clamped,
+                            }
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            DaemonCommand::ListPeers => IpcResponse::Peers {
+                peers: self.trust_store.list_peers(),
+            },
+            DaemonCommand::RevokePeer { peer_id_hex } => {
+                if self.trust_store.revoke_by_peer_id_hex(&peer_id_hex) {
+                    let _ = self.trust_store.save_to_dir(&self.data_dir);
+                    let _ = self.audit.append(AuditEventKind::PeerRevoked {
+                        peer_id_hex: peer_id_hex.clone(),
+                    });
+                    IpcResponse::Ok {
+                        message: format!("revoked peer {peer_id_hex}"),
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("unknown peer {peer_id_hex}"),
+                    }
+                }
+            }
+            DaemonCommand::PanicRelease => {
+                self.pairing_gate.close();
+                IpcResponse::Ok {
+                    message: "fail-safe local release complete".to_owned(),
+                }
+            }
+            DaemonCommand::ExportDiagnostics => {
+                let info = snapshot();
+                let cfg =
+                    self.config.read().map(|c| c.clone()).unwrap_or_else(|_| {
+                        DaemonPersistentConfig::default_with_detected_monitors()
+                    });
+                let diag = RedactedDiagnostics {
+                    version: info.version,
+                    protocol_version: info.protocol_version,
+                    role: cfg.role,
+                    paired_peer_count: self.trust_store.list_peers().len(),
+                    monitor_count: cfg.desk_monitors.len(),
+                    platform: probe_current_session(),
+                    settings: cfg.settings,
+                };
+                match serde_json::to_string_pretty(&diag) {
+                    Ok(json) => IpcResponse::Diagnostics { json },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("failed to serialize diagnostics: {err}"),
+                    },
+                }
+            }
+            DaemonCommand::GetPolicy => IpcResponse::Policy {
+                policy: Box::new(self.policy.clone()),
+                locked_settings: self.policy.locked_setting_keys(),
+            },
+            DaemonCommand::ExportAuditLog => match self.audit.export_json_pretty() {
+                Ok((json, record_count, chain_valid)) => IpcResponse::AuditLog {
+                    json,
+                    record_count,
+                    chain_valid,
+                },
+                Err(err) => IpcResponse::Error {
+                    message: format!("failed to export audit log: {err}"),
+                },
+            },
+            DaemonCommand::RecordAuditEvent { event } => match self.audit.append(event) {
+                Ok(rec) => IpcResponse::Ok {
+                    message: format!("audit sequence {} recorded", rec.sequence),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: format!("failed to record audit event: {err}"),
+                },
+            },
+        }
+    }
+}
+
+/// Accepts and serves one local IPC request on `listener`.
+///
+/// # Errors
+/// Returns `io::Error` if accepting or writing fails.
+pub async fn serve_one_ipc_request(
+    listener: &mut LocalIpcListener,
+    state: &DaemonIpcState,
+) -> io::Result<()> {
+    let mut stream = listener.accept().await?;
+    let line = read_ipc_line(&mut stream).await?;
+    let response = match serde_json::from_str::<IpcEnvelope>(&line) {
+        Ok(env) => state.handle(env),
+        Err(err) => IpcResponse::Error {
+            message: format!("malformed IPC JSON: {err}"),
+        },
+    };
+    let reply = serde_json::to_string(&response)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_ipc_line(&mut stream, &reply).await
+}
+
+/// Sends one authenticated command to the local daemon IPC endpoint and decodes its reply.
+///
+/// # Errors
+/// Returns `io::Error` if the daemon is unreachable or returns invalid JSON.
+pub async fn send_ipc_command(
+    config: &IpcEndpointConfig,
+    token: String,
+    command: DaemonCommand,
+) -> io::Result<IpcResponse> {
+    let mut stream = connect_local_ipc(config).await?;
+    let payload = serde_json::to_string(&IpcEnvelope { token, command })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_ipc_line(&mut stream, &payload).await?;
+    let reply = read_ipc_line(&mut stream).await?;
+    serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}

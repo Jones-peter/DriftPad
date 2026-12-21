@@ -2,8 +2,15 @@
 
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let info = driftpad_daemon::snapshot();
+use driftpad_daemon::{DaemonIpcState, serve_one_ipc_request, snapshot};
+use driftpad_net::{PairingGate, TrustStore};
+use driftpad_platform::{
+    IpcEndpointConfig, LocalIpcListener, default_data_dir, probe_service_privilege,
+};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let info = snapshot();
     let arg = std::env::args().nth(1);
 
     match arg.as_deref() {
@@ -21,10 +28,69 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some("--service-check") => {
+            let svc = probe_service_privilege();
+            println!(
+                "service={} os={} elevated={} session={} console_session={} uac_capable={}",
+                svc.service_name,
+                svc.os,
+                svc.is_elevated,
+                svc.current_session_id,
+                svc.active_console_session_id,
+                svc.can_access_uac_and_lock_screen
+            );
+            println!("install_hint: {}", svc.install_hint);
+            ExitCode::SUCCESS
+        }
+        Some("run") | Some("--service") | Some("--session-helper") => run_daemon().await,
         Some(other) => {
             eprintln!("unknown argument: {other}");
-            eprintln!("usage: driftpadd [--version | --check]");
+            eprintln!(
+                "usage: driftpadd [--version | --check | --service-check | --service | --session-helper | run]"
+            );
             ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_daemon() -> ExitCode {
+    let data_dir = default_data_dir();
+    let config = IpcEndpointConfig::default_for_user();
+    let token = match config.load_or_create_token() {
+        Ok(tok) => tok,
+        Err(err) => {
+            eprintln!("failed to initialize local IPC token: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let trust_store = match TrustStore::load_from_dir(&data_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("failed to load trust store: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = DaemonIpcState::new(&token, trust_store, PairingGate::new());
+    let mut listener = match LocalIpcListener::bind(&config) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("failed to bind local IPC listener: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("driftpadd listening on local IPC ({})", config.address);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("driftpadd shutting down cleanly");
+                return ExitCode::SUCCESS;
+            }
+            res = serve_one_ipc_request(&mut listener, &state) => {
+                if let Err(err) = res {
+                    eprintln!("IPC request error: {err}");
+                }
+            }
         }
     }
 }

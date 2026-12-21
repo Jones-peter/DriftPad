@@ -1,7 +1,7 @@
 {
   "name": "@driftpad/desktop",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,6 +12,8 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/instrument-sans": "^5.2.0",
+    "@fontsource-variable/jetbrains-mono": "^5.2.0",
     "@tauri-apps/api": "^2.10.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

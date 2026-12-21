@@ -107,5 +107,11 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Run release performance budget gate
+        run: cargo test --workspace --release --test perf_budget
+
+      - name: Compile benchmarks
+        run: cargo bench --workspace --no-run
+
       - name: Build workspace
         run: cargo build --workspace

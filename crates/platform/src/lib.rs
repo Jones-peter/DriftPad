@@ -1,6 +1,79 @@
-//! OS-specific capture, injection, clipboard, drag, and monitor backend traits.
+//! OS-specific capture, injection, clipboard, drag, monitor, and local IPC backend traits.
+
+pub mod clipboard;
+pub mod drag;
+pub mod fake;
+pub mod ipc;
+pub mod linux_keymap;
+pub mod linux_wayland;
+pub mod linux_x11;
+pub mod macos;
+pub mod macos_keymap;
+pub mod policy;
+pub mod support_matrix;
+#[cfg(target_os = "windows")]
+pub mod windows;
+pub mod windows_keymap;
+pub mod windows_service;
 
 use core::fmt;
+
+use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
+
+pub use clipboard::{
+    ClipboardBackend, FakeClipboardBackend, NativeClipboardBackend, hash_clipboard_payload,
+};
+pub use drag::{
+    DragFileDescriptor, DragSessionHandle, FakeDragBackend, MacOsFilePromiseDragBackend,
+    NativeDragBackend, NativeDragStage, ShelfFallbackDragBackend, WindowsOleDragBackend,
+    X11XdndDragBackend, native_drag_backend,
+};
+pub use fake::{FakePlatform, InjectedRecord};
+pub use ipc::{
+    IpcEndpointConfig, LocalIpcListener, LocalIpcStream, MAX_IPC_LINE_BYTES, connect_local_ipc,
+    default_data_dir, read_ipc_line, write_ipc_line,
+};
+pub use policy::{
+    ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,
+    system_policy_file_path,
+};
+pub use support_matrix::{DisplaySessionKind, PlatformSupportReport, probe_current_session};
+pub use windows_service::{ServicePrivilegeReport, probe_service_privilege};
+
+/// Fixed-size, zero-heap local input event emitted by OS capture hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawInputEvent {
+    /// Relative mouse motion delta in physical counts.
+    MouseMoveDelta {
+        /// Horizontal delta.
+        dx: i32,
+        /// Vertical delta.
+        dy: i32,
+    },
+    /// Mouse scroll wheel delta.
+    MouseWheel {
+        /// Horizontal scroll delta.
+        dx: i32,
+        /// Vertical scroll delta.
+        dy: i32,
+    },
+    /// Physical mouse button transition.
+    MouseButton {
+        /// Button index (`0..8`).
+        button: u8,
+        /// `true` for pressed, `false` for released.
+        pressed: bool,
+    },
+    /// Physical keyboard key transition using canonical USB HID Usage Page `0x07`.
+    Key {
+        /// Canonical HID keycode.
+        usage: HidUsage,
+        /// `true` for key down, `false` for key up.
+        pressed: bool,
+    },
+    /// OS session locked, entered sleep, or lost secure-input/hook focus.
+    SessionDeactivated,
+}
 
 /// Runtime capabilities probed by the active platform backend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +103,8 @@ pub enum PlatformError {
     },
     /// OS input hook or injection handle failed unexpectedly.
     HookFailure,
+    /// Monitor identifier did not match any active display on this machine.
+    UnknownMonitor(MonitorId),
 }
 
 impl fmt::Display for PlatformError {
@@ -42,49 +117,157 @@ impl fmt::Display for PlatformError {
                 write!(f, "unsupported platform backend: {reason}")
             }
             Self::HookFailure => write!(f, "OS input hook failure"),
+            Self::UnknownMonitor(id) => write!(f, "unknown monitor id {}", id.0),
         }
     }
 }
 
 impl std::error::Error for PlatformError {}
 
-/// Trait implemented by each OS input backend (Windows, macOS, Linux X11/Wayland, and test fakes).
-pub trait InputBackend {
+/// Queries the active display topology of the local machine.
+pub trait MonitorBackend {
+    /// Returns all currently attached monitors with physical geometry and DPI scale.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the display server cannot be queried.
+    fn monitors(&self) -> Result<Vec<MonitorSpec>, PlatformError>;
+}
+
+/// Captures local physical input and optionally suppresses OS delivery while remote.
+pub trait InputCaptureBackend {
     /// Reports which input and desktop features work in the current session.
     fn capabilities(&self) -> PlatformCapabilities;
 
-    /// Releases every currently held key and button immediately.
+    /// Enables or disables local OS input suppression.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the capture hook cannot toggle suppression.
+    fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError>;
+
+    /// Polls the next queued [`RawInputEvent`] without blocking.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the capture hook failed.
+    fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError>;
+
+    /// Warps the local OS cursor to a monitor-local physical coordinate on return from remote.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the monitor is unknown or warp fails.
+    fn warp_local_cursor(
+        &mut self,
+        monitor_id: MonitorId,
+        x_px: i32,
+        y_px: i32,
+    ) -> Result<(), PlatformError>;
+}
+
+/// Injects remote mouse, scroll, and keyboard input on a controlled client machine.
+pub trait InputInjectionBackend {
+    /// Injects a relative cursor motion delta, returning the resulting monitor-local position.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if injection fails.
+    fn move_cursor_delta(
+        &mut self,
+        dx: i32,
+        dy: i32,
+    ) -> Result<(MonitorId, i32, i32), PlatformError>;
+
+    /// Warps the client cursor to an exact monitor-local physical coordinate.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the monitor is unknown or warp fails.
+    fn warp_cursor(
+        &mut self,
+        monitor_id: MonitorId,
+        x_px: i32,
+        y_px: i32,
+    ) -> Result<(), PlatformError>;
+
+    /// Injects mouse scroll wheel ticks.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if injection fails.
+    fn inject_scroll(&mut self, dx: i32, dy: i32) -> Result<(), PlatformError>;
+
+    /// Injects a mouse button press or release.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if injection fails.
+    fn inject_button(&mut self, button: u8, pressed: bool) -> Result<(), PlatformError>;
+
+    /// Injects a physical HID key press or release.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if injection fails.
+    fn inject_key(&mut self, usage: HidUsage, pressed: bool) -> Result<(), PlatformError>;
+
+    /// Releases every currently held injected key and mouse button immediately.
     ///
     /// # Errors
     /// Returns [`PlatformError`] if the OS rejects synthetic input release.
     fn release_all(&mut self) -> Result<(), PlatformError>;
 }
 
+/// Creates the native OS monitor backend for the current target platform.
+///
+/// # Errors
+/// Returns [`PlatformError::UnsupportedBackend`] if no graphical display server is active.
+pub fn native_monitor_backend() -> Result<Box<dyn MonitorBackend + Send>, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsMonitorBackend::new()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacOsMonitorBackend::new(
+            macos::NativeQuartzDriver::default(),
+        )))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let env = linux_wayland::WaylandEnvironment::from_env();
+        if env.is_wayland() {
+            Ok(Box::new(linux_wayland::WaylandMonitorBackend::new(env)))
+        } else {
+            Ok(Box::new(linux_x11::X11MonitorBackend::new()))
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err(PlatformError::UnsupportedBackend {
+            reason: "unsupported operating system",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{InputBackend, PlatformCapabilities, PlatformError};
-
-    #[derive(Debug, Default)]
-    struct StubBackend {
-        released: bool,
-    }
-
-    impl InputBackend for StubBackend {
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::default()
-        }
-
-        fn release_all(&mut self) -> Result<(), PlatformError> {
-            self.released = true;
-            Ok(())
-        }
-    }
+    use super::{
+        FakePlatform, InputCaptureBackend, InputInjectionBackend, MonitorBackend,
+        probe_current_session,
+    };
+    use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
 
     #[test]
-    fn stub_backend_releases_cleanly() {
-        let mut backend = StubBackend::default();
-        assert!(!backend.capabilities().can_capture_input);
-        assert!(backend.release_all().is_ok());
-        assert!(backend.released);
+    fn fake_platform_releases_held_inputs_cleanly() {
+        let mut fake = FakePlatform::new(vec![MonitorSpec {
+            id: MonitorId(1),
+            phys_x: 0,
+            phys_y: 0,
+            phys_width: 1920,
+            phys_height: 1080,
+            scale_percent: 100,
+        }]);
+        assert!(fake.capabilities().can_capture_input);
+        assert_eq!(fake.monitors().unwrap().len(), 1);
+        fake.inject_key(HidUsage(0x04), true).unwrap();
+        fake.inject_button(0, true).unwrap();
+        assert!(!fake.injected_held().is_empty());
+
+        fake.release_all().unwrap();
+        assert!(fake.injected_held().is_empty());
+        assert!(!probe_current_session().os.is_empty());
     }
 }

@@ -1,0 +1,775 @@
+//! Windows input capture (WH_MOUSE_LL/WH_KEYBOARD_LL + Raw Input), SendInput injection, and DPI v2 monitors.
+
+use std::cell::UnsafeCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+
+use driftpad_core::HeldInputSet;
+use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
+    MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetCursorPos, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+};
+use windows_sys::core::BOOL;
+
+use crate::windows_keymap::{hid_to_scancode, scancode_to_hid};
+use crate::{
+    InputCaptureBackend, InputInjectionBackend, MonitorBackend, PlatformCapabilities,
+    PlatformError, RawInputEvent,
+};
+
+/// Tag stamped onto `dwExtraInfo` of Driftpad-injected inputs so local hooks ignore self-injection.
+const DRIFTPAD_INJECTED_TAG: usize = 0x4452_4946_5450; // "DRIFTP"
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+const RING_CAPACITY: usize = 4096;
+const RING_MASK: usize = RING_CAPACITY - 1;
+
+/// Enables Per-Monitor DPI Awareness v2 for the current Windows process.
+pub fn enable_per_monitor_dpi_v2() {
+    #[allow(unsafe_code)]
+    // SAFETY: SetProcessDpiAwarenessContext is thread-safe to call once at startup and ignores
+    // duplicate calls cleanly by returning 0 without undefined behavior.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Lock-free single-producer / single-consumer ring buffer for Win32 low-level hook callbacks.
+struct EventRing {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: [UnsafeCell<RawInputEvent>; RING_CAPACITY],
+}
+
+#[allow(unsafe_code)]
+// SAFETY: Single producer (hook thread) writes only to `slots[head & RING_MASK]` before Release
+// advancing `head`; single consumer (engine thread) reads only from `slots[tail & RING_MASK]`
+// after Acquire reading `head` and before Release advancing `tail`.
+unsafe impl Sync for EventRing {}
+
+impl EventRing {
+    const fn new() -> Self {
+        Self {
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: [const { UnsafeCell::new(RawInputEvent::SessionDeactivated) }; RING_CAPACITY],
+        }
+    }
+
+    fn push(&self, event: RawInputEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= RING_CAPACITY {
+            return false;
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: Only the single producer thread calls `push`, and `head - tail < RING_CAPACITY`
+        // guarantees the consumer is not reading this slot.
+        unsafe {
+            *self.slots[head & RING_MASK].get() = event;
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn pop(&self) -> Option<RawInputEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: Only the single consumer calls `pop`, and `tail != head` after Acquire load of
+        // `head` guarantees the producer has finished writing this slot.
+        let event = unsafe { *self.slots[tail & RING_MASK].get() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(event)
+    }
+
+    fn clear(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
+}
+
+static HOOK_RING: EventRing = EventRing::new();
+static SUPPRESS_LOCAL: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Windows monitor provider using `EnumDisplayMonitors` + `GetDpiForMonitor`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsMonitorBackend;
+
+impl WindowsMonitorBackend {
+    /// Creates a new Windows monitor backend and enables Per-Monitor DPI v2.
+    #[must_use]
+    pub fn new() -> Self {
+        enable_per_monitor_dpi_v2();
+        Self
+    }
+}
+
+struct EnumMonitorsState {
+    monitors: Vec<(bool, MonitorSpec)>,
+    next_id: u32,
+}
+
+#[allow(unsafe_code)]
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    if data == 0 {
+        return 0;
+    }
+    // SAFETY: `data` is a valid pointer to `EnumMonitorsState` created on the stack in
+    // `WindowsMonitorBackend::monitors` for the synchronous duration of `EnumDisplayMonitors`.
+    let state = unsafe { &mut *(data as *mut EnumMonitorsState) };
+
+    // SAFETY: Zero-initialized `MONITORINFOEXW` with `cbSize` set is valid for `GetMonitorInfoW`.
+    let mut info: MONITORINFOEXW = unsafe { zeroed() };
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+
+    // SAFETY: `hmonitor` is provided by Windows; `&mut info.monitorInfo` is a valid `MONITORINFOEXW`.
+    let ok =
+        unsafe { GetMonitorInfoW(hmonitor, (&raw mut info.monitorInfo).cast::<MONITORINFO>()) };
+    if ok == 0 {
+        return 1;
+    }
+
+    let rect = info.monitorInfo.rcMonitor;
+    let width = rect.right.saturating_sub(rect.left).max(1) as u32;
+    let height = rect.bottom.saturating_sub(rect.top).max(1) as u32;
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    // SAFETY: `GetDpiForMonitor` writes into stack-allocated `dpi_x` and `dpi_y`.
+    let hr =
+        unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) };
+    let scale_percent = if hr == 0 && dpi_x > 0 {
+        ((dpi_x.saturating_mul(100).saturating_add(48)) / 96).clamp(25, 1_000) as u16
+    } else {
+        100
+    };
+
+    let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+    let id = MonitorId(state.next_id);
+    state.next_id = state.next_id.saturating_add(1);
+
+    state.monitors.push((
+        is_primary,
+        MonitorSpec {
+            id,
+            phys_x: rect.left,
+            phys_y: rect.top,
+            phys_width: width,
+            phys_height: height,
+            scale_percent,
+        },
+    ));
+    1
+}
+
+impl MonitorBackend for WindowsMonitorBackend {
+    fn monitors(&self) -> Result<Vec<MonitorSpec>, PlatformError> {
+        let mut state = EnumMonitorsState {
+            monitors: Vec::new(),
+            next_id: 1,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `EnumDisplayMonitors` synchronously invokes `enum_monitor_proc` with `&mut state`
+        // before returning, so the pointer remains valid for the entire callback lifetime.
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(enum_monitor_proc),
+                (&raw mut state) as LPARAM,
+            )
+        };
+        if ok == 0 {
+            return Err(PlatformError::HookFailure);
+        }
+        // Sort primary monitor first, then by (phys_x, phys_y) deterministically.
+        state.monitors.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.phys_x.cmp(&b.1.phys_x))
+                .then_with(|| a.1.phys_y.cmp(&b.1.phys_y))
+        });
+        Ok(state.monitors.into_iter().map(|(_, spec)| spec).collect())
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        // SAFETY: Windows guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
+        let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if kb.dwExtraInfo != DRIFTPAD_INJECTED_TAG {
+            let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+            let pressed = match wparam as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => true,
+                WM_KEYUP | WM_SYSKEYUP => false,
+                _ => (kb.flags & LLKHF_UP) == 0,
+            };
+            if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended) {
+                let _ = HOOK_RING.push(RawInputEvent::Key { usage, pressed });
+            }
+            if SUPPRESS_LOCAL.load(Ordering::Acquire) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: Standard Win32 hook chain forwarding.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        // SAFETY: Windows guarantees `lparam` points to a valid `MSLLHOOKSTRUCT` when `code >= 0`.
+        let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        if ms.dwExtraInfo != DRIFTPAD_INJECTED_TAG {
+            let msg = wparam as u32;
+            let hi_word = ((ms.mouseData >> 16) & 0xFFFF) as i16;
+            let event = match msg {
+                WM_LBUTTONDOWN => Some(RawInputEvent::MouseButton {
+                    button: 0,
+                    pressed: true,
+                }),
+                WM_LBUTTONUP => Some(RawInputEvent::MouseButton {
+                    button: 0,
+                    pressed: false,
+                }),
+                WM_RBUTTONDOWN => Some(RawInputEvent::MouseButton {
+                    button: 1,
+                    pressed: true,
+                }),
+                WM_RBUTTONUP => Some(RawInputEvent::MouseButton {
+                    button: 1,
+                    pressed: false,
+                }),
+                WM_MBUTTONDOWN => Some(RawInputEvent::MouseButton {
+                    button: 2,
+                    pressed: true,
+                }),
+                WM_MBUTTONUP => Some(RawInputEvent::MouseButton {
+                    button: 2,
+                    pressed: false,
+                }),
+                WM_XBUTTONDOWN => {
+                    let btn = if hi_word == 1 { 3 } else { 4 };
+                    Some(RawInputEvent::MouseButton {
+                        button: btn,
+                        pressed: true,
+                    })
+                }
+                WM_XBUTTONUP => {
+                    let btn = if hi_word == 1 { 3 } else { 4 };
+                    Some(RawInputEvent::MouseButton {
+                        button: btn,
+                        pressed: false,
+                    })
+                }
+                WM_MOUSEWHEEL => Some(RawInputEvent::MouseWheel {
+                    dx: 0,
+                    dy: i32::from(hi_word),
+                }),
+                WM_MOUSEHWHEEL => Some(RawInputEvent::MouseWheel {
+                    dx: i32::from(hi_word),
+                    dy: 0,
+                }),
+                _ => None,
+            };
+            if let Some(ev) = event {
+                let _ = HOOK_RING.push(ev);
+            }
+            if SUPPRESS_LOCAL.load(Ordering::Acquire) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: Standard Win32 hook chain forwarding.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "system" fn raw_input_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_INPUT => {
+            // SAFETY: Zero-initialized `RAWINPUT` is valid before `GetRawInputData` populates it.
+            let mut raw: RAWINPUT = unsafe { zeroed() };
+            let mut size = size_of::<RAWINPUT>() as u32;
+            // SAFETY: `raw` is stack-allocated and `size` matches `size_of::<RAWINPUT>()`.
+            let read = unsafe {
+                GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    (&raw mut raw).cast(),
+                    &raw mut size,
+                    size_of::<RAWINPUTHEADER>() as u32,
+                )
+            };
+            if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE` selects the `mouse` union arm.
+                let mouse = unsafe { raw.data.mouse };
+                if mouse.lLastX != 0 || mouse.lLastY != 0 {
+                    let _ = HOOK_RING.push(RawInputEvent::MouseMoveDelta {
+                        dx: mouse.lLastX,
+                        dy: mouse.lLastY,
+                    });
+                }
+            }
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            let reason = wparam as u32;
+            if reason == WTS_SESSION_LOCK || reason == WTS_CONSOLE_DISCONNECT {
+                SUPPRESS_LOCAL.store(false, Ordering::Release);
+                let _ = HOOK_RING.push(RawInputEvent::SessionDeactivated);
+            }
+            0
+        }
+        _ => {
+            // SAFETY: Standard Win32 default window procedure forwarding.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+/// Windows low-level hook + Raw Input capture backend running on a high-priority message pump thread.
+#[derive(Debug)]
+pub struct WindowsCaptureBackend {
+    thread_id: AtomicU32,
+    worker: Option<JoinHandle<()>>,
+    monitors: WindowsMonitorBackend,
+}
+
+impl WindowsCaptureBackend {
+    /// Starts the dedicated Windows input hook + Raw Input capture thread.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError::HookFailure`] if another capture instance is active or hooks fail.
+    pub fn start() -> Result<Self, PlatformError> {
+        enable_per_monitor_dpi_v2();
+        if CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err(PlatformError::HookFailure);
+        }
+        HOOK_RING.clear();
+        SUPPRESS_LOCAL.store(false, Ordering::Release);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u32, PlatformError>>();
+        let handle = thread::Builder::new()
+            .name("driftpad-win-hooks".to_owned())
+            .spawn(move || {
+                run_win_hook_thread(tx);
+            })
+            .map_err(|_| {
+                CAPTURE_ACTIVE.store(false, Ordering::Release);
+                PlatformError::HookFailure
+            })?;
+
+        match rx.recv() {
+            Ok(Ok(tid)) => Ok(Self {
+                thread_id: AtomicU32::new(tid),
+                worker: Some(handle),
+                monitors: WindowsMonitorBackend::new(),
+            }),
+            _ => {
+                let _ = handle.join();
+                CAPTURE_ACTIVE.store(false, Ordering::Release);
+                Err(PlatformError::HookFailure)
+            }
+        }
+    }
+}
+
+fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformError>>) {
+    #[allow(unsafe_code)]
+    // SAFETY: Win32 thread priority, hidden message window, Raw Input registration, and low-level
+    // hooks are created, pumped, and unconditionally torn down on this single OS thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let tid = GetCurrentThreadId();
+        let hinstance = GetModuleHandleW(null());
+
+        let class_name: Vec<u16> = "DriftpadRawInputMsgWin\0".encode_utf16().collect();
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(raw_input_wnd_proc);
+        wc.hInstance = hinstance;
+        wc.lpszClassName = class_name.as_ptr();
+        let _ = RegisterClassW(&raw const wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+
+        if !hwnd.is_null() {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            let _ = RegisterRawInputDevices(&raw const rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        }
+
+        let kb_hook: HHOOK =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), null_mut(), 0);
+        let ms_hook: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), null_mut(), 0);
+        if kb_hook.is_null() || ms_hook.is_null() {
+            if !kb_hook.is_null() {
+                let _ = UnhookWindowsHookEx(kb_hook);
+            }
+            if !ms_hook.is_null() {
+                let _ = UnhookWindowsHookEx(ms_hook);
+            }
+            if !hwnd.is_null() {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = ready_tx.send(Err(PlatformError::HookFailure));
+            return;
+        }
+
+        let _ = ready_tx.send(Ok(tid));
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&raw const msg);
+        }
+
+        SUPPRESS_LOCAL.store(false, Ordering::Release);
+        let _ = UnhookWindowsHookEx(kb_hook);
+        let _ = UnhookWindowsHookEx(ms_hook);
+        if !hwnd.is_null() {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+impl Drop for WindowsCaptureBackend {
+    fn drop(&mut self) {
+        SUPPRESS_LOCAL.store(false, Ordering::Release);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: Posting `WM_QUIT` to the hook thread id cleanly terminates `GetMessageW`.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        CAPTURE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl InputCaptureBackend for WindowsCaptureBackend {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            can_capture_input: true,
+            can_inject_input: true,
+            can_sync_clipboard: true,
+            can_native_drag: false,
+        }
+    }
+
+    fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError> {
+        SUPPRESS_LOCAL.store(suppress, Ordering::Release);
+        Ok(())
+    }
+
+    fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError> {
+        Ok(HOOK_RING.pop())
+    }
+
+    fn warp_local_cursor(
+        &mut self,
+        monitor_id: MonitorId,
+        x_px: i32,
+        y_px: i32,
+    ) -> Result<(), PlatformError> {
+        let list = self.monitors.monitors()?;
+        let Some(mon) = list.iter().find(|m| m.id == monitor_id) else {
+            return Err(PlatformError::UnknownMonitor(monitor_id));
+        };
+        let abs_x = mon.phys_x.saturating_add(x_px);
+        let abs_y = mon.phys_y.saturating_add(y_px);
+        #[allow(unsafe_code)]
+        // SAFETY: `SetCursorPos` takes plain screen coordinates and has no pointer preconditions.
+        let ok = unsafe { SetCursorPos(abs_x, abs_y) };
+        if ok == 0 {
+            Err(PlatformError::HookFailure)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Windows `SendInput` scan-code & mouse injection backend with drop-time fail-safe key release.
+#[derive(Debug, Default)]
+pub struct WindowsInjectionBackend {
+    monitors: WindowsMonitorBackend,
+    held: HeldInputSet,
+}
+
+impl WindowsInjectionBackend {
+    /// Creates a new Windows input injector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            monitors: WindowsMonitorBackend::new(),
+            held: HeldInputSet::new(),
+        }
+    }
+
+    fn send_single_input(input: INPUT) -> Result<(), PlatformError> {
+        #[allow(unsafe_code)]
+        // SAFETY: `&input` points to a single valid initialized `INPUT` struct of `size_of::<INPUT>()`.
+        let sent = unsafe { SendInput(1, &raw const input, size_of::<INPUT>() as i32) };
+        if sent == 1 {
+            Ok(())
+        } else {
+            Err(PlatformError::HookFailure)
+        }
+    }
+}
+
+impl Drop for WindowsInjectionBackend {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+    }
+}
+
+impl InputInjectionBackend for WindowsInjectionBackend {
+    fn move_cursor_delta(
+        &mut self,
+        dx: i32,
+        dy: i32,
+    ) -> Result<(MonitorId, i32, i32), PlatformError> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: DRIFTPAD_INJECTED_TAG,
+                },
+            },
+        };
+        Self::send_single_input(input)?;
+
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        #[allow(unsafe_code)]
+        // SAFETY: `&mut pt` is a valid stack-allocated `POINT`.
+        unsafe {
+            let _ = GetCursorPos(&raw mut pt);
+        }
+        let monitors = self.monitors.monitors()?;
+        if let Some(mon) = monitors.iter().find(|m| {
+            pt.x >= m.phys_x
+                && pt.x < m.phys_x.saturating_add(m.phys_width as i32)
+                && pt.y >= m.phys_y
+                && pt.y < m.phys_y.saturating_add(m.phys_height as i32)
+        }) {
+            return Ok((mon.id, pt.x - mon.phys_x, pt.y - mon.phys_y));
+        }
+        let fallback_id = monitors.first().map_or(MonitorId(1), |m| m.id);
+        Ok((fallback_id, pt.x, pt.y))
+    }
+
+    fn warp_cursor(
+        &mut self,
+        monitor_id: MonitorId,
+        x_px: i32,
+        y_px: i32,
+    ) -> Result<(), PlatformError> {
+        let list = self.monitors.monitors()?;
+        let Some(mon) = list.iter().find(|m| m.id == monitor_id) else {
+            return Err(PlatformError::UnknownMonitor(monitor_id));
+        };
+        let abs_x = mon.phys_x.saturating_add(x_px);
+        let abs_y = mon.phys_y.saturating_add(y_px);
+        #[allow(unsafe_code)]
+        // SAFETY: `SetCursorPos` takes plain screen coordinates.
+        let ok = unsafe { SetCursorPos(abs_x, abs_y) };
+        if ok == 0 {
+            Err(PlatformError::HookFailure)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn inject_scroll(&mut self, dx: i32, dy: i32) -> Result<(), PlatformError> {
+        if dy != 0 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: dy as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: DRIFTPAD_INJECTED_TAG,
+                    },
+                },
+            };
+            Self::send_single_input(input)?;
+        }
+        if dx != 0 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: dx as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: DRIFTPAD_INJECTED_TAG,
+                    },
+                },
+            };
+            Self::send_single_input(input)?;
+        }
+        Ok(())
+    }
+
+    fn inject_button(&mut self, button: u8, pressed: bool) -> Result<(), PlatformError> {
+        let (flags, data) = match (button, pressed) {
+            (0, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
+            (0, false) => (MOUSEEVENTF_LEFTUP, 0u32),
+            (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
+            (1, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+            (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+            (2, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
+            (3, true) => (MOUSEEVENTF_XDOWN, 1u32),
+            (3, false) => (MOUSEEVENTF_XUP, 1u32),
+            (4, true) => (MOUSEEVENTF_XDOWN, 2u32),
+            (4, false) => (MOUSEEVENTF_XUP, 2u32),
+            _ => return Ok(()),
+        };
+        if pressed {
+            self.held.press_button(button);
+        } else {
+            self.held.release_button(button);
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: DRIFTPAD_INJECTED_TAG,
+                },
+            },
+        };
+        Self::send_single_input(input)
+    }
+
+    fn inject_key(&mut self, usage: HidUsage, pressed: bool) -> Result<(), PlatformError> {
+        let Some((scancode, extended)) = hid_to_scancode(usage) else {
+            return Ok(());
+        };
+        if pressed {
+            self.held.press_key(usage);
+        } else {
+            self.held.release_key(usage);
+        }
+        let mut flags = KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scancode,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: DRIFTPAD_INJECTED_TAG,
+                },
+            },
+        };
+        Self::send_single_input(input)
+    }
+
+    fn release_all(&mut self) -> Result<(), PlatformError> {
+        let mut keys = Vec::new();
+        let mut buttons = Vec::new();
+        self.held.drain_all(|k| keys.push(k), |b| buttons.push(b));
+        for key in keys {
+            let _ = self.inject_key(key, false);
+        }
+        for button in buttons {
+            let _ = self.inject_button(button, false);
+        }
+        Ok(())
+    }
+}

@@ -7,8 +7,22 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-driftpad-protocol.workspace = true
+blake3.workspace = true
+bytes.workspace = true
 driftpad-core.workspace = true
+driftpad-protocol.workspace = true
+mdns-sd.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spake2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+driftpad-transfer.workspace = true
 
 [lints]
 workspace = true

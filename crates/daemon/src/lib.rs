@@ -1,7 +1,21 @@
-//! Headless Driftpad engine and local IPC host.
+//! Headless Driftpad engine, persistent configuration, and local IPC host.
+
+pub mod audit;
+pub mod config;
+pub mod ipc;
 
 use driftpad_core::{DeviceRole, SwitchState};
 use driftpad_protocol::ProtocolVersion;
+
+pub use audit::{AuditEventKind, AuditLogger, AuditRecord};
+pub use config::{
+    AppSettings, DaemonPersistentConfig, DeskMonitorEntry, RedactedDiagnostics,
+    apply_managed_policy,
+};
+pub use ipc::{
+    DaemonCommand, DaemonIpcState, IpcEnvelope, IpcResponse, MonitorSummary, send_ipc_command,
+    serve_one_ipc_request,
+};
 
 /// Lightweight status snapshot reported by the headless daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +30,7 @@ pub struct DaemonSnapshot {
     pub role: DeviceRole,
 }
 
-/// Returns the initial skeleton daemon status snapshot.
+/// Returns the current daemon status snapshot.
 #[must_use]
 pub const fn snapshot() -> DaemonSnapshot {
     DaemonSnapshot {

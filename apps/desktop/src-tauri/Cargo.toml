@@ -16,10 +16,13 @@ tauri-build.workspace = true
 [dependencies]
 driftpad-core.workspace = true
 driftpad-daemon.workspace = true
+driftpad-net.workspace = true
+driftpad-platform.workspace = true
 driftpad-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

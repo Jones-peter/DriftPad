@@ -1,0 +1,21 @@
+[package]
+name = "driftpad-fuzz"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+driftpad-protocol = { path = "../crates/protocol" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "decode_protocol"
+path = "fuzz_targets/decode_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
