@@ -1,4 +1,6 @@
-//! Optional mDNS LAN peer discovery (`_driftpad._udp.local.`).
+//! Optional mDNS LAN peer discovery (`_driftpad._udp.local.`) and local LAN IP detection.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 use driftpad_protocol::PROTOCOL_VERSION;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -7,6 +9,24 @@ use crate::error::NetError;
 
 /// DNS-SD service type advertised by Driftpad peers on the local network.
 pub const MDNS_SERVICE_TYPE: &str = "_driftpad._udp.local.";
+
+/// Detects the machine's primary local LAN IPv4 address using the OS routing table
+/// without transmitting any network packets.
+#[must_use]
+pub fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for probe in ["10.255.255.255:1", "192.0.2.1:80", "1.1.1.1:80"] {
+        if socket.connect(probe).is_ok()
+            && let Ok(SocketAddr::V4(v4)) = socket.local_addr()
+        {
+            let ip = *v4.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
 
 /// Managed LAN discovery handle that can be disabled cleanly by company policy.
 pub struct LanDiscovery {

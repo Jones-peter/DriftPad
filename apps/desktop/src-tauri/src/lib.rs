@@ -6,7 +6,9 @@ use driftpad_daemon::{
     AuditEventKind, DaemonCommand, DaemonIpcState, DaemonPersistentConfig, IpcEnvelope,
     IpcResponse, send_ipc_command,
 };
-use driftpad_net::{DeviceIdentity, PairingGate, QuicEndpoint, TrustStore};
+use driftpad_net::{
+    DeviceIdentity, IncomingQuicEvent, LanDiscovery, PairingGate, QuicEndpoint, TrustStore,
+};
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use serde::Serialize;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -147,9 +149,18 @@ async fn pair_with_peer(
                 message: format!("Paired with {} ({})", peer.display_name, peer.peer_id_hex),
             })
         }
-        Err(err) => Ok(IpcResponse::Error {
-            message: err.to_string(),
-        }),
+        Err(err) => {
+            let msg = err.to_string();
+            let friendly = if msg.contains("timed out") {
+                format!(
+                    "Connection timed out reaching {address}. Make sure Driftpad is open on the other computer, both computers are on the same LAN, and Windows/OS Firewall allows UDP port {}. ({msg})",
+                    remote_addr.port()
+                )
+            } else {
+                msg
+            };
+            Ok(IpcResponse::Error { message: friendly })
+        }
     }
 }
 
@@ -193,9 +204,79 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
 /// # Errors
 /// Returns [`tauri::Error`] if the Tauri runtime fails to initialize.
 pub fn run() -> Result<(), tauri::Error> {
+    let bridge_state = DesktopBridgeState::initialize();
+    let quic_state = bridge_state.embedded_state.clone();
+
     tauri::Builder::default()
-        .manage(DesktopBridgeState::initialize())
-        .setup(|app| {
+        .manage(bridge_state)
+        .setup(move |app| {
+            // Spawn the live background QUIC UDP listener & mDNS announcer so incoming
+            // 6-digit SPAKE2 pairing requests and pinned peers succeed immediately.
+            let listener_state = quic_state.clone();
+            tauri::async_runtime::spawn(async move {
+                let data_dir = listener_state.data_dir().to_path_buf();
+                let port = listener_state.listen_port();
+                let machine_name = listener_state.machine_name();
+                let bind_addr: SocketAddr = match format!("0.0.0.0:{port}").parse() {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        listener_state.set_quic_status(false, Some(err.to_string()));
+                        return;
+                    }
+                };
+                let identity = match DeviceIdentity::load_or_generate(&data_dir, &machine_name) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        listener_state.set_quic_status(false, Some(err.to_string()));
+                        return;
+                    }
+                };
+                let trust = listener_state.trust_store().clone();
+                let gate = listener_state.pairing_gate().clone();
+                let ep = match QuicEndpoint::bind(bind_addr, identity, trust.clone(), gate) {
+                    Ok(ep) => ep,
+                    Err(err) => {
+                        listener_state.set_quic_status(
+                            false,
+                            Some(format!("Could not bind UDP port {port}: {err}")),
+                        );
+                        return;
+                    }
+                };
+                let _discovery = LanDiscovery::start(
+                    listener_state.lan_discovery_enabled(),
+                    &machine_name,
+                    port,
+                );
+                listener_state.set_quic_status(true, None);
+
+                loop {
+                    match ep.accept_incoming_event().await {
+                        Ok(IncomingQuicEvent::Paired(peer)) => {
+                            let _ = trust.save_to_dir(&data_dir);
+                            let _ =
+                                listener_state
+                                    .audit_logger()
+                                    .append(AuditEventKind::PeerPaired {
+                                        peer_id_hex: peer.peer_id_hex,
+                                        display_name: peer.display_name,
+                                    });
+                        }
+                        Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
+                            let _ = listener_state.audit_logger().append(
+                                AuditEventKind::PeerConnected {
+                                    peer_id_hex: conn.peer_fingerprint().to_hex()[..32].to_owned(),
+                                    role: "peer".to_owned(),
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            // Keep accepting subsequent pairing/pinned connections cleanly.
+                        }
+                    }
+                }
+            });
+
             let show_item = MenuItemBuilder::new("Open Driftpad Desk")
                 .id("show")
                 .build(app)?;

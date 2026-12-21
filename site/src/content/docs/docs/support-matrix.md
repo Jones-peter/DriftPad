@@ -17,6 +17,6 @@ Driftpad isolates all OS-specific code inside `crates/platform` behind cross-pla
 
 ## Known Platform Limits & Required Permissions
 
-- **Windows**: UAC prompts, lock screen, and elevated windows block input hooks in a standard user process. Lock screen transitions (`WM_WTSSESSION_CHANGE`) immediately release local suppression and held keys. An optional Windows Service helper lands in Phase 6.
+- **Windows**: UAC prompts, lock screen, and elevated windows block input hooks in a standard user process. Lock screen transitions (`WM_WTSSESSION_CHANGE`) immediately release local suppression and held keys. Run `driftpad service-status` to inspect privilege state and optional `DriftpadService` + `--session-helper` setup.
 - **macOS**: Requires **Accessibility** and **Input Monitoring** under *System Settings -> Privacy & Security*. When macOS activates **Secure Keyboard Entry** (password fields, `sudo` prompts), Driftpad pauses capture and returns control locally rather than leaking or stalling.
 - **Linux Wayland**: Compositors enforce explicit portal consent prompts and restrict direct global clipboard/drag access; Driftpad surfaces exact session capabilities at startup via `driftpad doctor` and provides the Drop Shelf window for file transfer.

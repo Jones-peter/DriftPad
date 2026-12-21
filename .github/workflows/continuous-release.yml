@@ -4,13 +4,26 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "*.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: continuous-release
-  cancel-in-progress: false
+  group: continuous-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Faster release builds on CI runners without sacrificing runtime speed
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build:
@@ -33,8 +46,8 @@ jobs:
             tauri-args: --bundles deb,appimage
           - platform: macOS
             os: macos-latest
-            bundle-paths: target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            tauri-args: --target universal-apple-darwin --bundles dmg
+            bundle-paths: target/release/bundle/dmg/*.dmg
+            tauri-args: --bundles dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -69,10 +82,9 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-
-      - name: Install macOS universal targets
-        if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        with:
+          shared-key: "continuous-${{ matrix.platform }}"
+          cache-all-crates: true
 
       - name: Build installers
         run: pnpm tauri build ${{ matrix.tauri-args }}

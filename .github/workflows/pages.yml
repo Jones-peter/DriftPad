@@ -41,6 +41,8 @@ jobs:
           enablement: true
 
       - name: Build site
+        env:
+          ASTRO_TELEMETRY_DISABLED: "1"
         run: pnpm --filter @driftpad/site build
 
       - name: Upload Pages artifact

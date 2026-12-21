@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { DriftpadLogo } from "./components/DriftpadLogo";
 import {
   connectToPeer,
   createFallbackSnapshot,
@@ -23,7 +24,7 @@ import {
 } from "./deskLayout";
 import { t } from "./i18n";
 
-type ActiveTab = "arrange" | "transfers" | "devices" | "settings";
+type ActiveTab = "home" | "arrange" | "transfers" | "settings";
 
 interface QueuedTransfer {
   id: string;
@@ -36,7 +37,7 @@ interface QueuedTransfer {
 
 const CANVAS_SCALE = 0.14;
 const CANVAS_ORIGIN_X = 96;
-const CANVAS_ORIGIN_Y = 96;
+const CANVAS_ORIGIN_Y = 72;
 
 const SETTINGS_CATALOG: SettingCatalogItem[] = [
   {
@@ -133,19 +134,31 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     id: "audit_export",
     category: "security",
     title: "Local audit log export (JSON)",
-    description: "Export tamper-evident BLAKE3-chained pairing, connection, and transfer metadata (zero contents).",
+    description: "Export tamper-evident BLAKE3-chained pairing, connection, and transfer metadata.",
   },
 ];
 
+function deriveDefaultRemotePlaceholder(localLan: string): string {
+  const parts = localLan.split(":");
+  const ip = parts[0] ?? "192.168.1.42";
+  const port = parts[1] ?? "24800";
+  const octets = ip.split(".");
+  if (octets.length === 4) {
+    return `${octets[0]}.${octets[1]}.${octets[2]}.:${port}`;
+  }
+  return `192.168.1.42:${port}`;
+}
+
 export function App() {
+  const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(() => createFallbackSnapshot());
-  const [activeTab, setActiveTab] = useState<ActiveTab>("arrange");
-  const [showOnboarding, setShowOnboarding] = useState(false);
-  const [onboardingStep, setOnboardingStep] = useState<1 | 2 | 3>(1);
+  const [activeTab, setActiveTab] = useState<ActiveTab>("home");
   const [pairingCode, setPairingCode] = useState<string | null>(null);
-  const [peerAddress, setPeerAddress] = useState("192.168.1.42:24800");
+  const [peerAddress, setPeerAddress] = useState("");
   const [peerCodeInput, setPeerCodeInput] = useState("");
-  const [pairNotice, setPairNotice] = useState<string | null>(null);
+  const [pairNotice, setPairNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [dragState, setDragState] = useState<{
     key: string;
     startClientX: number;
@@ -161,15 +174,19 @@ export function App() {
   const [transferTarget, setTransferTarget] = useState("Laptop (unpaired preview)");
 
   useEffect(() => {
-    void fetchUiSnapshot().then((loaded) => {
+    let active = true;
+    const minDelay = new Promise((resolve) => window.setTimeout(resolve, 350));
+    void Promise.all([fetchUiSnapshot(), minDelay]).then(([loaded]) => {
+      if (!active) return;
       setSnapshot(loaded);
-      if (!loaded.config.onboarding_completed) {
-        setShowOnboarding(true);
-      }
       if (loaded.active_pairing_code) {
         setPairingCode(loaded.active_pairing_code);
       }
+      setIsLoading(false);
     });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const theme = snapshot.config.settings.theme;
@@ -184,6 +201,14 @@ export function App() {
     }, 60);
     return () => window.clearInterval(id);
   }, [previewCursor]);
+
+  const copyText = (key: string, value: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(value);
+    }
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+  };
 
   const updateConfig = (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => {
     setSnapshot((prev) => {
@@ -231,10 +256,6 @@ export function App() {
     }));
   };
 
-  const handleMonitorPointerUp = () => {
-    setDragState(null);
-  };
-
   const handleMonitorKeyDown = (mon: DeskMonitorEntry, e: KeyboardEvent<HTMLButtonElement>) => {
     const step = e.shiftKey ? 96 : 24;
     let dx = 0;
@@ -265,50 +286,70 @@ export function App() {
     try {
       const code = await requestPairingCode(60);
       setPairingCode(code);
+      setPairNotice({
+        kind: "ok",
+        text: `Pairing window open for 60s. On the other computer, enter ${snapshot.local_lan_address} and code ${code.slice(0, 3)} ${code.slice(3)}.`,
+      });
     } catch (err) {
-      setPairNotice(err instanceof Error ? err.message : "Could not generate pairing code.");
+      setPairNotice({
+        kind: "warn",
+        text: err instanceof Error ? err.message : "Could not generate pairing code.",
+      });
     }
   };
 
-  const handleConnectPeer = async () => {
+  const handlePairConnect = async () => {
+    const trimmedAddr = peerAddress.trim();
+    const trimmedCode = peerCodeInput.replace(/\s+/g, "");
+    if (!trimmedAddr.includes(":")) {
+      setPairNotice({ kind: "warn", text: t("error.invalidAddress") });
+      return;
+    }
+    if (!/^\d{6}$/.test(trimmedCode)) {
+      setPairNotice({ kind: "warn", text: t("error.invalidCode") });
+      return;
+    }
+    setConnecting(true);
     setPairNotice(null);
-    if (!/^\d{6}$/.test(peerCodeInput.trim())) {
-      setPairNotice(t("error.invalidCode"));
-      return;
-    }
-    if (!peerAddress.includes(":")) {
-      setPairNotice(t("error.invalidAddress"));
-      return;
-    }
     try {
-      const msg = await connectToPeer(peerAddress.trim(), peerCodeInput.trim());
-      setPairNotice(msg);
+      const message = await connectToPeer(trimmedAddr, trimmedCode);
+      setPairNotice({ kind: "ok", text: message });
+      setPeerCodeInput("");
       const refreshed = await fetchUiSnapshot();
       setSnapshot(refreshed);
     } catch (err) {
-      setPairNotice(err instanceof Error ? err.message : "Pairing failed.");
+      setPairNotice({
+        kind: "warn",
+        text: err instanceof Error ? err.message : "Pairing failed.",
+      });
+    } finally {
+      setConnecting(false);
     }
   };
 
-  const handleExportDiagnostics = async () => {
-    const json = await exportRedactedDiagnostics(snapshot);
-    setDiagnosticsJson(json);
-  };
-
-  const handleExportAuditLog = async () => {
-    const json = await exportAuditLogJson(snapshot);
-    setDiagnosticsJson(json);
-  };
+  if (isLoading) {
+    return (
+      <div className="dp-splash" role="status" aria-live="polite">
+        <DriftpadLogo size={54} />
+        <h1 className="dp-splash-title">{t("loading.title")}</h1>
+        <p className="dp-splash-status">{t("loading.status")}</p>
+        <div className="dp-splash-bar" aria-hidden="true" />
+      </div>
+    );
+  }
 
   const firstSeam = seams[0];
+  const activePeers = snapshot.peers.filter((p) => !p.revoked);
 
   return (
     <div className="dp-shell">
-      <header className="dp-topbar">
+      <header className="dp-header">
         <div className="dp-brand">
-          <h1>{t("app.title")}</h1>
+          <DriftpadLogo size={26} />
+          <h1 className="dp-brand-name">{t("app.title")}</h1>
+
           <nav className="dp-nav" role="tablist" aria-label="Primary navigation">
-            {(["arrange", "transfers", "devices", "settings"] as const).map((tab) => (
+            {(["home", "arrange", "transfers", "settings"] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -324,26 +365,24 @@ export function App() {
         </div>
 
         <div className="dp-controls">
-          <div className="dp-status-pill" role="status" aria-live="polite">
-            <span className="dp-dot" aria-hidden="true" />
-            <span>{t("status.local")}</span>
-            <span className="dp-mono">v{snapshot.version}</span>
-          </div>
-
-          <button
-            type="button"
-            className="dp-button dp-button--primary"
-            onClick={() => {
-              setOnboardingStep(3);
-              setShowOnboarding(true);
-            }}
+          <select
+            className="dp-select"
+            aria-label="Computer role"
+            value={snapshot.config.role}
+            onChange={(e) =>
+              updateConfig((cfg) => ({
+                ...cfg,
+                role: e.target.value === "client" ? "client" : "server",
+              }))
+            }
           >
-            {t("action.pairComputer")}
-          </button>
+            <option value="server">{t("role.server.title")}</option>
+            <option value="client">{t("role.client.title")}</option>
+          </select>
 
           <button
             type="button"
-            className="dp-button"
+            className="dp-button dp-button--sm"
             onClick={() =>
               updateConfig((cfg) => ({
                 ...cfg,
@@ -356,610 +395,656 @@ export function App() {
           >
             {theme === "dark" ? t("theme.toggle.toLight") : t("theme.toggle.toDark")}
           </button>
+
+          <button
+            type="button"
+            className="dp-button dp-button--warn dp-button--sm"
+            onClick={() => void panicRelease()}
+          >
+            {t("action.panicRelease")}
+          </button>
         </div>
       </header>
 
-      {activeTab === "arrange" && (
-        <main className="dp-arrange-view" aria-label={t("desk.ariaLabel")}>
-          <section className="dp-desk-canvas">
-            <p className="dp-desk-hint">{t("desk.hint")}</p>
+      <div className="dp-main-scroll">
+        {activeTab === "home" && (
+          <main className="dp-page">
+            {snapshot.quic_error && (
+              <div className="dp-notice dp-notice--warn" style={{ marginBottom: "1rem" }}>
+                <strong>Network listener warning:</strong> {snapshot.quic_error}
+              </div>
+            )}
 
-            {monitors.map((mon) => {
-              const { widthDip, heightDip } = computeDipDimensions(
-                mon.phys_width,
-                mon.phys_height,
-                mon.scale_percent,
-              );
-              const left = CANVAS_ORIGIN_X + mon.desk_x_dip * CANVAS_SCALE;
-              const top = CANVAS_ORIGIN_Y + mon.desk_y_dip * CANVAS_SCALE;
-              const width = Math.max(120, widthDip * CANVAS_SCALE);
-              const height = Math.max(84, heightDip * CANVAS_SCALE);
+            <section className="dp-home-split" aria-label="Connection workspace">
+              <div className="dp-home-pane">
+                <span className="dp-label">{t("home.thisComputer")}</span>
 
-              return (
-                <button
-                  key={mon.key}
-                  type="button"
-                  className={`dp-monitor-node ${mon.is_local ? "dp-monitor-node--local" : ""} ${
-                    mon.online ? "" : "dp-monitor-node--offline"
-                  }`}
-                  style={{ left, top, width, height }}
-                  aria-label={`${mon.machine_name}, ${mon.phys_width} by ${mon.phys_height} at ${mon.scale_percent} percent`}
-                  onPointerDown={(e) => handleMonitorPointerDown(mon, e)}
-                  onPointerMove={handleMonitorPointerMove}
-                  onPointerUp={handleMonitorPointerUp}
-                  onKeyDown={(e) => handleMonitorKeyDown(mon, e)}
-                >
-                  <div className="dp-monitor-head">
-                    <span>{mon.machine_name}</span>
-                    <span
-                      className={`dp-dot ${mon.online ? "" : "dp-dot--warn"}`}
-                      title={mon.online ? t("status.online") : t("status.offline")}
+                <div>
+                  <div className="dp-setting-desc">{t("home.connectionNumber")}</div>
+                  <div className="dp-conn-number-row">
+                    <span className="dp-conn-number">{snapshot.connection_number}</span>
+                    <button
+                      type="button"
+                      className="dp-button dp-button--sm"
+                      onClick={() => copyText("conn", snapshot.connection_number)}
+                    >
+                      {copiedKey === "conn" ? t("action.copied") : t("action.copy")}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="dp-kv-row">
+                  <span>{t("home.lanAddress")}</span>
+                  <div className="dp-controls">
+                    <span className="dp-mono">{snapshot.local_lan_address}</span>
+                    <button
+                      type="button"
+                      className="dp-button dp-button--sm"
+                      onClick={() => copyText("lan", snapshot.local_lan_address)}
+                    >
+                      {copiedKey === "lan" ? t("action.copied") : t("action.copy")}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="dp-pairing-strip">
+                  <div>
+                    <div className="dp-label">{t("home.pairingCode")}</div>
+                    {pairingCode ? (
+                      <div className="dp-pairing-digits">
+                        {pairingCode.slice(0, 3)} {pairingCode.slice(3)}
+                      </div>
+                    ) : (
+                      <p className="dp-setting-desc">{t("onboarding.pair.expires")}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="dp-button"
+                    onClick={() => void handleGenerateCode()}
+                  >
+                    {t("action.generateCode")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="dp-home-pane">
+                <span className="dp-label">{t("home.connectRemote")}</span>
+                <p className="dp-setting-desc">{t("home.connectHint")}</p>
+
+                <div className="dp-field-stack">
+                  <label className="dp-label" htmlFor="remote-lan-input">
+                    {t("onboarding.pair.addressLabel")}
+                  </label>
+                  <input
+                    id="remote-lan-input"
+                    className="dp-input dp-mono"
+                    value={peerAddress}
+                    onChange={(e) => setPeerAddress(e.target.value)}
+                    placeholder={deriveDefaultRemotePlaceholder(snapshot.local_lan_address)}
+                  />
+                </div>
+
+                <div className="dp-field-stack">
+                  <label className="dp-label" htmlFor="remote-code-input">
+                    {t("onboarding.pair.codeLabel")}
+                  </label>
+                  <div className="dp-field-row">
+                    <input
+                      id="remote-code-input"
+                      className="dp-input dp-mono"
+                      maxLength={7}
+                      value={peerCodeInput}
+                      onChange={(e) => setPeerCodeInput(e.target.value)}
+                      placeholder="482 915"
                     />
+                    <button
+                      type="button"
+                      className="dp-button dp-button--primary"
+                      disabled={connecting}
+                      onClick={() => void handlePairConnect()}
+                    >
+                      {connecting ? "Connecting..." : t("action.connectPair")}
+                    </button>
                   </div>
-                  <div className="dp-monitor-sub dp-mono">
-                    {mon.phys_width}×{mon.phys_height} · {mon.scale_percent}%
-                  </div>
-                </button>
-              );
-            })}
+                </div>
 
-            {seams.map((seam) => {
-              const left = CANVAS_ORIGIN_X + seam.x1 * CANVAS_SCALE - (seam.orientation === "vertical" ? 2 : 0);
-              const top = CANVAS_ORIGIN_Y + seam.y1 * CANVAS_SCALE - (seam.orientation === "horizontal" ? 2 : 0);
-              const width =
-                seam.orientation === "vertical"
-                  ? 4
-                  : Math.max(8, (seam.x2 - seam.x1) * CANVAS_SCALE);
-              const height =
-                seam.orientation === "horizontal"
-                  ? 4
-                  : Math.max(8, (seam.y2 - seam.y1) * CANVAS_SCALE);
-              return (
+                {pairNotice && (
+                  <div
+                    className={`dp-notice ${
+                      pairNotice.kind === "ok" ? "dp-notice--ok" : "dp-notice--warn"
+                    }`}
+                    role="status"
+                  >
+                    {pairNotice.text}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            <section aria-label={t("home.recentSystems")}>
+              <div className="dp-section-head">
+                <h2 className="dp-page-title" style={{ margin: 0 }}>
+                  {t("home.recentSystems")}
+                </h2>
+                <span className="dp-setting-desc">
+                  {activePeers.length} active · {snapshot.peers.length} total
+                </span>
+              </div>
+
+              {snapshot.peers.length === 0 ? (
+                <div className="dp-notice">{t("home.recentEmpty")}</div>
+              ) : (
+                <table className="dp-table">
+                  <thead>
+                    <tr>
+                      <th>Computer</th>
+                      <th>{t("devices.fingerprint")}</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {snapshot.peers.map((peer) => (
+                      <tr key={peer.peer_id_hex}>
+                        <td>
+                          <strong>{peer.display_name}</strong>
+                        </td>
+                        <td className="dp-mono">{peer.peer_id_hex.slice(0, 12)}</td>
+                        <td>
+                          <span className={`dp-badge ${peer.revoked ? "" : "dp-badge--ok"}`}>
+                            {peer.revoked ? t("devices.status.revoked") : t("devices.status.pinned")}
+                          </span>
+                        </td>
+                        <td>
+                          <div className="dp-controls">
+                            {!peer.revoked && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="dp-button dp-button--sm"
+                                  onClick={() => setActiveTab("arrange")}
+                                >
+                                  {t("action.arrange")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="dp-button dp-button--warn dp-button--sm"
+                                  onClick={async () => {
+                                    await revokePeer(peer.peer_id_hex);
+                                    setSnapshot(await fetchUiSnapshot());
+                                  }}
+                                >
+                                  {t("action.revoke")}
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          </main>
+        )}
+
+        {activeTab === "arrange" && (
+          <main style={{ display: "flex", flexDirection: "column", flex: 1 }}>
+            <section
+              className="dp-desk-stage"
+              aria-label={t("desk.ariaLabel")}
+              onPointerUp={() => setDragState(null)}
+            >
+              {monitors.map((mon) => {
+                const { widthDip, heightDip } = computeDipDimensions(
+                  mon.phys_width,
+                  mon.phys_height,
+                  mon.scale_percent,
+                );
+                return (
+                  <button
+                    key={mon.key}
+                    type="button"
+                    className="dp-monitor"
+                    data-local={mon.is_local}
+                    style={{
+                      left: `${CANVAS_ORIGIN_X + mon.desk_x_dip * CANVAS_SCALE}px`,
+                      top: `${CANVAS_ORIGIN_Y + mon.desk_y_dip * CANVAS_SCALE}px`,
+                      width: `${Math.max(120, widthDip * CANVAS_SCALE)}px`,
+                      height: `${Math.max(76, heightDip * CANVAS_SCALE)}px`,
+                    }}
+                    onPointerDown={(e) => handleMonitorPointerDown(mon, e)}
+                    onPointerMove={handleMonitorPointerMove}
+                    onPointerUp={() => setDragState(null)}
+                    onKeyDown={(e) => handleMonitorKeyDown(mon, e)}
+                  >
+                    <div className="dp-monitor-head">
+                      <span>{mon.machine_name}</span>
+                      <span
+                        className={`dp-dot ${mon.online ? "" : "dp-dot--warn"}`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <div className="dp-monitor-sub dp-mono">
+                      {mon.phys_width}x{mon.phys_height} · {mon.scale_percent}%
+                    </div>
+                  </button>
+                );
+              })}
+
+              {seams.map((seam) => (
                 <div
                   key={seam.id}
                   className="dp-seam-line"
-                  style={{ left, top, width, height }}
-                  aria-hidden="true"
+                  style={
+                    seam.orientation === "vertical"
+                      ? {
+                          left: `${CANVAS_ORIGIN_X + seam.x1 * CANVAS_SCALE - 2}px`,
+                          top: `${CANVAS_ORIGIN_Y + seam.y1 * CANVAS_SCALE}px`,
+                          width: "4px",
+                          height: `${Math.max(12, (seam.y2 - seam.y1) * CANVAS_SCALE)}px`,
+                        }
+                      : {
+                          left: `${CANVAS_ORIGIN_X + seam.x1 * CANVAS_SCALE}px`,
+                          top: `${CANVAS_ORIGIN_Y + seam.y1 * CANVAS_SCALE - 2}px`,
+                          width: `${Math.max(12, (seam.x2 - seam.x1) * CANVAS_SCALE)}px`,
+                          height: "4px",
+                        }
+                  }
                 />
-              );
-            })}
+              ))}
 
-            {previewCursor && firstSeam && (
-              <div
-                className="dp-ghost-cursor"
-                style={{
-                  left:
-                    CANVAS_ORIGIN_X +
-                    firstSeam.x1 * CANVAS_SCALE +
-                    (firstSeam.orientation === "vertical" ? (cursorPhase - 50) * 1.4 : 0),
-                  top:
-                    CANVAS_ORIGIN_Y +
-                    ((firstSeam.y1 + firstSeam.y2) / 2) * CANVAS_SCALE +
-                    (firstSeam.orientation === "horizontal" ? (cursorPhase - 50) * 1.4 : 0),
-                }}
-                aria-hidden="true"
-              />
-            )}
-          </section>
+              {previewCursor && firstSeam && (
+                <div
+                  className="dp-ghost-cursor"
+                  style={{
+                    left: `${
+                      CANVAS_ORIGIN_X + (firstSeam.x1 + (cursorPhase - 50) * 6) * CANVAS_SCALE
+                    }px`,
+                    top: `${CANVAS_ORIGIN_Y + ((firstSeam.y1 + firstSeam.y2) / 2) * CANVAS_SCALE}px`,
+                  }}
+                />
+              )}
+            </section>
 
-          <footer className="dp-desk-footer">
-            <div className="dp-controls">
+            <div className="dp-desk-toolbar">
               <span>
-                {t("desk.seamCount")}: <strong className="dp-mono">{seams.length}</strong>
+                {t("desk.hint")} · <strong>{seams.length}</strong> {t("desk.seamCount")}
               </span>
-              <span>·</span>
-              <span>{t("desk.cornerGuard")}</span>
-            </div>
-
-            <div className="dp-controls">
-              <button
-                type="button"
-                className="dp-button"
-                onClick={() => setPreviewCursor((p) => !p)}
-              >
-                {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
-              </button>
-              <button
-                type="button"
-                className="dp-button"
-                onClick={() =>
-                  updateConfig((cfg) => ({
-                    ...cfg,
-                    settings: {
-                      ...cfg.settings,
-                      lock_cursor_to_screen: !cfg.settings.lock_cursor_to_screen,
-                    },
-                  }))
-                }
-              >
-                {snapshot.config.settings.lock_cursor_to_screen
-                  ? t("action.unlockScreen")
-                  : t("action.lockScreen")}
-              </button>
-              <button
-                type="button"
-                className="dp-button dp-button--warn"
-                onClick={() => void panicRelease()}
-              >
-                {t("action.panicRelease")} ({snapshot.config.settings.panic_hotkey})
-              </button>
-            </div>
-          </footer>
-        </main>
-      )}
-
-      {activeTab === "transfers" && (
-        <main className="dp-page">
-          <h2>{t("transfers.title")}</h2>
-          <section className="dp-shelf-zone" aria-label={t("transfers.shelfTitle")}>
-            <div className="dp-controls" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
-              <strong>{t("transfers.shelfTitle")}</strong>
-              <label>
-                {t("transfers.targetLabel")}{" "}
-                <select
-                  className="dp-select"
-                  value={transferTarget}
-                  onChange={(e) => setTransferTarget(e.target.value)}
+              <div className="dp-controls">
+                <button
+                  type="button"
+                  className="dp-button dp-button--sm"
+                  onClick={() => setPreviewCursor((v) => !v)}
                 >
-                  <option value="Laptop (unpaired preview)">Laptop (unpaired preview)</option>
-                  {snapshot.peers
-                    .filter((p) => !p.revoked)
-                    .map((p) => (
+                  {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
+                </button>
+              </div>
+            </div>
+          </main>
+        )}
+
+        {activeTab === "transfers" && (
+          <main className="dp-page">
+            <h2 className="dp-page-title">{t("transfers.title")}</h2>
+            <section className="dp-shelf-zone" aria-label={t("transfers.shelfTitle")}>
+              <div
+                className="dp-controls"
+                style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}
+              >
+                <strong>{t("transfers.shelfTitle")}</strong>
+                <label className="dp-setting-desc">
+                  {t("transfers.targetLabel")}{" "}
+                  <select
+                    className="dp-select"
+                    value={transferTarget}
+                    onChange={(e) => setTransferTarget(e.target.value)}
+                  >
+                    <option value="Laptop (unpaired preview)">Laptop (unpaired preview)</option>
+                    {activePeers.map((p) => (
                       <option key={p.peer_id_hex} value={p.display_name}>
                         {p.display_name}
                       </option>
                     ))}
-                </select>
-              </label>
-            </div>
-            <p className="dp-setting-desc">{t("transfers.shelfHint")}</p>
+                  </select>
+                </label>
+              </div>
+              <p className="dp-setting-desc" style={{ marginBottom: "0.75rem" }}>
+                {t("transfers.shelfHint")}
+              </p>
+              <input
+                type="file"
+                multiple
+                aria-label={t("transfers.selectFiles")}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  if (files.length === 0) return;
+                  setTransfers((prev) => [
+                    ...files.map((f, idx) => ({
+                      id: `${Date.now()}-${idx}`,
+                      name: f.name,
+                      sizeBytes: f.size,
+                      target: transferTarget,
+                      progress: 0,
+                      status: "queued" as const,
+                    })),
+                    ...prev,
+                  ]);
+                }}
+              />
+            </section>
+
+            {transfers.length === 0 ? (
+              <p className="dp-setting-desc">{t("transfers.empty")}</p>
+            ) : (
+              <table className="dp-table">
+                <thead>
+                  <tr>
+                    <th>File</th>
+                    <th>Target</th>
+                    <th>Size</th>
+                    <th>Status</th>
+                    <th>Control</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {transfers.map((tr) => (
+                    <tr key={tr.id}>
+                      <td>{tr.name}</td>
+                      <td>{tr.target}</td>
+                      <td className="dp-mono">{tr.sizeBytes.toLocaleString()} B</td>
+                      <td>{tr.status === "verified" ? "BLAKE3 verified" : tr.status}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="dp-button dp-button--sm"
+                          onClick={() =>
+                            setTransfers((prev) =>
+                              prev.map((item) =>
+                                item.id === tr.id
+                                  ? {
+                                      ...item,
+                                      status: item.status === "paused" ? "queued" : "paused",
+                                    }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          {tr.status === "paused" ? "Resume" : "Pause"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </main>
+        )}
+
+        {activeTab === "settings" && (
+          <main className="dp-page">
+            <h2 className="dp-page-title">{t("settings.title")}</h2>
+
+            <section className="dp-setting-row" aria-label={t("settings.networkSummary")}>
+              <div className="dp-setting-meta">
+                <span className="dp-setting-cat">{t("settings.networkSummary")}</span>
+                <strong>
+                  {t("home.lanAddress")}:{" "}
+                  <span className="dp-mono">{snapshot.local_lan_address}</span>
+                </strong>
+                <span className="dp-setting-desc">
+                  {t("home.connectionNumber")}:{" "}
+                  <span className="dp-mono">{snapshot.connection_number}</span> · UDP Port{" "}
+                  <span className="dp-mono">{snapshot.config.settings.listen_port}</span> ·{" "}
+                  {snapshot.quic_listening ? t("status.listening") : t("status.offline")}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="dp-button dp-button--sm"
+                onClick={() => copyText("settings-lan", snapshot.local_lan_address)}
+              >
+                {copiedKey === "settings-lan" ? t("action.copied") : t("action.copy")}
+              </button>
+            </section>
+
+            {snapshot.locked_settings.length > 0 && (
+              <div
+                className="dp-notice dp-notice--warn"
+                role="status"
+                style={{ marginBottom: "0.75rem" }}
+              >
+                <strong>{t("settings.policyBanner")}</strong>{" "}
+                <span className="dp-mono">({snapshot.policy_source})</span> —{" "}
+                {snapshot.locked_settings.length} setting(s) locked.
+              </div>
+            )}
+
             <input
-              type="file"
-              multiple
-              aria-label={t("transfers.selectFiles")}
-              onChange={(e) => {
-                const files = Array.from(e.target.files ?? []);
-                if (files.length === 0) return;
-                setTransfers((prev) => [
-                  ...files.map((f, idx) => ({
-                    id: `${Date.now()}-${idx}`,
-                    name: f.name,
-                    sizeBytes: f.size,
-                    target: transferTarget,
-                    progress: 0,
-                    status: "queued" as const,
-                  })),
-                  ...prev,
-                ]);
-              }}
+              type="search"
+              className="dp-input dp-search-input"
+              placeholder={t("settings.searchPlaceholder")}
+              aria-label={t("settings.searchPlaceholder")}
+              value={settingsQuery}
+              onChange={(e) => setSettingsQuery(e.target.value)}
             />
-          </section>
 
-          {transfers.length === 0 ? (
-            <p className="dp-setting-desc">{t("transfers.empty")}</p>
-          ) : (
-            <table className="dp-table">
-              <thead>
-                <tr>
-                  <th>File</th>
-                  <th>Target</th>
-                  <th>Size</th>
-                  <th>Status</th>
-                  <th>Control</th>
-                </tr>
-              </thead>
-              <tbody>
-                {transfers.map((tr) => (
-                  <tr key={tr.id}>
-                    <td>{tr.name}</td>
-                    <td>{tr.target}</td>
-                    <td className="dp-mono">{tr.sizeBytes.toLocaleString()} B</td>
-                    <td>{tr.status === "verified" ? "BLAKE3 verified" : tr.status}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="dp-button"
-                        onClick={() =>
-                          setTransfers((prev) =>
-                            prev.map((item) =>
-                              item.id === tr.id
-                                ? {
-                                    ...item,
-                                    status: item.status === "paused" ? "queued" : "paused",
-                                  }
-                                : item,
-                            ),
-                          )
-                        }
-                      >
-                        {tr.status === "paused" ? "Resume" : "Pause"}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </main>
-      )}
+            {filteredSettings.length === 0 ? (
+              <p className="dp-setting-desc">{t("settings.emptySearch")}</p>
+            ) : (
+              <div>
+                {filteredSettings.map((item) => {
+                  const locked = isSettingLocked(item.id, snapshot.locked_settings);
+                  return (
+                    <div key={item.id} className="dp-setting-row" aria-disabled={locked}>
+                      <div className="dp-setting-meta">
+                        <span className="dp-setting-cat">{t(`settings.cat.${item.category}`)}</span>
+                        <strong>
+                          {item.title}
+                          {locked && (
+                            <span className="dp-badge dp-badge--lock">
+                              {t("settings.lockedBadge")}
+                            </span>
+                          )}
+                        </strong>
+                        <span className="dp-setting-desc">{item.description}</span>
+                      </div>
 
-      {activeTab === "devices" && (
-        <main className="dp-page">
-          <h2>{t("devices.title")}</h2>
-          {snapshot.peers.length === 0 ? (
-            <p className="dp-setting-desc">{t("devices.empty")}</p>
-          ) : (
-            <table className="dp-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>{t("devices.fingerprint")}</th>
-                  <th>Status</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {snapshot.peers.map((peer) => (
-                  <tr key={peer.peer_id_hex}>
-                    <td>{peer.display_name}</td>
-                    <td className="dp-mono">{peer.peer_id_hex.slice(0, 12)}</td>
-                    <td>
-                      {peer.revoked ? t("devices.status.revoked") : t("devices.status.pinned")}
-                    </td>
-                    <td>
-                      {!peer.revoked && (
-                        <button
-                          type="button"
-                          className="dp-button dp-button--warn"
-                          onClick={async () => {
-                            await revokePeer(peer.peer_id_hex);
-                            setSnapshot(await fetchUiSnapshot());
-                          }}
-                        >
-                          {t("action.revoke")}
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </main>
-      )}
-
-      {activeTab === "settings" && (
-        <main className="dp-page">
-          <h2>{t("settings.title")}</h2>
-          {snapshot.locked_settings.length > 0 && (
-            <div className="dp-notice" role="status">
-              <strong>{t("settings.policyBanner")}</strong>{" "}
-              <span className="dp-mono">({snapshot.policy_source})</span> —{" "}
-              {snapshot.locked_settings.length} setting(s) locked.
-            </div>
-          )}
-          <input
-            type="search"
-            className="dp-input dp-search-input"
-            placeholder={t("settings.searchPlaceholder")}
-            aria-label={t("settings.searchPlaceholder")}
-            value={settingsQuery}
-            onChange={(e) => setSettingsQuery(e.target.value)}
-          />
-
-          {filteredSettings.length === 0 ? (
-            <p className="dp-setting-desc">{t("settings.emptySearch")}</p>
-          ) : (
-            <div>
-              {filteredSettings.map((item) => {
-                const locked = isSettingLocked(item.id, snapshot.locked_settings);
-                return (
-                  <div key={item.id} className="dp-setting-row" aria-disabled={locked}>
-                    <div className="dp-setting-meta">
-                      <span className="dp-setting-cat">{t(`settings.cat.${item.category}`)}</span>
-                      <strong>
-                        {item.title}{" "}
-                        {locked && (
-                          <span className="dp-lock-badge">{t("settings.lockedBadge")}</span>
+                      <div>
+                        {item.id === "corner_dead_zone_dip" && (
+                          <input
+                            type="number"
+                            min={0}
+                            max={48}
+                            disabled={locked}
+                            className="dp-input dp-mono"
+                            aria-label={item.title}
+                            value={snapshot.config.settings.corner_dead_zone_dip}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: {
+                                  ...cfg.settings,
+                                  corner_dead_zone_dip: Number(e.target.value) || 0,
+                                },
+                              }))
+                            }
+                          />
                         )}
-                      </strong>
-                      <span className="dp-setting-desc">{item.description}</span>
+                        {item.id === "clipboard_direction" && (
+                          <select
+                            className="dp-select"
+                            disabled={locked}
+                            aria-label={item.title}
+                            value={snapshot.config.settings.clipboard_direction}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: {
+                                  ...cfg.settings,
+                                  clipboard_direction: e.target.value,
+                                },
+                              }))
+                            }
+                          >
+                            <option value="bidirectional">Bidirectional</option>
+                            <option value="send_only">Send only</option>
+                            <option value="receive_only">Receive only</option>
+                            <option value="off">Off</option>
+                          </select>
+                        )}
+                        {item.id === "file_transfer_direction" && (
+                          <select
+                            className="dp-select"
+                            disabled={locked}
+                            aria-label={item.title}
+                            value={snapshot.config.settings.file_transfer_direction}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: {
+                                  ...cfg.settings,
+                                  file_transfer_direction: e.target.value,
+                                },
+                              }))
+                            }
+                          >
+                            <option value="bidirectional">Bidirectional</option>
+                            <option value="send_only">Send only</option>
+                            <option value="receive_only">Receive only</option>
+                            <option value="off">Off</option>
+                          </select>
+                        )}
+                        {item.id === "max_file_mb" && (
+                          <input
+                            type="number"
+                            min={0}
+                            max={102400}
+                            disabled={locked}
+                            className="dp-input dp-mono"
+                            aria-label={item.title}
+                            value={snapshot.config.settings.max_file_mb}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: {
+                                  ...cfg.settings,
+                                  max_file_mb: Math.max(0, Number(e.target.value) || 0),
+                                },
+                              }))
+                            }
+                          />
+                        )}
+                        {item.id === "blocked_extensions" && (
+                          <input
+                            type="text"
+                            disabled={locked}
+                            className="dp-input dp-mono"
+                            aria-label={item.title}
+                            placeholder="exe, bat, ps1"
+                            value={snapshot.config.settings.blocked_extensions.join(", ")}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: {
+                                  ...cfg.settings,
+                                  blocked_extensions: e.target.value
+                                    .split(",")
+                                    .map((s) => s.trim().replace(/^\./, "").toLowerCase())
+                                    .filter(Boolean),
+                                },
+                              }))
+                            }
+                          />
+                        )}
+                        {item.id === "panic_hotkey" && (
+                          <span className="dp-mono">{snapshot.config.settings.panic_hotkey}</span>
+                        )}
+                        {item.id === "diagnostics_export" && (
+                          <button
+                            type="button"
+                            className="dp-button dp-button--sm"
+                            onClick={async () =>
+                              setDiagnosticsJson(await exportRedactedDiagnostics(snapshot))
+                            }
+                          >
+                            {t("action.exportDiagnostics")}
+                          </button>
+                        )}
+                        {item.id === "audit_export" && (
+                          <button
+                            type="button"
+                            className="dp-button dp-button--sm"
+                            onClick={async () =>
+                              setDiagnosticsJson(await exportAuditLogJson(snapshot))
+                            }
+                          >
+                            {t("action.exportAuditLog")}
+                          </button>
+                        )}
+                        {(item.id === "double_tap_edge" ||
+                          item.id === "fullscreen_protection" ||
+                          item.id === "translate_ctrl_cmd" ||
+                          item.id === "natural_scroll" ||
+                          item.id === "lan_discovery_enabled" ||
+                          item.id === "auto_reconnect" ||
+                          item.id === "autostart" ||
+                          item.id === "cursor_ripple") && (
+                          <input
+                            type="checkbox"
+                            disabled={locked}
+                            aria-label={item.title}
+                            checked={Boolean(snapshot.config.settings[item.id])}
+                            onChange={(e) =>
+                              updateConfig((cfg) => ({
+                                ...cfg,
+                                settings: { ...cfg.settings, [item.id]: e.target.checked },
+                              }))
+                            }
+                          />
+                        )}
+                      </div>
                     </div>
-
-                    <div>
-                      {item.id === "corner_dead_zone_dip" && (
-                        <input
-                          type="number"
-                          min={0}
-                          max={48}
-                          disabled={locked}
-                          className="dp-input dp-mono"
-                          aria-label={item.title}
-                          value={snapshot.config.settings.corner_dead_zone_dip}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: {
-                                ...cfg.settings,
-                                corner_dead_zone_dip: Number(e.target.value) || 0,
-                              },
-                            }))
-                          }
-                        />
-                      )}
-                      {item.id === "clipboard_direction" && (
-                        <select
-                          className="dp-select"
-                          disabled={locked}
-                          aria-label={item.title}
-                          value={snapshot.config.settings.clipboard_direction}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: { ...cfg.settings, clipboard_direction: e.target.value },
-                            }))
-                          }
-                        >
-                          <option value="bidirectional">Bidirectional</option>
-                          <option value="send_only">Send only</option>
-                          <option value="receive_only">Receive only</option>
-                          <option value="off">Off</option>
-                        </select>
-                      )}
-                      {item.id === "file_transfer_direction" && (
-                        <select
-                          className="dp-select"
-                          disabled={locked}
-                          aria-label={item.title}
-                          value={snapshot.config.settings.file_transfer_direction}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: {
-                                ...cfg.settings,
-                                file_transfer_direction: e.target.value,
-                              },
-                            }))
-                          }
-                        >
-                          <option value="bidirectional">Bidirectional</option>
-                          <option value="send_only">Send only</option>
-                          <option value="receive_only">Receive only</option>
-                          <option value="off">Off</option>
-                        </select>
-                      )}
-                      {item.id === "max_file_mb" && (
-                        <input
-                          type="number"
-                          min={0}
-                          max={102400}
-                          disabled={locked}
-                          className="dp-input dp-mono"
-                          aria-label={item.title}
-                          value={snapshot.config.settings.max_file_mb}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: {
-                                ...cfg.settings,
-                                max_file_mb: Math.max(0, Number(e.target.value) || 0),
-                              },
-                            }))
-                          }
-                        />
-                      )}
-                      {item.id === "blocked_extensions" && (
-                        <input
-                          type="text"
-                          disabled={locked}
-                          className="dp-input dp-mono"
-                          aria-label={item.title}
-                          placeholder="exe, bat, ps1"
-                          value={snapshot.config.settings.blocked_extensions.join(", ")}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: {
-                                ...cfg.settings,
-                                blocked_extensions: e.target.value
-                                  .split(",")
-                                  .map((s) => s.trim().replace(/^\./, "").toLowerCase())
-                                  .filter(Boolean),
-                              },
-                            }))
-                          }
-                        />
-                      )}
-                      {item.id === "panic_hotkey" && (
-                        <span className="dp-mono">{snapshot.config.settings.panic_hotkey}</span>
-                      )}
-                      {item.id === "diagnostics_export" && (
-                        <button
-                          type="button"
-                          className="dp-button"
-                          onClick={() => void handleExportDiagnostics()}
-                        >
-                          {t("action.exportDiagnostics")}
-                        </button>
-                      )}
-                      {item.id === "audit_export" && (
-                        <button
-                          type="button"
-                          className="dp-button"
-                          onClick={() => void handleExportAuditLog()}
-                        >
-                          {t("action.exportAuditLog")}
-                        </button>
-                      )}
-                      {(item.id === "double_tap_edge" ||
-                        item.id === "fullscreen_protection" ||
-                        item.id === "translate_ctrl_cmd" ||
-                        item.id === "natural_scroll" ||
-                        item.id === "lan_discovery_enabled" ||
-                        item.id === "auto_reconnect" ||
-                        item.id === "autostart" ||
-                        item.id === "cursor_ripple") && (
-                        <input
-                          type="checkbox"
-                          disabled={locked}
-                          aria-label={item.title}
-                          checked={Boolean(snapshot.config.settings[item.id])}
-                          onChange={(e) =>
-                            updateConfig((cfg) => ({
-                              ...cfg,
-                              settings: { ...cfg.settings, [item.id]: e.target.checked },
-                            }))
-                          }
-                        />
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {diagnosticsJson && <pre className="dp-diag-pre">{diagnosticsJson}</pre>}
-        </main>
-      )}
-
-      {showOnboarding && (
-        <div className="dp-modal-backdrop" role="dialog" aria-modal="true" aria-label={t("onboarding.title")}>
-          <div className="dp-modal">
-            <h2 style={{ marginTop: 0 }}>{t("onboarding.title")}</h2>
-
-            {onboardingStep === 1 && (
-              <div>
-                <strong>{t("onboarding.step.role")}</strong>
-                <div className="dp-role-grid">
-                  <button
-                    type="button"
-                    className="dp-role-choice"
-                    aria-pressed={snapshot.config.role === "server"}
-                    onClick={() => updateConfig((cfg) => ({ ...cfg, role: "server" }))}
-                  >
-                    <strong>{t("role.server.title")}</strong>
-                    <p className="dp-setting-desc">{t("role.server.desc")}</p>
-                  </button>
-                  <button
-                    type="button"
-                    className="dp-role-choice"
-                    aria-pressed={snapshot.config.role === "client"}
-                    onClick={() => updateConfig((cfg) => ({ ...cfg, role: "client" }))}
-                  >
-                    <strong>{t("role.client.title")}</strong>
-                    <p className="dp-setting-desc">{t("role.client.desc")}</p>
-                  </button>
-                </div>
-                <div className="dp-controls" style={{ justifyContent: "flex-end" }}>
-                  <button
-                    type="button"
-                    className="dp-button dp-button--primary"
-                    onClick={() => setOnboardingStep(2)}
-                  >
-                    {t("action.next")}
-                  </button>
-                </div>
+                  );
+                })}
               </div>
             )}
 
-            {onboardingStep === 2 && (
-              <div>
-                <strong>{t("onboarding.step.permissions")}</strong>
-                <p className="dp-setting-desc">
-                  {snapshot.platform_report.required_permissions.length === 0
-                    ? t("onboarding.permissions.ready")
-                    : t("onboarding.permissions.needed")}
-                </p>
-                <div className="dp-notice dp-mono">
-                  {snapshot.platform_report.os} · {snapshot.platform_report.compositor_detail}
-                </div>
-                {snapshot.platform_report.required_permissions.map((perm) => (
-                  <div key={perm} className="dp-notice">
-                    {perm}
-                  </div>
-                ))}
-                <div className="dp-controls" style={{ justifyContent: "space-between", marginTop: "1rem" }}>
-                  <button type="button" className="dp-button" onClick={() => setOnboardingStep(1)}>
-                    {t("action.back")}
-                  </button>
-                  <button
-                    type="button"
-                    className="dp-button dp-button--primary"
-                    onClick={() => setOnboardingStep(3)}
-                  >
-                    {t("action.next")}
-                  </button>
-                </div>
-              </div>
-            )}
+            {diagnosticsJson && <pre className="dp-diag-pre">{diagnosticsJson}</pre>}
+          </main>
+        )}
+      </div>
 
-            {onboardingStep === 3 && (
-              <div>
-                <strong>{t("onboarding.step.pair")}</strong>
-                <p className="dp-setting-desc">{t("onboarding.pair.hostHint")}</p>
-                <button type="button" className="dp-button" onClick={() => void handleGenerateCode()}>
-                  {t("action.generateCode")}
-                </button>
-                {pairingCode && (
-                  <>
-                    <div className="dp-pairing-code">
-                      {pairingCode.slice(0, 3)} {pairingCode.slice(3)}
-                    </div>
-                    <p className="dp-setting-desc">{t("onboarding.pair.expires")}</p>
-                  </>
-                )}
-
-                <hr style={{ borderColor: "var(--dp-border)", margin: "1rem 0" }} />
-
-                <p className="dp-setting-desc">{t("onboarding.pair.joinHint")}</p>
-                <div className="dp-controls" style={{ flexWrap: "wrap" }}>
-                  <input
-                    className="dp-input dp-mono"
-                    aria-label={t("onboarding.pair.addressLabel")}
-                    value={peerAddress}
-                    onChange={(e) => setPeerAddress(e.target.value)}
-                    placeholder="192.168.1.42:24800"
-                  />
-                  <input
-                    className="dp-input dp-mono"
-                    aria-label={t("onboarding.pair.codeLabel")}
-                    value={peerCodeInput}
-                    onChange={(e) => setPeerCodeInput(e.target.value)}
-                    placeholder="482910"
-                    maxLength={6}
-                  />
-                  <button
-                    type="button"
-                    className="dp-button dp-button--primary"
-                    onClick={() => void handleConnectPeer()}
-                  >
-                    {t("action.connectPair")}
-                  </button>
-                </div>
-
-                {pairNotice && <div className="dp-notice">{pairNotice}</div>}
-
-                <div className="dp-controls" style={{ justifyContent: "space-between", marginTop: "1rem" }}>
-                  <button type="button" className="dp-button" onClick={() => setOnboardingStep(2)}>
-                    {t("action.back")}
-                  </button>
-                  <button
-                    type="button"
-                    className="dp-button dp-button--primary"
-                    onClick={() => {
-                      updateConfig((cfg) => ({ ...cfg, onboarding_completed: true }));
-                      setShowOnboarding(false);
-                    }}
-                  >
-                    {t("action.finishSetup")}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
+      <footer className="dp-statusbar" role="contentinfo" aria-label="Application status bar">
+        <div className="dp-status-group">
+          <span className="dp-status-item">
+            <span
+              className={`dp-dot ${snapshot.quic_listening ? "" : "dp-dot--warn"}`}
+              aria-hidden="true"
+            />
+            {snapshot.quic_listening ? t("status.listening") : t("status.offline")}
+          </span>
+          <span className="dp-sep" aria-hidden="true" />
+          <span className="dp-status-item">
+            LAN <strong className="dp-mono">{snapshot.local_lan_address}</strong>
+          </span>
+          <span className="dp-sep" aria-hidden="true" />
+          <span className="dp-status-item">
+            ID <strong className="dp-mono">{snapshot.connection_number}</strong>
+          </span>
         </div>
-      )}
+
+        <div className="dp-status-group">
+          <span className="dp-status-item">{activePeers.length} paired</span>
+          <span className="dp-sep" aria-hidden="true" />
+          <span className="dp-status-item dp-mono">{snapshot.config.settings.panic_hotkey}</span>
+          <span className="dp-sep" aria-hidden="true" />
+          <span className="dp-status-item dp-mono">v{snapshot.version}</span>
+        </div>
+      </footer>
     </div>
   );
 }

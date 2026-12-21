@@ -2,11 +2,13 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use driftpad_net::{
-    DEFAULT_MAX_PAIRING_ATTEMPTS, PairingGate, TrustStore, TrustedPeer, generate_pairing_code,
+    DEFAULT_MAX_PAIRING_ATTEMPTS, DeviceIdentity, PairingGate, TrustStore, TrustedPeer,
+    detect_local_lan_ipv4, generate_pairing_code,
 };
 use driftpad_platform::{
     IpcEndpointConfig, LocalIpcListener, ManagedPolicy, PlatformSupportReport, connect_local_ipc,
@@ -134,6 +136,14 @@ pub enum IpcResponse {
         locked_settings: Vec<String>,
         /// Policy source (`"none"`, `"policy_file"`, `"windows_registry"`, `"merged"`).
         policy_source: String,
+        /// Permanent 9-digit Connection Number derived from this device's Ed25519 identity.
+        connection_number: String,
+        /// Detected local LAN IPv4 address + QUIC UDP listen port (e.g. `"192.168.1.15:24800"`).
+        local_lan_address: String,
+        /// Whether the local QUIC UDP listener is actively bound and accepting peers.
+        quic_listening: bool,
+        /// Optional diagnostic error if binding the QUIC UDP port failed.
+        quic_error: Option<String>,
     },
     /// Local monitor list.
     Monitors {
@@ -200,6 +210,9 @@ pub struct DaemonIpcState {
     config: Arc<RwLock<DaemonPersistentConfig>>,
     policy: ManagedPolicy,
     audit: AuditLogger,
+    connection_number: String,
+    quic_listening: Arc<AtomicBool>,
+    quic_error: Arc<RwLock<Option<String>>>,
 }
 
 impl DaemonIpcState {
@@ -228,6 +241,9 @@ impl DaemonIpcState {
                 locked_settings: policy.locked_setting_keys(),
             });
         }
+        let connection_number = DeviceIdentity::load_or_generate(&data_dir, &loaded.machine_name)
+            .map(|id| id.fingerprint().connection_number())
+            .unwrap_or_else(|_| "000 000 000".to_owned());
         Self {
             expected_token_hash: blake3::hash(token.as_bytes()),
             data_dir,
@@ -236,6 +252,9 @@ impl DaemonIpcState {
             config: Arc::new(RwLock::new(loaded)),
             policy,
             audit,
+            connection_number,
+            quic_listening: Arc::new(AtomicBool::new(false)),
+            quic_error: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -243,6 +262,47 @@ impl DaemonIpcState {
     #[must_use]
     pub const fn trust_store(&self) -> &TrustStore {
         &self.trust_store
+    }
+
+    /// Returns a reference to the shared one-time pairing gate.
+    #[must_use]
+    pub const fn pairing_gate(&self) -> &PairingGate {
+        &self.pairing_gate
+    }
+
+    /// Returns the configured QUIC UDP listen port (default `24800`).
+    #[must_use]
+    pub fn listen_port(&self) -> u16 {
+        self.config
+            .read()
+            .map(|c| c.settings.listen_port)
+            .unwrap_or(24800)
+    }
+
+    /// Returns the configured local machine display name.
+    #[must_use]
+    pub fn machine_name(&self) -> String {
+        self.config
+            .read()
+            .map(|c| c.machine_name.clone())
+            .unwrap_or_else(|_| "Driftpad".to_owned())
+    }
+
+    /// Returns whether LAN mDNS discovery is enabled under current settings & policy.
+    #[must_use]
+    pub fn lan_discovery_enabled(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.settings.lan_discovery_enabled)
+            .unwrap_or(true)
+    }
+
+    /// Updates live QUIC UDP listener status surfaced to the UI status bar and Settings.
+    pub fn set_quic_status(&self, listening: bool, error: Option<String>) {
+        self.quic_listening.store(listening, Ordering::Release);
+        if let Ok(mut guard) = self.quic_error.write() {
+            *guard = error;
+        }
     }
 
     /// Returns a reference to the active managed policy.
@@ -293,6 +353,12 @@ impl DaemonIpcState {
                         DaemonPersistentConfig::default_with_detected_monitors()
                     });
                 apply_managed_policy(&self.policy, &mut cfg.settings);
+                let port = cfg.settings.listen_port;
+                let local_lan_address = match detect_local_lan_ipv4() {
+                    Some(ip) => format!("{ip}:{port}"),
+                    None => format!("127.0.0.1:{port}"),
+                };
+                let quic_error = self.quic_error.read().ok().and_then(|g| g.clone());
                 IpcResponse::UiSnapshot {
                     version: info.version.to_owned(),
                     protocol_version: info.protocol_version,
@@ -304,6 +370,10 @@ impl DaemonIpcState {
                     peers: self.trust_store.list_peers(),
                     locked_settings: self.policy.locked_setting_keys(),
                     policy_source: self.policy.source.clone(),
+                    connection_number: self.connection_number.clone(),
+                    local_lan_address,
+                    quic_listening: self.quic_listening.load(Ordering::Acquire),
+                    quic_error,
                 }
             }
             DaemonCommand::SaveConfig { mut config } => {

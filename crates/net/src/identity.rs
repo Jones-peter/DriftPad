@@ -28,6 +28,19 @@ impl CertFingerprint {
         PeerId(id)
     }
 
+    /// Derives a permanent, human-readable 9-digit Connection Number (`"XXX XXX XXX"`)
+    /// from this device's cryptographic certificate fingerprint.
+    #[must_use]
+    pub fn connection_number(&self) -> String {
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&self.0[..8]);
+        let num = (u64::from_be_bytes(prefix) % 900_000_000) + 100_000_000;
+        let a = num / 1_000_000;
+        let b = (num / 1_000) % 1_000;
+        let c = num % 1_000;
+        format!("{a:03} {b:03} {c:03}")
+    }
+
     /// Formats the fingerprint as lowercase hexadecimal.
     #[must_use]
     pub fn to_hex(&self) -> String {

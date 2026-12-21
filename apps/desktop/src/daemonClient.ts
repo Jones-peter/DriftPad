@@ -61,11 +61,15 @@ export interface UiSnapshotData {
   peers: TrustedPeer[];
   locked_settings: string[];
   policy_source: string;
+  connection_number: string;
+  local_lan_address: string;
+  quic_listening: boolean;
+  quic_error: string | null;
 }
 
 export function createFallbackSnapshot(): UiSnapshotData {
   return {
-    version: "0.1.0",
+    version: "1.0.0",
     protocol_version: 1,
     state: "Local",
     pairing_open: false,
@@ -119,7 +123,7 @@ export function createFallbackSnapshot(): UiSnapshotData {
         lan_discovery_enabled: true,
         auto_reconnect: true,
         panic_hotkey: "Ctrl+Alt+Shift+Esc",
-        theme: "dark",
+        theme: "light",
         autostart: false,
         cursor_ripple: true,
       },
@@ -138,6 +142,10 @@ export function createFallbackSnapshot(): UiSnapshotData {
     peers: [],
     locked_settings: [],
     policy_source: "none",
+    connection_number: "482 194 703",
+    local_lan_address: "192.168.1.10:24800",
+    quic_listening: true,
+    quic_error: null,
   };
 }
 
@@ -152,7 +160,7 @@ export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
   const reply = await invoke<{ status: string } & Partial<UiSnapshotData>>("get_ui_snapshot");
   if (reply.status === "ui_snapshot" && reply.config && reply.platform_report) {
     return {
-      version: reply.version ?? "0.1.0",
+      version: reply.version ?? "1.0.0",
       protocol_version: reply.protocol_version ?? 1,
       state: reply.state ?? "Local",
       pairing_open: Boolean(reply.pairing_open),
@@ -162,6 +170,10 @@ export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
       peers: reply.peers ?? [],
       locked_settings: reply.locked_settings ?? [],
       policy_source: reply.policy_source ?? "none",
+      connection_number: reply.connection_number ?? "000 000 000",
+      local_lan_address: reply.local_lan_address ?? "127.0.0.1:24800",
+      quic_listening: Boolean(reply.quic_listening),
+      quic_error: reply.quic_error ?? null,
     };
   }
   return createFallbackSnapshot();

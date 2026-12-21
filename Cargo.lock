@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "driftpad-core",
  "driftpad-daemon",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "driftpad-protocol",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "driftpad-core",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "driftpad-core",
  "driftpad-daemon",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-platform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "blake3",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "driftpad-transfer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "driftpad-protocol",

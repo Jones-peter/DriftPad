@@ -76,7 +76,7 @@ impl Default for AppSettings {
             lan_discovery_enabled: true,
             auto_reconnect: true,
             panic_hotkey: "Ctrl+Alt+Shift+Esc".to_owned(),
-            theme: "dark".to_owned(),
+            theme: "light".to_owned(),
             autostart: false,
             cursor_ripple: true,
         }

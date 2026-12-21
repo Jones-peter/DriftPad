@@ -7,12 +7,13 @@ pub mod pairing;
 pub mod transport;
 pub mod trust;
 
-pub use discovery::{LanDiscovery, MDNS_SERVICE_TYPE};
+pub use discovery::{LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4};
 pub use error::NetError;
 pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};
 pub use pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};
 pub use transport::{
-    LatencySummary, PeerConnection, QuicBiStream, QuicEndpoint, benchmark_loopback_quic,
+    IncomingQuicEvent, LatencySummary, PeerConnection, QuicBiStream, QuicEndpoint,
+    benchmark_loopback_quic,
 };
 pub use trust::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, TrustStore, TrustedPeer,

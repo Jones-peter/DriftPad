@@ -279,10 +279,74 @@ impl QuicEndpoint {
         Ok(PeerConnection::new(conn, peer_fp, send, recv))
     }
 
+    /// Accepts one incoming QUIC connection and routes it either to active SPAKE2 pairing
+    /// or to an already-pinned mTLS peer session.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if the endpoint closes, pairing fails, or the peer is untrusted.
+    pub async fn accept_incoming_event(&self) -> Result<IncomingQuicEvent, NetError> {
+        let Some(incoming) = self.endpoint.accept().await else {
+            return Err(NetError::Quic("endpoint closed".to_owned()));
+        };
+        let conn = incoming
+            .await
+            .map_err(|e| NetError::Quic(format!("incoming QUIC handshake failed: {e}")))?;
+        let peer_fp = peer_cert_fingerprint(&conn)?;
+
+        if self.pairing_gate.is_open() {
+            let result =
+                pair_as_server(&conn, &self.identity, &self.trust_store, &self.pairing_gate).await;
+            return match result {
+                Ok(peer) if !self.trust_store.is_allowed_by_policy(&peer.fingerprint) => {
+                    let _ = self.trust_store.revoke_fingerprint(&peer.fingerprint);
+                    conn.close(1u32.into(), b"policy_denied");
+                    Err(NetError::PairingFailed(
+                        "peer key is not in organization allow-list",
+                    ))
+                }
+                Ok(peer) => Ok(IncomingQuicEvent::Paired(peer)),
+                Err(err) => {
+                    conn.close(1u32.into(), b"pairing_failed");
+                    Err(err)
+                }
+            };
+        }
+
+        if !self.trust_store.is_trusted(&peer_fp) {
+            conn.close(2u32.into(), b"untrusted");
+            return Err(NetError::UntrustedPeer);
+        }
+
+        let (send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("accept control stream failed: {e}")))?;
+        let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
+        let mut preface = [0u8; 2];
+        recv.read_exact(&mut preface)
+            .await
+            .map_err(|e| NetError::Quic(format!("control stream preface read failed: {e}")))?;
+        if &preface != CONTROL_STREAM_PREFACE {
+            return Err(NetError::Quic("invalid control stream preface".to_owned()));
+        }
+        Ok(IncomingQuicEvent::PinnedConnected(Box::new(
+            PeerConnection::new(conn, peer_fp, send, recv),
+        )))
+    }
+
     /// Closes the QUIC endpoint gracefully.
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
+}
+
+/// Event yielded by [`QuicEndpoint::accept_incoming_event`].
+#[derive(Debug)]
+pub enum IncomingQuicEvent {
+    /// A remote peer completed one-time SPAKE2 pairing and was pinned.
+    Paired(TrustedPeer),
+    /// An already-pinned peer established an encrypted mTLS session.
+    PinnedConnected(Box<PeerConnection>),
 }
 
 /// Active pinned mTLS QUIC session carrying datagrams and ordered Reliable Stream A control frames.
