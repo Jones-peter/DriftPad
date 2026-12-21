@@ -18,6 +18,11 @@ Driftpad is an open-source software KVM for Windows, macOS, and Linux: share one
 | `apps/desktop` | Tauri v2 + React + TypeScript desktop UI |
 | `site` | Astro + Starlight landing page and documentation |
 
+## Website & Downloads
+
+- **Website and documentation:** [Driftpad on GitHub Pages](https://jones-peter.github.io/DriftPad/)
+- **Latest installers:** [Continuous builds](https://github.com/Jones-peter/DriftPad/releases/tag/continuous) for Windows, macOS, and Linux. These automated prereleases are for early testing.
+
 ## Development
 
 ### Prerequisites

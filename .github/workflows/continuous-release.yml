@@ -1,0 +1,154 @@
+name: Build continuous installers
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: continuous-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+            bundle-paths: |
+              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            tauri-args: --bundles msi,nsis
+          - platform: Linux
+            os: ubuntu-22.04
+            bundle-paths: |
+              apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+            tauri-args: --bundles deb,appimage
+          - platform: macOS
+            os: macos-latest
+            bundle-paths: apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            tauri-args: --target universal-apple-darwin --bundles dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libfuse2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install macOS universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build installers
+        run: pnpm tauri build ${{ matrix.tauri-args }}
+        working-directory: apps/desktop
+        shell: bash
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: driftpad-installers-${{ matrix.platform }}
+          path: ${{ matrix.bundle-paths }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish rolling prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: driftpad-installers-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Update continuous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          tag="continuous"
+          title="Driftpad Continuous Build"
+          notes="Automated prerelease from the latest successful push to main. These unsigned builds are for early testing and are not stable production releases."
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --notes "$notes" --prerelease
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --notes "$notes" --prerelease --target "$GITHUB_SHA"
+          fi
+
+          mapfile -d '' -t installers < <(
+            find release-assets -type f \
+              \( -iname '*.exe' -o -iname '*.msi' -o -iname '*.deb' \
+                -o -iname '*.appimage' -o -iname '*.dmg' \) -print0
+          )
+          if (( ${#installers[@]} == 0 )); then
+            echo "No platform installers were produced." >&2
+            exit 1
+          fi
+
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" \
+            --clobber "${installers[@]}"
+
+          while IFS= read -r existing; do
+            case "$existing" in
+              *.exe|*.msi|*.deb|*.AppImage|*.appimage|*.dmg)
+                if ! printf '%s\n' "${installers[@]##*/}" | grep -Fqx -- "$existing"; then
+                  gh release delete-asset "$tag" "$existing" \
+                    --repo "$GITHUB_REPOSITORY" --yes
+                fi
+                ;;
+            esac
+          done < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name')
+
+          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"
+          if gh api "$ref" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          fi
