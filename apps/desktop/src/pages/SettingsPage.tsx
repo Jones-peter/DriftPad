@@ -25,8 +25,10 @@ import {
   checkForGithubUpdate,
   exportAuditLogJson,
   exportRedactedDiagnostics,
+  openExternalUrl,
   type DaemonPersistentConfig,
   type UiSnapshotData,
+  type UpdateCheckResult,
 } from "../daemonClient";
 import {
   filterSettingsCatalog,
@@ -197,7 +199,9 @@ export function SettingsPage({
   const [selectedCategory, setSelectedCategory] = useState<SettingsSectionFilter>("all");
   const [settingsQuery, setSettingsQuery] = useState("");
   const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
-  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const isSearching = settingsQuery.trim().length > 0;
 
@@ -347,24 +351,22 @@ export function SettingsPage({
         return (
           <ActionButton
             size="sm"
+            disabled={checkingUpdate}
             onClick={async () => {
-              setUpdateStatus("Checking GitHub Releases...");
+              setCheckingUpdate(true);
+              setUpdateError(null);
               try {
                 const info = await checkForGithubUpdate(snapshot.version);
-                const stamp = info.publishedAt
-                  ? ` (published ${info.publishedAt.slice(0, 10)})`
-                  : "";
-                setUpdateStatus(
-                  info.hasUpdate
-                    ? `Latest build on GitHub: ${info.latestTag}${stamp} — download at ${info.releaseUrl}`
-                    : `Up to date (v${info.currentVersion}, latest tag ${info.latestTag}${stamp}).`,
-                );
+                setUpdateResult(info);
               } catch (err) {
-                setUpdateStatus(err instanceof Error ? err.message : "Update check failed.");
+                setUpdateResult(null);
+                setUpdateError(err instanceof Error ? err.message : "Update check failed.");
+              } finally {
+                setCheckingUpdate(false);
               }
             }}
           >
-            {t("action.checkUpdates")}
+            {checkingUpdate ? "Checking..." : t("action.checkUpdates")}
           </ActionButton>
         );
       case "double_tap_edge":
@@ -538,10 +540,51 @@ export function SettingsPage({
           })
         )}
 
-        {updateStatus && (
+        {updateError && (
           <div style={{ marginTop: "0.75rem" }}>
-            <NoticeBanner>{updateStatus}</NoticeBanner>
+            <NoticeBanner tone="warn">{updateError}</NoticeBanner>
           </div>
+        )}
+
+        {updateResult && (
+          <GroupedSection title="Software update">
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone={updateResult.hasUpdate ? "blue" : "green"}>
+                  <ActivityIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title={
+                updateResult.hasUpdate
+                  ? `Update available: ${updateResult.latestTag}`
+                  : `Driftpad v${updateResult.currentVersion} is up to date`
+              }
+              description={
+                updateResult.publishedAt
+                  ? `Current version v${updateResult.currentVersion} · Released ${updateResult.publishedAt.slice(0, 10)}`
+                  : `Current version v${updateResult.currentVersion}`
+              }
+              trailing={
+                <>
+                  {updateResult.installerUrl && (
+                    <ActionButton
+                      variant="primary"
+                      size="sm"
+                      onClick={() => void openExternalUrl(updateResult.installerUrl ?? updateResult.releaseUrl)}
+                    >
+                      Download installer
+                    </ActionButton>
+                  )}
+                  <ActionButton
+                    size="sm"
+                    onClick={() => void openExternalUrl(updateResult.releaseUrl)}
+                  >
+                    Release notes
+                  </ActionButton>
+                </>
+              }
+            />
+          </GroupedSection>
         )}
 
         {diagnosticsJson && <pre className="dp-diag-pre">{diagnosticsJson}</pre>}

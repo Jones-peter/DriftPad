@@ -87,13 +87,22 @@ async fn write_pairing_hello(
     Ok(())
 }
 
-async fn read_pairing_hello(
+async fn read_pairing_hello_with_prefix(
     recv: &mut quinn::RecvStream,
+    prefix: Option<[u8; 2]>,
 ) -> Result<([u8; SPAKE2_MSG_LEN], String), NetError> {
     let mut head = [0u8; SPAKE2_MSG_LEN + 1];
-    recv.read_exact(&mut head)
-        .await
-        .map_err(|e| NetError::Quic(format!("pairing read failed: {e}")))?;
+    if let Some(p) = prefix {
+        head[0] = p[0];
+        head[1] = p[1];
+        recv.read_exact(&mut head[2..])
+            .await
+            .map_err(|e| NetError::Quic(format!("pairing read failed: {e}")))?;
+    } else {
+        recv.read_exact(&mut head)
+            .await
+            .map_err(|e| NetError::Quic(format!("pairing read failed: {e}")))?;
+    }
     let mut spake_msg = [0u8; SPAKE2_MSG_LEN];
     spake_msg.copy_from_slice(&head[..SPAKE2_MSG_LEN]);
     let name_len = usize::from(head[SPAKE2_MSG_LEN]);
@@ -108,6 +117,12 @@ async fn read_pairing_hello(
         .map_err(|_| NetError::PairingFailed("peer display name invalid UTF-8"))?
         .to_owned();
     Ok((spake_msg, name))
+}
+
+async fn read_pairing_hello(
+    recv: &mut quinn::RecvStream,
+) -> Result<([u8; SPAKE2_MSG_LEN], String), NetError> {
+    read_pairing_hello_with_prefix(recv, None).await
 }
 
 /// Executes channel-bound SPAKE2 pairing as the initiating QUIC client and pins the server on success.
@@ -166,6 +181,76 @@ pub async fn pair_as_client(
     tokio::time::timeout(PAIRING_TIMEOUT, run)
         .await
         .map_err(|_| NetError::PairingFailed("pairing timed out"))?
+}
+
+/// Executes channel-bound SPAKE2 pairing as the accepting QUIC server on an already-accepted
+/// stream where the first 2 bytes were peeked to distinguish pairing from a pinned control stream.
+///
+/// # Errors
+/// Returns [`NetError`] if the pairing gate is closed/locked out or SPAKE2 verification fails.
+pub async fn pair_as_server_with_prefix(
+    conn: &quinn::Connection,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    first_two: [u8; 2],
+    local_identity: &DeviceIdentity,
+    trust_store: &TrustStore,
+    pairing_gate: &PairingGate,
+) -> Result<TrustedPeer, NetError> {
+    let Some(code) = pairing_gate.active_code() else {
+        return Err(NetError::PairingClosed);
+    };
+
+    let client_fp = peer_cert_fingerprint(conn)?;
+    let tls_binding = export_tls_binding(conn)?;
+    let (id_a, id_b) =
+        derive_channel_identities(&tls_binding, &client_fp, &local_identity.fingerprint());
+
+    let (state_b, outbound_b) = Spake2::<Ed25519Group>::start_b(
+        &Password::new(code.as_bytes()),
+        &Identity::new(&id_a),
+        &Identity::new(&id_b),
+    );
+
+    let run = async {
+        let (inbound_a, client_name) =
+            read_pairing_hello_with_prefix(&mut recv, Some(first_two)).await?;
+        write_pairing_hello(&mut send, &outbound_b, local_identity.display_name()).await?;
+
+        let shared = state_b
+            .finish(&inbound_a)
+            .map_err(|_| NetError::PairingFailed("SPAKE2 key agreement failed"))?;
+        let (expected_client_tag, expected_server_tag) = derive_confirm_tags(&shared);
+
+        let mut peer_tag = [0u8; CONFIRM_TAG_LEN];
+        recv.read_exact(&mut peer_tag)
+            .await
+            .map_err(|e| NetError::Quic(format!("read client confirm tag failed: {e}")))?;
+
+        if blake3::Hash::from_bytes(peer_tag) != expected_client_tag {
+            pairing_gate.record_failure();
+            conn.close(1u32.into(), b"pairing_failed");
+            return Err(NetError::PairingFailed("client key confirmation mismatch"));
+        }
+
+        send.write_all(expected_server_tag.as_bytes())
+            .await
+            .map_err(|e| NetError::Quic(format!("send server confirm tag failed: {e}")))?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
+
+        pairing_gate.consume();
+        let peer = TrustedPeer::new(client_fp, client_name);
+        trust_store.pin_peer(peer.clone());
+        Ok(peer)
+    };
+
+    tokio::time::timeout(PAIRING_TIMEOUT, run)
+        .await
+        .map_err(|_| {
+            pairing_gate.record_failure();
+            NetError::PairingFailed("pairing timed out")
+        })?
 }
 
 /// Executes channel-bound SPAKE2 pairing as the accepting QUIC server, enforcing rate-limiting and pinning.

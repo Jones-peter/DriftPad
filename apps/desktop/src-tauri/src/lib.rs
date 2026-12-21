@@ -383,6 +383,16 @@ fn open_downloads_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let allowed = url.starts_with("https://github.com/Jones-peter/DriftPad")
+        || url.starts_with("https://jones-peter.github.io/DriftPad");
+    if !allowed {
+        return Err("Only official Driftpad GitHub/docs URLs can be opened.".to_owned());
+    }
+    driftpad_platform::open_url_in_browser(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn revoke_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
@@ -438,6 +448,7 @@ pub fn run() -> Result<(), tauri::Error> {
     let bridge_state = DesktopBridgeState::initialize();
     let quic_state = bridge_state.embedded_state.clone();
     let shared_discovered = Arc::clone(&bridge_state.discovered_peers);
+    let inbound_hub = bridge_state.hub.clone();
 
     tauri::Builder::default()
         .manage(bridge_state)
@@ -525,7 +536,7 @@ pub fn run() -> Result<(), tauri::Error> {
                             let peer_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
                             let _ = listener_state.audit_logger().append(
                                 AuditEventKind::PeerConnected {
-                                    peer_id_hex: peer_hex,
+                                    peer_id_hex: peer_hex.clone(),
                                     role: "client".to_owned(),
                                 },
                             );
@@ -533,10 +544,13 @@ pub fn run() -> Result<(), tauri::Error> {
                                 DeviceIdentity::load_or_generate(&data_dir, &machine_name)
                             {
                                 let app_for_client = client_app_handle.clone();
+                                let hub_for_client = inbound_hub.clone();
                                 tauri::async_runtime::spawn(async move {
                                     session_bridge::run_client_session(
                                         *conn,
                                         client_id,
+                                        peer_hex,
+                                        hub_for_client,
                                         app_for_client,
                                     )
                                     .await;
@@ -608,6 +622,7 @@ pub fn run() -> Result<(), tauri::Error> {
             send_files_to_peer,
             pick_files_for_transfer,
             open_downloads_folder,
+            open_external_url,
             list_live_peer_metrics,
             set_transfers_paused,
             trigger_panic_release,

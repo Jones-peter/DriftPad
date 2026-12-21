@@ -20,7 +20,9 @@ use quinn::{Endpoint, IdleTimeout, TransportConfig};
 
 use crate::error::NetError;
 use crate::identity::{CertFingerprint, DeviceIdentity};
-use crate::pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};
+use crate::pairing::{
+    pair_as_client, pair_as_server, pair_as_server_with_prefix, peer_cert_fingerprint,
+};
 use crate::trust::{
     DriftpadClientCertVerifier, DriftpadServerCertVerifier, PairingGate, TrustStore, TrustedPeer,
     ring_crypto_provider,
@@ -292,28 +294,37 @@ impl QuicEndpoint {
             .await
             .map_err(|e| NetError::Quic(format!("incoming QUIC handshake failed: {e}")))?;
         let peer_fp = peer_cert_fingerprint(&conn)?;
+        let (send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("accept initial stream failed: {e}")))?;
+        let mut first_two = [0u8; 2];
+        recv.read_exact(&mut first_two)
+            .await
+            .map_err(|e| NetError::Quic(format!("initial stream preface read failed: {e}")))?;
 
-        if self.trust_store.is_trusted(&peer_fp) {
-            let (send, mut recv) = conn
-                .accept_bi()
-                .await
-                .map_err(|e| NetError::Quic(format!("accept control stream failed: {e}")))?;
-            let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
-            let mut preface = [0u8; 2];
-            recv.read_exact(&mut preface)
-                .await
-                .map_err(|e| NetError::Quic(format!("control stream preface read failed: {e}")))?;
-            if &preface != CONTROL_STREAM_PREFACE {
-                return Err(NetError::Quic("invalid control stream preface".to_owned()));
+        if &first_two == CONTROL_STREAM_PREFACE {
+            if self.trust_store.is_trusted(&peer_fp) {
+                let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
+                return Ok(IncomingQuicEvent::PinnedConnected(Box::new(
+                    PeerConnection::new(conn, peer_fp, send, recv),
+                )));
             }
-            return Ok(IncomingQuicEvent::PinnedConnected(Box::new(
-                PeerConnection::new(conn, peer_fp, send, recv),
-            )));
+            conn.close(2u32.into(), b"untrusted");
+            return Err(NetError::UntrustedPeer);
         }
 
         if self.pairing_gate.is_open() {
-            let result =
-                pair_as_server(&conn, &self.identity, &self.trust_store, &self.pairing_gate).await;
+            let result = pair_as_server_with_prefix(
+                &conn,
+                send,
+                recv,
+                first_two,
+                &self.identity,
+                &self.trust_store,
+                &self.pairing_gate,
+            )
+            .await;
             return match result {
                 Ok(peer) if !self.trust_store.is_allowed_by_policy(&peer.fingerprint) => {
                     let _ = self.trust_store.revoke_fingerprint(&peer.fingerprint);

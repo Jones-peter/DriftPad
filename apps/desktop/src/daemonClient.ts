@@ -265,38 +265,65 @@ export interface UpdateCheckResult {
   latestTag: string;
   publishedAt: string;
   releaseUrl: string;
+  installerUrl: string | null;
   hasUpdate: boolean;
 }
 
+export function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_external_url", { url });
+  } else if (typeof window !== "undefined") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
 export async function checkForGithubUpdate(currentVersion: string): Promise<UpdateCheckResult> {
-  const resp = await fetch("https://api.github.com/repos/Jones-peter/DriftPad/releases", {
-    headers: { Accept: "application/vnd.github+json" },
-  });
+  const headers = { Accept: "application/vnd.github+json" };
+  let resp = await fetch(
+    "https://api.github.com/repos/Jones-peter/DriftPad/releases/latest",
+    { headers },
+  );
+  if (!resp.ok) {
+    resp = await fetch(
+      "https://api.github.com/repos/Jones-peter/DriftPad/releases/tags/continuous",
+      { headers },
+    );
+  }
   if (!resp.ok) {
     throw new Error(`GitHub release check returned HTTP ${resp.status}`);
   }
-  const releases = (await resp.json()) as Array<{
+  const latest = (await resp.json()) as {
     tag_name?: string;
     published_at?: string;
     html_url?: string;
-  }>;
-  const latest = releases[0];
-  if (!latest) {
-    return {
-      currentVersion,
-      latestTag: `v${currentVersion}`,
-      publishedAt: "",
-      releaseUrl: "https://github.com/Jones-peter/DriftPad/releases",
-      hasUpdate: false,
-    };
-  }
+    assets?: Array<{ name?: string; browser_download_url?: string }>;
+  };
   const tag = latest.tag_name ?? `v${currentVersion}`;
+  const assets = latest.assets ?? [];
+  const winSetup = assets.find((a) => (a.name ?? "").toLowerCase().endsWith("-setup.exe"));
+  const isSemverTag = /^v?\d+\.\d+\.\d+$/.test(tag);
+  const hasUpdate = isSemverTag
+    ? compareSemver(tag, currentVersion) > 0
+    : tag === "continuous";
+
   return {
     currentVersion,
     latestTag: tag,
     publishedAt: latest.published_at ?? "",
     releaseUrl: latest.html_url ?? "https://github.com/Jones-peter/DriftPad/releases",
-    hasUpdate: tag !== `v${currentVersion}`,
+    installerUrl: winSetup?.browser_download_url ?? null,
+    hasUpdate,
   };
 }
 

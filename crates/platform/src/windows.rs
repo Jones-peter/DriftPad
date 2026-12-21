@@ -3,7 +3,7 @@
 use std::cell::UnsafeCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use driftpad_core::HeldInputSet;
@@ -26,9 +26,9 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -39,9 +39,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
     MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetCursorPos, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WTS_CONSOLE_DISCONNECT,
+    WTS_SESSION_LOCK,
 };
 use windows_sys::core::BOOL;
 
@@ -152,6 +153,11 @@ impl EventRing {
 static HOOK_RING: EventRing = EventRing::new();
 static SUPPRESS_LOCAL: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RAWINPUT_REL_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_SEEN_RAW_SEQ: AtomicU64 = AtomicU64::new(0);
+static HAS_HOOK_POS: AtomicBool = AtomicBool::new(false);
+static LAST_HOOK_X: AtomicI32 = AtomicI32::new(0);
+static LAST_HOOK_Y: AtomicI32 = AtomicI32::new(0);
 
 /// Windows monitor provider using `EnumDisplayMonitors` + `GetDpiForMonitor`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -330,6 +336,32 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         pressed: false,
                     })
                 }
+                WM_MOUSEMOVE => {
+                    let cur_x = ms.pt.x;
+                    let cur_y = ms.pt.y;
+                    let suppressed = SUPPRESS_LOCAL.load(Ordering::Acquire);
+                    let raw_seq = RAWINPUT_REL_SEQ.load(Ordering::Acquire);
+                    let prev_raw_seq = LAST_SEEN_RAW_SEQ.swap(raw_seq, Ordering::AcqRel);
+                    let had_pos = HAS_HOOK_POS.swap(true, Ordering::AcqRel);
+                    let prev_x = LAST_HOOK_X.load(Ordering::Acquire);
+                    let prev_y = LAST_HOOK_Y.load(Ordering::Acquire);
+                    if !suppressed || !had_pos {
+                        LAST_HOOK_X.store(cur_x, Ordering::Release);
+                        LAST_HOOK_Y.store(cur_y, Ordering::Release);
+                    }
+                    // Precision Touchpads often bypass relative WM_INPUT; fall back to WH_MOUSE_LL deltas.
+                    if had_pos && raw_seq == prev_raw_seq {
+                        let dx = cur_x.saturating_sub(prev_x);
+                        let dy = cur_y.saturating_sub(prev_y);
+                        if dx != 0 || dy != 0 {
+                            Some(RawInputEvent::MouseMoveDelta { dx, dy })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 WM_MOUSEWHEEL => Some(RawInputEvent::MouseWheel {
                     dx: 0,
                     dy: i32::from(hi_word),
@@ -377,7 +409,9 @@ unsafe extern "system" fn raw_input_wnd_proc(
             if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
                 // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE` selects the `mouse` union arm.
                 let mouse = unsafe { raw.data.mouse };
-                if mouse.lLastX != 0 || mouse.lLastY != 0 {
+                // Only emit relative Raw Input deltas (bit 0 = MOUSE_MOVE_ABSOLUTE).
+                if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+                    RAWINPUT_REL_SEQ.fetch_add(1, Ordering::Release);
                     let _ = HOOK_RING.push(RawInputEvent::MouseMoveDelta {
                         dx: mouse.lLastX,
                         dy: mouse.lLastY,
@@ -626,38 +660,58 @@ impl InputInjectionBackend for WindowsInjectionBackend {
         dx: i32,
         dy: i32,
     ) -> Result<(MonitorId, i32, i32), PlatformError> {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: DRIFTPAD_INJECTED_TAG,
-                },
-            },
-        };
-        Self::send_single_input(input)?;
-
         let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
         #[allow(unsafe_code)]
         // SAFETY: `&mut pt` is a valid stack-allocated `POINT`.
         unsafe {
             let _ = GetCursorPos(&raw mut pt);
         }
+
         let monitors = self.monitors.monitors()?;
+        let (min_x, min_y, max_x, max_y) = monitors.iter().fold(
+            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            |(lx, ly, rx, ry), m| {
+                (
+                    lx.min(m.phys_x),
+                    ly.min(m.phys_y),
+                    rx.max(m.phys_x.saturating_add(m.phys_width as i32)),
+                    ry.max(m.phys_y.saturating_add(m.phys_height as i32)),
+                )
+            },
+        );
+
+        // Move 1:1 via SetCursorPos so Windows does not apply a second non-linear pointer
+        // acceleration curve on top of the host's already-scaled mouse/touchpad motion.
+        let target_x = if min_x < max_x {
+            pt.x.saturating_add(dx)
+                .clamp(min_x, max_x.saturating_sub(1))
+        } else {
+            pt.x.saturating_add(dx)
+        };
+        let target_y = if min_y < max_y {
+            pt.y.saturating_add(dy)
+                .clamp(min_y, max_y.saturating_sub(1))
+        } else {
+            pt.y.saturating_add(dy)
+        };
+
+        #[allow(unsafe_code)]
+        // SAFETY: `SetCursorPos` takes plain screen coordinates and has no pointer preconditions.
+        let ok = unsafe { SetCursorPos(target_x, target_y) };
+        if ok == 0 {
+            return Err(PlatformError::HookFailure);
+        }
+
         if let Some(mon) = monitors.iter().find(|m| {
-            pt.x >= m.phys_x
-                && pt.x < m.phys_x.saturating_add(m.phys_width as i32)
-                && pt.y >= m.phys_y
-                && pt.y < m.phys_y.saturating_add(m.phys_height as i32)
+            target_x >= m.phys_x
+                && target_x < m.phys_x.saturating_add(m.phys_width as i32)
+                && target_y >= m.phys_y
+                && target_y < m.phys_y.saturating_add(m.phys_height as i32)
         }) {
-            return Ok((mon.id, pt.x - mon.phys_x, pt.y - mon.phys_y));
+            return Ok((mon.id, target_x - mon.phys_x, target_y - mon.phys_y));
         }
         let fallback_id = monitors.first().map_or(MonitorId(1), |m| m.id);
-        Ok((fallback_id, pt.x, pt.y))
+        Ok((fallback_id, target_x, target_y))
     }
 
     fn warp_cursor(

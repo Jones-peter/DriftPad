@@ -387,6 +387,39 @@ pub fn open_folder_in_file_manager(path: &std::path::Path) -> std::io::Result<()
     }
 }
 
+/// Opens an `https://` URL in the user's default system browser.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if the URL scheme is invalid or the browser fails to launch.
+pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    if !url.starts_with("https://") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only https:// URLs are permitted",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

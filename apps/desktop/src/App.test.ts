@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { peerIdHexToConnectionNumber } from "./daemonClient";
+import { compareSemver, peerIdHexToConnectionNumber } from "./daemonClient";
 import {
   computeDipDimensions,
   filterSettingsCatalog,
@@ -98,5 +98,11 @@ describe("peer connection number derivation", () => {
     const conn = peerIdHexToConnectionNumber("c9da42623cb811223344556677889900");
     expect(conn).toMatch(/^\d{3} \d{3} \d{3}$/);
     expect(peerIdHexToConnectionNumber("invalid")).toBe("");
+  });
+
+  it("compares semver release tags accurately", () => {
+    expect(compareSemver("v1.0.1", "1.0.0")).toBe(1);
+    expect(compareSemver("v1.0.0", "1.0.0")).toBe(0);
+    expect(compareSemver("v0.9.9", "1.0.0")).toBe(-1);
   });
 });

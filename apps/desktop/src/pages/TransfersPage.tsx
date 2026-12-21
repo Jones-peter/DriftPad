@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import { GroupedIconBadge, GroupedRow, GroupedSection } from "../components/ui/GroupedSection";
 import { ComputerIcon, FolderIcon, TransferIcon, UploadIcon } from "../components/ui/Icons";
-import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
+import type { ToastKind } from "../components/ui/ToastStack";
 import {
   openDownloadsFolder,
   pickFilesForTransfer,
@@ -31,6 +31,7 @@ interface TransfersPageProps {
   onTogglePauseAll: () => Promise<void>;
   onToggleTransferPause: (id: string) => void;
   onGoHome: () => void;
+  onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -49,6 +50,7 @@ export function TransfersPage({
   onTogglePauseAll,
   onToggleTransferPause,
   onGoHome,
+  onToast,
 }: TransfersPageProps) {
   const connectedPeers = peers
     .filter((p) => !p.revoked)
@@ -62,7 +64,6 @@ export function TransfersPage({
 
   const [selectedPeerHex, setSelectedPeerHex] = useState<string>("");
   const [sendPathInput, setSendPathInput] = useState("");
-  const [transferNotice, setTransferNotice] = useState<{ kind: "info" | "ok" | "warn"; text: string } | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const effectivePeer =
@@ -74,23 +75,25 @@ export function TransfersPage({
       const cleaned = paths.map((p) => p.trim()).filter(Boolean);
       if (cleaned.length === 0) return;
       if (!effectivePeerHex) {
-        setTransferNotice({
-          kind: "warn",
-          text: "Connect a computer on the Home tab first before sending files.",
-        });
+        onToast(
+          "warn",
+          "No connected computer",
+          "Connect a computer on the Home tab first before sending files.",
+        );
         return;
       }
       try {
         const msg = await onSendPaths(effectivePeerHex, cleaned);
-        setTransferNotice({ kind: "ok", text: msg });
+        onToast("ok", "Transfer queued", msg);
       } catch (err) {
-        setTransferNotice({
-          kind: "warn",
-          text: err instanceof Error ? err.message : "Transfer failed.",
-        });
+        onToast(
+          "error",
+          "Transfer failed",
+          err instanceof Error ? err.message : "Could not queue file transfer.",
+        );
       }
     },
-    [effectivePeerHex, onSendPaths],
+    [effectivePeerHex, onSendPaths, onToast],
   );
 
   useEffect(() => {
@@ -115,10 +118,11 @@ export function TransfersPage({
         await queuePaths(selected);
       }
     } catch (err) {
-      setTransferNotice({
-        kind: "warn",
-        text: err instanceof Error ? err.message : "Could not open file picker.",
-      });
+      onToast(
+        "error",
+        "File picker unavailable",
+        err instanceof Error ? err.message : "Could not open file picker.",
+      );
     }
   };
 
@@ -240,12 +244,6 @@ export function TransfersPage({
           </div>
         </div>
       </GroupedSection>
-
-      {transferNotice && (
-        <div style={{ marginBottom: "1.25rem" }}>
-          <NoticeBanner tone={transferNotice.kind}>{transferNotice.text}</NoticeBanner>
-        </div>
-      )}
 
       <GroupedSection
         title="Transfer activity"

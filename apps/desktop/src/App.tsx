@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AppHeader, type ActiveTab } from "./components/shell/AppHeader";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
+import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import {
   connectByConnectionNumber,
   createFallbackSnapshot,
@@ -56,6 +57,19 @@ function MainApp() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("home");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback((kind: ToastKind, title: string, message?: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [{ id, kind, title, message }, ...prev].slice(0, 4));
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 5000);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -71,6 +85,9 @@ function MainApp() {
       setDiscoveredPeers(nearby);
       setLiveMetrics(metrics);
       setIsLoading(false);
+      if (loaded.quic_error) {
+        pushToast("error", "QUIC listener error", loaded.quic_error);
+      }
     });
 
     const pollId = window.setInterval(() => {
@@ -113,7 +130,7 @@ function MainApp() {
       window.clearInterval(pollId);
       if (unlistenTransfer) unlistenTransfer();
     };
-  }, []);
+  }, [pushToast]);
 
   const copyText = (key: string, value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -147,9 +164,14 @@ function MainApp() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         onIdentify={triggerIdentify}
-        onPanicRelease={() => void panicRelease()}
+        onPanicRelease={() => {
+          void panicRelease();
+          pushToast("info", "Control returned locally", "All remote keys and buttons were released.");
+        }}
         panicHotkey={snapshot.config.settings.panic_hotkey}
       />
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
       <div className="dp-main-scroll">
         {activeTab === "home" && (
@@ -170,12 +192,15 @@ function MainApp() {
               await revokePeer(peerIdHex);
               setSnapshot(await fetchUiSnapshot());
               setLiveMetrics(await fetchLivePeerMetrics());
+              pushToast("warn", "Device revoked", "Disconnected peer. Click Connect anytime to re-pair.");
             }}
             onDeletePeer={async (peerIdHex) => {
               await deletePeer(peerIdHex);
               setSnapshot(await fetchUiSnapshot());
               setLiveMetrics(await fetchLivePeerMetrics());
+              pushToast("info", "Device removed", "Removed from previously connected systems.");
             }}
+            onToast={pushToast}
           />
         )}
 
@@ -200,6 +225,7 @@ function MainApp() {
               const next = !transfersPaused;
               setTransfersPausedState(next);
               await setTransfersPaused(next);
+              pushToast("info", next ? "Transfers paused" : "Transfers resumed");
             }}
             onToggleTransferPause={(id) =>
               setTransfers((prev) =>
@@ -211,6 +237,7 @@ function MainApp() {
               )
             }
             onGoHome={() => setActiveTab("home")}
+            onToast={pushToast}
           />
         )}
 

@@ -517,6 +517,10 @@ impl DaemonIpcState {
             DaemonCommand::RevokePeer { peer_id_hex } => {
                 if self.trust_store.revoke_by_peer_id_hex(&peer_id_hex) {
                     let _ = self.trust_store.save_to_dir(&self.data_dir);
+                    if let Ok(mut guard) = self.config.write() {
+                        guard.desk_monitors.retain(|m| m.peer_id_hex != peer_id_hex);
+                        let _ = guard.save_to_dir(&self.data_dir);
+                    }
                     let _ = self.audit.append(AuditEventKind::PeerRevoked {
                         peer_id_hex: peer_id_hex.clone(),
                     });

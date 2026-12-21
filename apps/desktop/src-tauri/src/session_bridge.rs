@@ -203,6 +203,7 @@ pub(crate) fn show_desktop_identify_overlay(
 #[derive(Debug, Clone)]
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
+    inbound_clients: Arc<RwLock<BTreeMap<String, mpsc::UnboundedSender<()>>>>,
     capture_started: Arc<AtomicBool>,
     clipboard_started: Arc<AtomicBool>,
     clipboard_backend: Arc<Mutex<Option<NativeClipboardBackend>>>,
@@ -219,6 +220,7 @@ impl ServerHub {
         let (edge_hit_tx, edge_hit_rx) = mpsc::unbounded_channel();
         Self {
             peers: Arc::new(RwLock::new(BTreeMap::new())),
+            inbound_clients: Arc::new(RwLock::new(BTreeMap::new())),
             capture_started: Arc::new(AtomicBool::new(false)),
             clipboard_started: Arc::new(AtomicBool::new(false)),
             clipboard_backend: Arc::new(Mutex::new(NativeClipboardBackend::new().ok())),
@@ -266,13 +268,39 @@ impl ServerHub {
             .unwrap_or_default()
     }
 
-    /// Permanently disconnects a peer and stops its auto-reconnect supervisor.
+    /// Registers a shutdown handle for an inbound client session so Revoke/Delete on the client
+    /// machine immediately severs the active QUIC link and releases all injected input.
+    pub(crate) fn register_inbound_client(&self, peer_id_hex: &str) -> mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut guard) = self.inbound_clients.write()
+            && let Some(old) = guard.insert(peer_id_hex.to_owned(), tx)
+        {
+            let _ = old.send(());
+        }
+        rx
+    }
+
+    /// Removes a finished inbound client session handle.
+    pub(crate) fn unregister_inbound_client(&self, peer_id_hex: &str) {
+        if let Ok(mut guard) = self.inbound_clients.write() {
+            guard.remove(peer_id_hex);
+        }
+    }
+
+    /// Permanently disconnects a peer (whether outbound Server->Client OR inbound Client<-Server)
+    /// and stops its auto-reconnect supervisor immediately.
     pub(crate) fn disconnect_peer(&self, peer_id_hex: &str) {
+        self.force_return_local();
         if let Ok(mut guard) = self.peers.write()
             && let Some(removed) = guard.remove(peer_id_hex)
         {
             removed.stop_reconnect.store(true, Ordering::Release);
             let _ = removed.tx.send(PeerOutbound::Shutdown);
+        }
+        if let Ok(mut guard) = self.inbound_clients.write()
+            && let Some(stop_tx) = guard.remove(peer_id_hex)
+        {
+            let _ = stop_tx.send(());
         }
     }
 
@@ -388,6 +416,8 @@ impl ServerHub {
             let mut active_remote_mon = MonitorId(1);
             let mut entry_seq: u64 = 0;
             let mut motion_seq: u32 = 0;
+            let mut prev_local_cx: Option<i32> = None;
+            let mut prev_local_cy: Option<i32> = None;
             let mut acc_x: i64 = 0;
             let mut acc_y: i64 = 0;
             let mut acc_sx: i32 = 0;
@@ -503,13 +533,15 @@ impl ServerHub {
                             }
                         }
 
-                        if batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0 {
-                            if let Some(ref pid) = active_remote_peer {
-                                let sent = hub
-                                    .peers
-                                    .read()
-                                    .ok()
-                                    .and_then(|g| g.get(pid).map(|p| {
+                        if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
+                            && let Some(ref pid) = active_remote_peer
+                        {
+                            let sent = hub
+                                .peers
+                                .read()
+                                .ok()
+                                .and_then(|g| {
+                                    g.get(pid).map(|p| {
                                         motion_seq = motion_seq.wrapping_add(1);
                                         acc_x = acc_x.saturating_add(i64::from(batch_dx));
                                         acc_y = acc_y.saturating_add(i64::from(batch_dy));
@@ -522,58 +554,107 @@ impl ServerHub {
                                             acc_y,
                                             acc_scroll_x: acc_sx,
                                             acc_scroll_y: acc_sy,
-                                        })).is_ok()
-                                    }))
-                                    .unwrap_or(false);
-                                if !sent {
-                                    active_remote_peer = None;
-                                    let _ = capture.set_suppression(false);
-                                }
-                            } else if (batch_dx != 0 || batch_dy != 0)
-                                && let Some((_mon_id, cx, cy)) = native_cursor_position()
-                            {
-                                let local_w = (local_primary.phys_width as i32).max(1);
-                                let local_h = (local_primary.phys_height as i32).max(1);
-                                let pushed_edge = if cx >= local_w - 2 && batch_dx > 0 && cy > CORNER_DEAD_ZONE_PX && cy < local_h - CORNER_DEAD_ZONE_PX {
-                                    Some((ScreenEdge::Right, ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16))
-                                } else if cx <= 1 && batch_dx < 0 && cy > CORNER_DEAD_ZONE_PX && cy < local_h - CORNER_DEAD_ZONE_PX {
-                                    Some((ScreenEdge::Left, ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16))
-                                } else if cy <= 1 && batch_dy < 0 && cx > CORNER_DEAD_ZONE_PX && cx < local_w - CORNER_DEAD_ZONE_PX {
-                                    Some((ScreenEdge::Top, ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16))
-                                } else if cy >= local_h - 2 && batch_dy > 0 && cx > CORNER_DEAD_ZONE_PX && cx < local_w - CORNER_DEAD_ZONE_PX {
-                                    Some((ScreenEdge::Bottom, ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16))
-                                } else {
-                                    None
-                                };
+                                        }))
+                                        .is_ok()
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if !sent {
+                                active_remote_peer = None;
+                                let _ = capture.set_suppression(false);
+                            }
+                        }
 
-                                if let Some((edge, norm_q16)) = pushed_edge
-                                    && let Some(CrossingTarget::Remote { peer_id, monitor_id, entry_x, entry_y }) =
-                                        resolve_graph_crossing(&state, &hub, "local", edge, norm_q16)
+                        if active_remote_peer.is_none()
+                            && let Some((mon_id, cx, cy)) = native_cursor_position()
+                        {
+                            let cur_mon = local_monitors
+                                .iter()
+                                .find(|m| m.id == mon_id)
+                                .copied()
+                                .unwrap_or(local_primary);
+                            let local_w = (cur_mon.phys_width as i32).max(1);
+                            let local_h = (cur_mon.phys_height as i32).max(1);
+                            let moved_right = batch_dx > 0 || prev_local_cx.is_some_and(|p| cx > p);
+                            let moved_left = batch_dx < 0 || prev_local_cx.is_some_and(|p| cx < p);
+                            let moved_up = batch_dy < 0 || prev_local_cy.is_some_and(|p| cy < p);
+                            let moved_down = batch_dy > 0 || prev_local_cy.is_some_and(|p| cy > p);
+                            prev_local_cx = Some(cx);
+                            prev_local_cy = Some(cy);
+
+                            let pushed_edge = if cx >= local_w - 2
+                                && moved_right
+                                && cy > CORNER_DEAD_ZONE_PX
+                                && cy < local_h - CORNER_DEAD_ZONE_PX
+                            {
+                                Some((
+                                    ScreenEdge::Right,
+                                    ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
+                                ))
+                            } else if cx <= 1
+                                && moved_left
+                                && cy > CORNER_DEAD_ZONE_PX
+                                && cy < local_h - CORNER_DEAD_ZONE_PX
+                            {
+                                Some((
+                                    ScreenEdge::Left,
+                                    ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
+                                ))
+                            } else if cy <= 1
+                                && moved_up
+                                && cx > CORNER_DEAD_ZONE_PX
+                                && cx < local_w - CORNER_DEAD_ZONE_PX
+                            {
+                                Some((
+                                    ScreenEdge::Top,
+                                    ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
+                                ))
+                            } else if cy >= local_h - 2
+                                && moved_down
+                                && cx > CORNER_DEAD_ZONE_PX
+                                && cx < local_w - CORNER_DEAD_ZONE_PX
+                            {
+                                Some((
+                                    ScreenEdge::Bottom,
+                                    ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
+                                ))
+                            } else {
+                                None
+                            };
+
+                            if let Some((edge, norm_q16)) = pushed_edge
+                                && let Some(CrossingTarget::Remote {
+                                    peer_id,
+                                    monitor_id,
+                                    entry_x,
+                                    entry_y,
+                                }) = resolve_graph_crossing(&state, &hub, "local", edge, norm_q16)
+                            {
+                                active_remote_peer = Some(peer_id.clone());
+                                active_remote_mon = monitor_id;
+                                entry_seq = entry_seq.saturating_add(1);
+                                let _ = capture.set_suppression(true);
+                                if let Ok(guard) = hub.peers.read()
+                                    && let Some(p) = guard.get(&peer_id)
                                 {
-                                    active_remote_peer = Some(peer_id.clone());
-                                    active_remote_mon = monitor_id;
-                                    entry_seq = entry_seq.saturating_add(1);
-                                    let _ = capture.set_suppression(true);
-                                    if let Ok(guard) = hub.peers.read()
-                                        && let Some(p) = guard.get(&peer_id)
-                                    {
-                                        motion_seq = motion_seq.wrapping_add(1);
-                                        let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::EnterScreen {
+                                    motion_seq = motion_seq.wrapping_add(1);
+                                    let _ = p.tx.send(PeerOutbound::Control(
+                                        FastControlMsg::EnterScreen {
                                             entry_seq,
                                             monitor_id,
                                             abs_x_px: entry_x,
                                             abs_y_px: entry_y,
                                             held_modifiers: 0,
-                                        }));
-                                        let _ = p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                            version: ProtocolVersion::current(),
-                                            seq: motion_seq,
-                                            acc_x,
-                                            acc_y,
-                                            acc_scroll_x: acc_sx,
-                                            acc_scroll_y: acc_sy,
-                                        }));
-                                    }
+                                        },
+                                    ));
+                                    let _ = p.tx.send(PeerOutbound::Motion(MotionDatagram {
+                                        version: ProtocolVersion::current(),
+                                        seq: motion_seq,
+                                        acc_x,
+                                        acc_y,
+                                        acc_scroll_x: acc_sx,
+                                        acc_scroll_y: acc_sy,
+                                    }));
                                 }
                             }
                         }
@@ -1008,10 +1089,10 @@ fn resolve_graph_crossing(
         let cy = cand.desk_y_dip;
 
         let touches = match edge {
-            ScreenEdge::Right => (cx - (sx + sw_dip)).abs() <= 24,
-            ScreenEdge::Left => ((cx + cw_dip) - sx).abs() <= 24,
-            ScreenEdge::Bottom => (cy - (sy + sh_dip)).abs() <= 24,
-            ScreenEdge::Top => ((cy + ch_dip) - sy).abs() <= 24,
+            ScreenEdge::Right => (cx - (sx + sw_dip)).abs() <= 48,
+            ScreenEdge::Left => ((cx + cw_dip) - sx).abs() <= 48,
+            ScreenEdge::Bottom => (cy - (sy + sh_dip)).abs() <= 48,
+            ScreenEdge::Top => ((cy + ch_dip) - sy).abs() <= 48,
         };
         if !touches {
             continue;
@@ -1082,8 +1163,11 @@ fn local_monitors_or_fallback() -> Vec<MonitorSpec> {
 pub(crate) async fn run_client_session(
     mut conn: PeerConnection,
     identity: DeviceIdentity,
+    peer_id_hex: String,
+    hub: ServerHub,
     app: AppHandle,
 ) {
+    let mut stop_rx = hub.register_inbound_client(&peer_id_hex);
     let local_monitors = local_monitors_or_fallback();
     let local_name = identity.display_name().to_owned();
     let hello = ControlFrame::Hello {
@@ -1129,6 +1213,9 @@ pub(crate) async fn run_client_session(
 
     loop {
         tokio::select! {
+            _ = stop_rx.recv() => {
+                break;
+            }
             inbound = conn.recv_next_input() => {
                 match inbound {
                     Ok(PeerInboundEvent::Motion(d)) => {
@@ -1286,4 +1373,5 @@ pub(crate) async fn run_client_session(
     }
 
     let _ = injector.release_all();
+    hub.unregister_inbound_client(&peer_id_hex);
 }

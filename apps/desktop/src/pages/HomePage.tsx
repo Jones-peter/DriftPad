@@ -4,6 +4,7 @@ import { GroupedIconBadge, GroupedSection } from "../components/ui/GroupedSectio
 import { ComputerIcon, NetworkIcon } from "../components/ui/Icons";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
+import type { ToastKind } from "../components/ui/ToastStack";
 import {
   peerIdHexToConnectionNumber,
   type DiscoveredLanPeer,
@@ -22,6 +23,7 @@ interface HomePageProps {
   onArrange: () => void;
   onRevokePeer: (peerIdHex: string) => Promise<void>;
   onDeletePeer: (peerIdHex: string) => Promise<void>;
+  onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
 
 export function HomePage({
@@ -34,13 +36,11 @@ export function HomePage({
   onArrange,
   onRevokePeer,
   onDeletePeer,
+  onToast,
 }: HomePageProps) {
   const [remoteNumberInput, setRemoteNumberInput] = useState("");
   const [manualIpInput, setManualIpInput] = useState("");
   const [connectingKey, setConnectingKey] = useState<string | null>(null);
-  const [connectNotice, setConnectNotice] = useState<{ kind: "ok" | "warn"; text: string } | null>(
-    null,
-  );
 
   const liveConnectedCount = liveMetrics.filter((m) => m.connected).length;
 
@@ -52,20 +52,20 @@ export function HomePage({
     const rawNum = (overrideNumber ?? remoteNumberInput).trim();
     const digits = rawNum.replace(/\D/g, "");
     if (digits.length !== 9) {
-      setConnectNotice({ kind: "warn", text: t("error.invalidNumber") });
+      onToast("warn", "Invalid connection number", t("error.invalidNumber"));
       return;
     }
     setConnectingKey(sourceKey);
-    setConnectNotice(null);
     try {
       const msg = await onConnect(rawNum, overrideIp ?? manualIpInput);
-      setConnectNotice({ kind: "ok", text: msg });
+      onToast("ok", "Connected", msg);
       if (sourceKey === "manual") setRemoteNumberInput("");
     } catch (err) {
-      setConnectNotice({
-        kind: "warn",
-        text: err instanceof Error ? err.message : "Connection failed.",
-      });
+      onToast(
+        "error",
+        "Connection failed",
+        err instanceof Error ? err.message : "Could not reach remote computer.",
+      );
     } finally {
       setConnectingKey(null);
     }
@@ -218,10 +218,6 @@ export function HomePage({
                 />
               </div>
             </details>
-
-            {connectNotice && (
-              <NoticeBanner tone={connectNotice.kind}>{connectNotice.text}</NoticeBanner>
-            )}
           </div>
         </div>
       </GroupedSection>
@@ -292,7 +288,7 @@ export function HomePage({
                   </div>
 
                   <div className="dp-device-card-actions">
-                    {!peer.revoked && !isConnected && (
+                    {!isConnected && (
                       <ActionButton
                         variant="primary"
                         size="sm"
