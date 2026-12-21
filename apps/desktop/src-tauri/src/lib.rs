@@ -361,6 +361,28 @@ fn set_transfers_paused(bridge: State<'_, DesktopBridgeState>, paused: bool) {
 }
 
 #[tauri::command]
+async fn pick_files_for_transfer() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        driftpad_platform::pick_local_files()
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("file picker task failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_downloads_folder() -> Result<(), String> {
+    let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+    driftpad_platform::open_folder_in_file_manager(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn revoke_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
@@ -419,6 +441,16 @@ pub fn run() -> Result<(), tauri::Error> {
 
     tauri::Builder::default()
         .manage(bridge_state)
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                session_bridge::close_all_identify_overlays(window.app_handle());
+            }
+        })
         .setup(move |app| {
             let listener_state = quic_state.clone();
             let discovered_handle = Arc::clone(&shared_discovered);
@@ -574,6 +606,8 @@ pub fn run() -> Result<(), tauri::Error> {
             delete_paired_peer,
             trigger_identify,
             send_files_to_peer,
+            pick_files_for_transfer,
+            open_downloads_folder,
             list_live_peer_metrics,
             set_transfers_paused,
             trigger_panic_release,

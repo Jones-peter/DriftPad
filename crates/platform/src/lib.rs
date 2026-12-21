@@ -289,6 +289,104 @@ pub fn native_cursor_position() -> Option<(MonitorId, i32, i32)> {
     }
 }
 
+/// Opens the native OS multi-file picker dialog and returns the selected local file paths.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if the native picker command fails to launch.
+pub fn pick_local_files() -> std::io::Result<Vec<std::path::PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Select files to send via Driftpad'; \
+            $d.Multiselect = $true; \
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+                $d.FileNames | ForEach-Object { Write-Output $_ } \
+            }";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "set chosen to choose file with prompt \"Select files to send via Driftpad\" with multiple selections allowed",
+                "-e",
+                "set out to \"\"",
+                "-e",
+                "repeat with f in chosen",
+                "-e",
+                "set out to out & POSIX path of f & linefeed",
+                "-e",
+                "end repeat",
+                "-e",
+                "return out",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Select files to send via Driftpad",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+}
+
+/// Opens a local directory in the operating system's native file manager.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if the file manager cannot be launched.
+pub fn open_folder_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

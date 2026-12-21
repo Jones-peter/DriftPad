@@ -1,0 +1,551 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { ActionButton } from "../components/ui/ActionButton";
+import {
+  GroupedIconBadge,
+  GroupedRow,
+  GroupedSection,
+  type IconTone,
+} from "../components/ui/GroupedSection";
+import {
+  ActivityIcon,
+  ClipboardIcon,
+  ComputerIcon,
+  CursorSwitchIcon,
+  DeskIcon,
+  KeyboardIcon,
+  NetworkIcon,
+  SearchIcon,
+  ShieldIcon,
+  SlidersIcon,
+} from "../components/ui/Icons";
+import { NoticeBanner } from "../components/ui/NoticeBanner";
+import { StatusBadge } from "../components/ui/StatusBadge";
+import { ToggleSwitch } from "../components/ui/ToggleSwitch";
+import {
+  checkForGithubUpdate,
+  exportAuditLogJson,
+  exportRedactedDiagnostics,
+  type DaemonPersistentConfig,
+  type UiSnapshotData,
+} from "../daemonClient";
+import {
+  filterSettingsCatalog,
+  isSettingLocked,
+  type SettingCatalogItem,
+  type SettingCategory,
+} from "../deskLayout";
+import { t } from "../i18n";
+
+type SettingsSectionFilter = "all" | SettingCategory;
+
+interface CategoryMeta {
+  id: SettingsSectionFilter;
+  label: string;
+  tone: IconTone;
+  icon: ReactNode;
+}
+
+const SIDEBAR_CATEGORIES: CategoryMeta[] = [
+  { id: "all", label: "All Settings", tone: "slate", icon: <SlidersIcon size={15} /> },
+  { id: "switching", label: t("settings.cat.switching"), tone: "blue", icon: <CursorSwitchIcon size={15} /> },
+  { id: "keyboard", label: t("settings.cat.keyboard"), tone: "teal", icon: <KeyboardIcon size={15} /> },
+  { id: "clipboard", label: t("settings.cat.clipboard"), tone: "green", icon: <ClipboardIcon size={15} /> },
+  { id: "network", label: t("settings.cat.network"), tone: "blue", icon: <NetworkIcon size={15} /> },
+  { id: "security", label: t("settings.cat.security"), tone: "red", icon: <ShieldIcon size={15} /> },
+  { id: "appearance", label: t("settings.cat.appearance"), tone: "amber", icon: <DeskIcon size={15} /> },
+  { id: "diagnostics", label: t("settings.cat.diagnostics"), tone: "slate", icon: <ActivityIcon size={15} /> },
+];
+
+const CATEGORY_ORDER: SettingCategory[] = [
+  "switching",
+  "keyboard",
+  "clipboard",
+  "network",
+  "security",
+  "appearance",
+  "diagnostics",
+];
+
+const SETTINGS_CATALOG: SettingCatalogItem[] = [
+  {
+    id: "corner_dead_zone_dip",
+    category: "switching",
+    title: "Corner dead-zone (DIP)",
+    description: "Prevents accidental screen switches when clicking window close corners.",
+  },
+  {
+    id: "double_tap_edge",
+    category: "switching",
+    title: "Double-tap edge to switch",
+    description: "Require bumping the screen edge twice before crossing.",
+  },
+  {
+    id: "fullscreen_protection",
+    category: "switching",
+    title: "Game & fullscreen protection",
+    description: "Keep the cursor locked locally while a fullscreen game or video is focused.",
+  },
+  {
+    id: "translate_ctrl_cmd",
+    category: "keyboard",
+    title: "Translate Ctrl <-> Cmd",
+    description: "Map Windows/Linux Ctrl shortcuts to macOS Command automatically.",
+  },
+  {
+    id: "natural_scroll",
+    category: "keyboard",
+    title: "Invert remote scroll direction",
+    description: "Flip vertical scroll wheel direction when controlling a remote machine.",
+  },
+  {
+    id: "clipboard_direction",
+    category: "clipboard",
+    title: "Clipboard sync direction",
+    description: "Control whether text and image clipboard sync is bidirectional, one-way, or off.",
+  },
+  {
+    id: "file_transfer_direction",
+    category: "clipboard",
+    title: "File transfer direction",
+    description: "Control whether file and folder transfers are bidirectional, one-way, or disabled.",
+  },
+  {
+    id: "max_file_mb",
+    category: "clipboard",
+    title: "Max file transfer size (MiB)",
+    description: "Optional single-file transfer size limit in MiB (0 = unlimited).",
+  },
+  {
+    id: "lan_discovery_enabled",
+    category: "network",
+    title: "LAN mDNS discovery",
+    description: "Advertise this computer's connection number on your local network.",
+  },
+  {
+    id: "auto_reconnect",
+    category: "network",
+    title: "Auto-reconnect paired peers",
+    description: "Resume encrypted QUIC sessions automatically after sleep or Wi-Fi drops.",
+  },
+  {
+    id: "blocked_extensions",
+    category: "security",
+    title: "Blocked file extensions",
+    description: "Comma-separated file extensions blocked on send and receive (e.g. exe, bat, ps1).",
+  },
+  {
+    id: "panic_hotkey",
+    category: "security",
+    title: "Local panic hotkey",
+    description: "Immediately releases all held keys and returns control locally without network.",
+  },
+  {
+    id: "audit_export",
+    category: "security",
+    title: "Export audit log (JSON)",
+    description: "Export BLAKE3-chained pairing, connection, and file transfer metadata.",
+  },
+  {
+    id: "autostart",
+    category: "appearance",
+    title: "Launch at sign-in",
+    description: "Start Driftpad in the system tray automatically when you log in.",
+  },
+  {
+    id: "cursor_ripple",
+    category: "appearance",
+    title: "Cursor crossing indicator",
+    description: "Briefly highlight the cursor when crossing onto another computer.",
+  },
+  {
+    id: "diagnostics_export",
+    category: "diagnostics",
+    title: "Export diagnostics",
+    description: "Export OS capabilities, layout geometry, and link settings with zero private data.",
+  },
+  {
+    id: "check_updates",
+    category: "diagnostics",
+    title: "Check GitHub Releases for updates",
+    description: "Opt-in check against github.com/Jones-peter/DriftPad/releases (never runs automatically).",
+  },
+];
+
+const CATEGORY_ICON_MAP: Record<SettingCategory, { tone: IconTone; icon: ReactNode }> = {
+  switching: { tone: "blue", icon: <CursorSwitchIcon size={15} /> },
+  keyboard: { tone: "teal", icon: <KeyboardIcon size={15} /> },
+  clipboard: { tone: "green", icon: <ClipboardIcon size={15} /> },
+  network: { tone: "blue", icon: <NetworkIcon size={15} /> },
+  security: { tone: "red", icon: <ShieldIcon size={15} /> },
+  appearance: { tone: "amber", icon: <DeskIcon size={15} /> },
+  diagnostics: { tone: "slate", icon: <ActivityIcon size={15} /> },
+};
+
+interface SettingsPageProps {
+  snapshot: UiSnapshotData;
+  copiedKey: string | null;
+  onCopy: (key: string, value: string) => void;
+  onUpdateConfig: (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => void;
+}
+
+export function SettingsPage({
+  snapshot,
+  copiedKey,
+  onCopy,
+  onUpdateConfig,
+}: SettingsPageProps) {
+  const [selectedCategory, setSelectedCategory] = useState<SettingsSectionFilter>("all");
+  const [settingsQuery, setSettingsQuery] = useState("");
+  const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+
+  const isSearching = settingsQuery.trim().length > 0;
+
+  const visibleItems = useMemo(() => {
+    const matched = filterSettingsCatalog(settingsQuery, SETTINGS_CATALOG);
+    if (isSearching || selectedCategory === "all") return matched;
+    return matched.filter((item) => item.category === selectedCategory);
+  }, [isSearching, selectedCategory, settingsQuery]);
+
+  const groupedCategories = useMemo(() => {
+    return CATEGORY_ORDER.map((cat) => ({
+      category: cat,
+      items: visibleItems.filter((item) => item.category === cat),
+    })).filter((g) => g.items.length > 0);
+  }, [visibleItems]);
+
+  const activeHeading = isSearching
+    ? `Search results (${visibleItems.length})`
+    : SIDEBAR_CATEGORIES.find((c) => c.id === selectedCategory)?.label ?? t("settings.title");
+
+  const showNetworkSummary =
+    !isSearching && (selectedCategory === "all" || selectedCategory === "network");
+
+  const renderControl = (item: SettingCatalogItem, locked: boolean) => {
+    const s = snapshot.config.settings;
+    switch (item.id) {
+      case "corner_dead_zone_dip":
+        return (
+          <input
+            type="number"
+            min={0}
+            max={48}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.corner_dead_zone_dip}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, corner_dead_zone_dip: Number(e.target.value) || 0 },
+              }))
+            }
+          />
+        );
+      case "clipboard_direction":
+        return (
+          <select
+            className="dp-select dp-select--compact"
+            disabled={locked}
+            aria-label={item.title}
+            value={s.clipboard_direction}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, clipboard_direction: e.target.value },
+              }))
+            }
+          >
+            <option value="bidirectional">Bidirectional</option>
+            <option value="send_only">Send only</option>
+            <option value="receive_only">Receive only</option>
+            <option value="off">Off</option>
+          </select>
+        );
+      case "file_transfer_direction":
+        return (
+          <select
+            className="dp-select dp-select--compact"
+            disabled={locked}
+            aria-label={item.title}
+            value={s.file_transfer_direction}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, file_transfer_direction: e.target.value },
+              }))
+            }
+          >
+            <option value="bidirectional">Bidirectional</option>
+            <option value="send_only">Send only</option>
+            <option value="receive_only">Receive only</option>
+            <option value="off">Off</option>
+          </select>
+        );
+      case "max_file_mb":
+        return (
+          <input
+            type="number"
+            min={0}
+            max={102400}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.max_file_mb}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, max_file_mb: Math.max(0, Number(e.target.value) || 0) },
+              }))
+            }
+          />
+        );
+      case "blocked_extensions":
+        return (
+          <input
+            type="text"
+            disabled={locked}
+            className="dp-input dp-input--medium dp-mono"
+            aria-label={item.title}
+            placeholder="exe, bat, ps1"
+            value={s.blocked_extensions.join(", ")}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: {
+                  ...cfg.settings,
+                  blocked_extensions: e.target.value
+                    .split(",")
+                    .map((v) => v.trim().replace(/^\./, "").toLowerCase())
+                    .filter(Boolean),
+                },
+              }))
+            }
+          />
+        );
+      case "panic_hotkey":
+        return <StatusBadge tone="neutral"><span className="dp-mono">{s.panic_hotkey}</span></StatusBadge>;
+      case "diagnostics_export":
+        return (
+          <ActionButton
+            size="sm"
+            onClick={async () => setDiagnosticsJson(await exportRedactedDiagnostics(snapshot))}
+          >
+            {t("action.exportDiagnostics")}
+          </ActionButton>
+        );
+      case "audit_export":
+        return (
+          <ActionButton
+            size="sm"
+            onClick={async () => setDiagnosticsJson(await exportAuditLogJson(snapshot))}
+          >
+            {t("action.exportAuditLog")}
+          </ActionButton>
+        );
+      case "check_updates":
+        return (
+          <ActionButton
+            size="sm"
+            onClick={async () => {
+              setUpdateStatus("Checking GitHub Releases...");
+              try {
+                const info = await checkForGithubUpdate(snapshot.version);
+                const stamp = info.publishedAt
+                  ? ` (published ${info.publishedAt.slice(0, 10)})`
+                  : "";
+                setUpdateStatus(
+                  info.hasUpdate
+                    ? `Latest build on GitHub: ${info.latestTag}${stamp} — download at ${info.releaseUrl}`
+                    : `Up to date (v${info.currentVersion}, latest tag ${info.latestTag}${stamp}).`,
+                );
+              } catch (err) {
+                setUpdateStatus(err instanceof Error ? err.message : "Update check failed.");
+              }
+            }}
+          >
+            {t("action.checkUpdates")}
+          </ActionButton>
+        );
+      case "double_tap_edge":
+      case "fullscreen_protection":
+      case "translate_ctrl_cmd":
+      case "natural_scroll":
+      case "lan_discovery_enabled":
+      case "auto_reconnect":
+      case "autostart":
+      case "cursor_ripple":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={Boolean(s[item.id])}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, [item.id]: next },
+              }))
+            }
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <main className="dp-ios-settings">
+      <aside className="dp-ios-sidebar" aria-label="Settings categories">
+        <div className="dp-ios-search-wrap">
+          <span className="dp-ios-search-icon">
+            <SearchIcon size={14} />
+          </span>
+          <input
+            type="search"
+            className="dp-ios-search"
+            placeholder={t("settings.searchPlaceholder")}
+            aria-label={t("settings.searchPlaceholder")}
+            value={settingsQuery}
+            onChange={(e) => setSettingsQuery(e.target.value)}
+          />
+        </div>
+
+        <div className="dp-ios-profile">
+          <span className="dp-ios-avatar">
+            <ComputerIcon size={18} />
+          </span>
+          <div className="dp-ios-profile-meta">
+            <span className="dp-ios-profile-name">{snapshot.config.machine_name}</span>
+            <span className="dp-ios-profile-sub dp-mono">{snapshot.connection_number}</span>
+          </div>
+        </div>
+
+        <nav className="dp-ios-nav">
+          {SIDEBAR_CATEGORIES.map((cat) => {
+            const active = !isSearching && selectedCategory === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                className="dp-ios-nav-btn"
+                aria-current={active ? "page" : undefined}
+                onClick={() => {
+                  setSettingsQuery("");
+                  setSelectedCategory(cat.id);
+                }}
+              >
+                <GroupedIconBadge tone={cat.tone}>{cat.icon}</GroupedIconBadge>
+                <span>{cat.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      <section className="dp-ios-detail" aria-label={activeHeading}>
+        <h2 className="dp-page-heading">{activeHeading}</h2>
+
+        {snapshot.locked_settings.length > 0 && (
+          <div style={{ marginBottom: "1.1rem" }}>
+            <NoticeBanner tone="warn">
+              <strong>{t("settings.policyBanner")}</strong>{" "}
+              <span className="dp-mono">({snapshot.policy_source})</span> —{" "}
+              {snapshot.locked_settings.length} setting(s) locked.
+            </NoticeBanner>
+          </div>
+        )}
+
+        {showNetworkSummary && (
+          <GroupedSection title={t("settings.networkSummary")}>
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone="blue">
+                  <NetworkIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title={t("home.lanAddress")}
+              description={`UDP ${snapshot.config.settings.listen_port} · ${
+                snapshot.quic_listening ? t("status.listening") : t("status.offline")
+              }`}
+              trailing={
+                <>
+                  <span className="dp-mono">{snapshot.local_lan_address}</span>
+                  <ActionButton
+                    size="sm"
+                    onClick={() => onCopy("settings-lan", snapshot.local_lan_address)}
+                  >
+                    {copiedKey === "settings-lan" ? t("action.copied") : t("action.copy")}
+                  </ActionButton>
+                </>
+              }
+            />
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone="slate">
+                  <ComputerIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title={t("home.connectionNumber")}
+              description="Permanent 9-digit LAN address for this computer."
+              trailing={
+                <>
+                  <span className="dp-mono">{snapshot.connection_number}</span>
+                  <ActionButton
+                    size="sm"
+                    onClick={() => onCopy("settings-conn", snapshot.connection_number)}
+                  >
+                    {copiedKey === "settings-conn" ? t("action.copied") : t("action.copy")}
+                  </ActionButton>
+                </>
+              }
+            />
+          </GroupedSection>
+        )}
+
+        {groupedCategories.length === 0 ? (
+          <GroupedSection>
+            <div className="dp-empty-state">{t("settings.emptySearch")}</div>
+          </GroupedSection>
+        ) : (
+          groupedCategories.map(({ category, items }) => {
+            const catMeta = CATEGORY_ICON_MAP[category];
+            return (
+              <GroupedSection key={category} title={t(`settings.cat.${category}`)}>
+                {items.map((item) => {
+                  const locked = isSettingLocked(item.id, snapshot.locked_settings);
+                  return (
+                    <GroupedRow
+                      key={item.id}
+                      disabled={locked}
+                      icon={
+                        <GroupedIconBadge tone={catMeta.tone}>{catMeta.icon}</GroupedIconBadge>
+                      }
+                      title={
+                        <>
+                          <span>{item.title}</span>
+                          {locked && (
+                            <StatusBadge tone="locked">{t("settings.lockedBadge")}</StatusBadge>
+                          )}
+                        </>
+                      }
+                      description={item.description}
+                      trailing={renderControl(item, locked)}
+                    />
+                  );
+                })}
+              </GroupedSection>
+            );
+          })
+        )}
+
+        {updateStatus && (
+          <div style={{ marginTop: "0.75rem" }}>
+            <NoticeBanner>{updateStatus}</NoticeBanner>
+          </div>
+        )}
+
+        {diagnosticsJson && <pre className="dp-diag-pre">{diagnosticsJson}</pre>}
+      </section>
+    </main>
+  );
+}

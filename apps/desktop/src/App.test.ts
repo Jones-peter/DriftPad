@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { peerIdHexToConnectionNumber } from "./daemonClient";
 import {
   computeDipDimensions,
   filterSettingsCatalog,
@@ -89,5 +90,13 @@ describe("searchable settings catalog", () => {
     expect(filterSettingsCatalog("clipboard", sample)).toHaveLength(1);
     expect(filterSettingsCatalog("PANIC", sample)).toHaveLength(1);
     expect(filterSettingsCatalog("nonexistent", sample)).toHaveLength(0);
+  });
+});
+
+describe("peer connection number derivation", () => {
+  it("derives a formatted 9-digit connection number from peer_id_hex", () => {
+    const conn = peerIdHexToConnectionNumber("c9da42623cb811223344556677889900");
+    expect(conn).toMatch(/^\d{3} \d{3} \d{3}$/);
+    expect(peerIdHexToConnectionNumber("invalid")).toBe("");
   });
 });

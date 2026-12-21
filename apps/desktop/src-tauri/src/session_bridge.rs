@@ -44,13 +44,6 @@ const HID_ESC: u16 = 0x29;
 const CORNER_DEAD_ZONE_PX: i32 = 12;
 const SILENCE_FAILSAFE_MS: u64 = 1_000;
 
-/// Event emitted to the Tauri frontend (`driftpad://identify`) on both local and remote systems.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct IdentifyEventPayload {
-    pub screen_number: u8,
-    pub machine_name: String,
-}
-
 /// Live file transfer progress event emitted to the Transfers UI (`driftpad://transfer-progress`).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TransferProgressPayload {
@@ -101,6 +94,17 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+static IDENTIFY_OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Destroys any active desktop `Identify` overlay windows immediately.
+pub(crate) fn close_all_identify_overlays(app: &AppHandle) {
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("identify-overlay") {
+            let _ = win.destroy();
+        }
+    }
+}
+
 /// Displays a desktop-wide, frameless, always-on-top, non-focus-stealing bottom-right square
 /// `Identify` overlay window (works even if Driftpad is minimized to the tray).
 pub(crate) fn show_desktop_identify_overlay(
@@ -108,25 +112,20 @@ pub(crate) fn show_desktop_identify_overlay(
     screen_number: u8,
     machine_name: &str,
 ) {
-    let _ = app.emit(
-        "driftpad://identify",
-        IdentifyEventPayload {
-            screen_number,
-            machine_name: machine_name.to_owned(),
-        },
-    );
-
-    if let Some(existing) = app.get_webview_window("identify-overlay") {
-        let _ = existing.close();
-    }
+    let my_gen = IDENTIFY_OVERLAY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    close_all_identify_overlays(app);
 
     let safe_name: String = machine_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == ' ')
-        .take(24)
+        .take(22)
         .collect();
-    let encoded_name = safe_name.replace(' ', "%20");
-    let url_path = format!("index.html?identify={screen_number}&name={encoded_name}");
+    let display_name = if safe_name.trim().is_empty() {
+        "Driftpad".to_owned()
+    } else {
+        safe_name
+    };
+    let label = format!("identify-overlay-{my_gen}");
 
     let mut pos_x = 1200.0_f64;
     let mut pos_y = 700.0_f64;
@@ -138,24 +137,62 @@ pub(crate) fn show_desktop_identify_overlay(
         pos_y = (h - 196.0).max(20.0);
     }
 
-    if let Ok(win) =
-        WebviewWindowBuilder::new(app, "identify-overlay", WebviewUrl::App(url_path.into()))
-            .title("Driftpad Identify")
-            .inner_size(128.0, 128.0)
-            .position(pos_x, pos_y)
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .focused(false)
-            .build()
+    let safe_json_name =
+        serde_json::to_string(&display_name).unwrap_or_else(|_| "\"Driftpad\"".to_owned());
+    let init_script = format!(
+        "(function(){{\
+          var render=function(){{\
+            var d=document.documentElement;\
+            if(!d)return;\
+            d.innerHTML='<head><meta charset=\"utf-8\"><style>\
+              *{{box-sizing:border-box;margin:0;padding:0}}\
+              html,body{{width:100%;height:100%;overflow:hidden;background:#1c1c1e;color:#ffffff;\
+              font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;user-select:none}}\
+              .box{{width:100vw;height:100vh;border:3px solid #007aff;border-radius:10px;\
+              display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;\
+              background:#1c1c1e}}\
+              .num{{font-size:56px;font-weight:700;line-height:1;letter-spacing:-0.02em;\
+              font-variant-numeric:tabular-nums}}\
+              .lbl{{font-size:11px;font-weight:600;color:#d1d1d6;max-width:108px;\
+              overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+            </style></head><body><div class=\"box\"><div class=\"num\">{screen_number}</div>\
+            <div class=\"lbl\">'+{safe_json_name}+'</div></div></body>';\
+          }};\
+          if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',render);}}\
+          else{{render();}}\
+        }})();"
+    );
+
+    if let Ok(win) = WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::App(
+            format!(
+                "?identify={screen_number}&name={}",
+                display_name.replace(' ', "%20")
+            )
+            .into(),
+        ),
+    )
+    .title("Driftpad Identify")
+    .inner_size(128.0, 128.0)
+    .position(pos_x, pos_y)
+    .background_color(tauri::window::Color(28, 28, 30, 255))
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .initialization_script(&init_script)
+    .build()
     {
         let app_clone = app.clone();
+        let label_clone = label.clone();
         let _ = win.show();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(3500)).await;
-            if let Some(w) = app_clone.get_webview_window("identify-overlay") {
-                let _ = w.close();
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            if let Some(w) = app_clone.get_webview_window(&label_clone) {
+                let _ = w.destroy();
             }
         });
     }

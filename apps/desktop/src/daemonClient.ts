@@ -335,6 +335,48 @@ export async function setTransfersPaused(paused: boolean): Promise<void> {
   await invoke("set_transfers_paused", { paused });
 }
 
+export function peerIdHexToConnectionNumber(peerIdHex: string): string {
+  const clean = peerIdHex.trim().slice(0, 16);
+  if (clean.length < 16 || !/^[0-9a-fA-F]+$/.test(clean)) return "";
+  const val = BigInt(`0x${clean}`);
+  const num = Number((val % 900_000_000n) + 100_000_000n);
+  const s = String(num).padStart(9, "0");
+  return `${s.slice(0, 3)} ${s.slice(3, 6)} ${s.slice(6, 9)}`;
+}
+
+export async function pickFilesForTransfer(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("pick_files_for_transfer");
+}
+
+export async function openDownloadsFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_downloads_folder");
+}
+
+export async function subscribeWindowFileDrop(
+  onDrop: (paths: string[]) => void,
+  onHoverChange?: (hovering: boolean) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter" || payload.type === "over") {
+      onHoverChange?.(true);
+    } else if (payload.type === "leave") {
+      onHoverChange?.(false);
+    } else if (payload.type === "drop") {
+      onHoverChange?.(false);
+      if (payload.paths.length > 0) {
+        onDrop(payload.paths);
+      }
+    }
+  });
+}
+
 export async function sendPathsToPeer(peerIdHex: string, paths: string[]): Promise<string> {
   if (!isTauriRuntime()) {
     return `Preview mode: queued ${paths.length} item(s)`;
