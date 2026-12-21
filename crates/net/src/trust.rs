@@ -184,6 +184,16 @@ impl TrustStore {
         false
     }
 
+    /// Permanently removes a peer from the trust store by its 32-char hex peer ID.
+    pub fn remove_by_peer_id_hex(&self, peer_id_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
+        };
+        let before = guard.len();
+        guard.retain(|_, peer| peer.peer_id_hex != peer_id_hex);
+        guard.len() < before
+    }
+
     /// Returns a snapshot of all known peers (active and revoked).
     #[must_use]
     pub fn list_peers(&self) -> Vec<TrustedPeer> {

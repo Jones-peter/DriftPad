@@ -1,7 +1,10 @@
 //! Driftpad Tauri v2 desktop shell (talks to `driftpadd` over IPC; never on the input hot path).
 
+mod session_bridge;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use driftpad_daemon::{
@@ -37,6 +40,7 @@ struct DesktopBridgeState {
     embedded_token: String,
     embedded_state: DaemonIpcState,
     discovered_peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
+    active_session_stop: Arc<RwLock<Option<Arc<AtomicBool>>>>,
 }
 
 impl DesktopBridgeState {
@@ -59,6 +63,15 @@ impl DesktopBridgeState {
             embedded_token,
             embedded_state,
             discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
+            active_session_stop: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn stop_active_server_session(&self) {
+        if let Ok(mut guard) = self.active_session_stop.write()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, Ordering::Release);
         }
     }
 
@@ -200,40 +213,76 @@ async fn connect_by_connection_number(
     let trust = bridge.embedded_state.trust_store().clone();
     let ep = QuicEndpoint::bind(bind_addr, identity, trust.clone(), PairingGate::new())
         .map_err(|e| e.to_string())?;
-    let res = ep.connect_and_pair(remote_addr, &digits).await;
-    ep.close();
-
-    match res {
-        Ok(peer) => {
-            let _ = trust.save_to_dir(data_dir);
+    // If already paired with this computer, connect_pinned succeeds directly; otherwise pair first.
+    let (pinned_conn, peer_id_hex) = match ep.connect_pinned(remote_addr).await {
+        Ok(c) => {
+            let pid = c.peer_fingerprint().to_hex()[..32].to_owned();
             bridge.embedded_state.set_role_server();
-            let _ = bridge
-                .dispatch(DaemonCommand::RecordAuditEvent {
-                    event: AuditEventKind::PeerPaired {
-                        peer_id_hex: peer.peer_id_hex.clone(),
-                        display_name: peer.display_name.clone(),
-                    },
-                })
-                .await;
-            Ok(IpcResponse::Ok {
-                message: format!(
-                    "Connected to {} ({}). This computer is Screen 1 (Server).",
-                    peer.display_name, resolved_addr_str
-                ),
-            })
+            (c, pid)
         }
-        Err(err) => {
-            let msg = err.to_string();
-            let friendly = if msg.contains("timed out") {
-                format!(
-                    "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
-                    remote_addr.port()
-                )
-            } else {
-                msg
-            };
-            Ok(IpcResponse::Error { message: friendly })
-        }
+        Err(_) => match ep.connect_and_pair(remote_addr, &digits).await {
+            Ok(peer) => {
+                let _ = trust.save_to_dir(data_dir);
+                bridge.embedded_state.set_role_server();
+                let _ = bridge
+                    .dispatch(DaemonCommand::RecordAuditEvent {
+                        event: AuditEventKind::PeerPaired {
+                            peer_id_hex: peer.peer_id_hex.clone(),
+                            display_name: peer.display_name.clone(),
+                        },
+                    })
+                    .await;
+                match ep.connect_pinned(remote_addr).await {
+                    Ok(c) => (c, peer.peer_id_hex),
+                    Err(err) => {
+                        ep.close();
+                        return Ok(IpcResponse::Error {
+                            message: format!("Paired, but opening live input link failed: {err}"),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                ep.close();
+                let msg = err.to_string();
+                let friendly = if msg.contains("timed out") {
+                    format!(
+                        "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
+                        remote_addr.port()
+                    )
+                } else {
+                    msg
+                };
+                return Ok(IpcResponse::Error { message: friendly });
+            }
+        },
+    };
+
+    bridge.stop_active_server_session();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = bridge.active_session_stop.write() {
+        *guard = Some(Arc::clone(&stop_flag));
+    }
+    let session_identity =
+        DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
+            .map_err(|e| e.to_string())?;
+    match session_bridge::run_server_session(
+        ep,
+        pinned_conn,
+        session_identity,
+        peer_id_hex,
+        bridge.embedded_state.clone(),
+        stop_flag,
+    )
+    .await
+    {
+        Ok((remote_name, mons)) => Ok(IpcResponse::Ok {
+            message: format!(
+                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Move your mouse past the screen edge to control Screen 2.",
+                mons.len()
+            ),
+        }),
+        Err(err) => Ok(IpcResponse::Error { message: err }),
     }
 }
 
@@ -292,8 +341,20 @@ async fn revoke_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
 ) -> Result<IpcResponse, String> {
+    bridge.stop_active_server_session();
     Ok(bridge
         .dispatch(DaemonCommand::RevokePeer { peer_id_hex })
+        .await)
+}
+
+#[tauri::command]
+async fn delete_paired_peer(
+    bridge: State<'_, DesktopBridgeState>,
+    peer_id_hex: String,
+) -> Result<IpcResponse, String> {
+    bridge.stop_active_server_session();
+    Ok(bridge
+        .dispatch(DaemonCommand::DeletePeer { peer_id_hex })
         .await)
 }
 
@@ -301,6 +362,7 @@ async fn revoke_paired_peer(
 async fn trigger_panic_release(
     bridge: State<'_, DesktopBridgeState>,
 ) -> Result<IpcResponse, String> {
+    bridge.stop_active_server_session();
     Ok(bridge.dispatch(DaemonCommand::PanicRelease).await)
 }
 
@@ -403,12 +465,20 @@ pub fn run() -> Result<(), tauri::Error> {
                                     });
                         }
                         Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
+                            let peer_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
                             let _ = listener_state.audit_logger().append(
                                 AuditEventKind::PeerConnected {
-                                    peer_id_hex: conn.peer_fingerprint().to_hex()[..32].to_owned(),
-                                    role: "peer".to_owned(),
+                                    peer_id_hex: peer_hex,
+                                    role: "client".to_owned(),
                                 },
                             );
+                            if let Ok(client_id) =
+                                DeviceIdentity::load_or_generate(&data_dir, &machine_name)
+                            {
+                                tauri::async_runtime::spawn(async move {
+                                    session_bridge::run_client_session(*conn, client_id).await;
+                                });
+                            }
                         }
                         Err(_) => {
                             // Keep accepting subsequent pairing/pinned connections cleanly.
@@ -470,6 +540,7 @@ pub fn run() -> Result<(), tauri::Error> {
             connect_by_connection_number,
             pair_with_peer,
             revoke_paired_peer,
+            delete_paired_peer,
             trigger_panic_release,
             export_diagnostics_json,
             export_audit_log_json,

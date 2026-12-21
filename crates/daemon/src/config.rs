@@ -132,6 +132,20 @@ pub struct DeskMonitorEntry {
     pub online: bool,
 }
 
+/// Detects the local computer's OS hostname without external network calls.
+#[must_use]
+pub fn detect_machine_name() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "Workstation".to_owned()
+}
+
 /// Persistent daemon configuration saved to `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonPersistentConfig {
@@ -154,6 +168,7 @@ impl DaemonPersistentConfig {
     /// Builds a default configuration populated with real detected local monitors.
     #[must_use]
     pub fn default_with_detected_monitors() -> Self {
+        let host_name = detect_machine_name();
         let mut desk_monitors = Vec::new();
         let mut next_x_dip = 0i32;
 
@@ -165,7 +180,7 @@ impl DaemonPersistentConfig {
                 desk_monitors.push(DeskMonitorEntry {
                     key: format!("local:{}", m.id.0),
                     peer_id_hex: "local".to_owned(),
-                    machine_name: "This computer".to_owned(),
+                    machine_name: host_name.clone(),
                     monitor_id: m.id.0,
                     phys_width: m.phys_width,
                     phys_height: m.phys_height,
@@ -183,7 +198,7 @@ impl DaemonPersistentConfig {
             desk_monitors.push(DeskMonitorEntry {
                 key: "local:1".to_owned(),
                 peer_id_hex: "local".to_owned(),
-                machine_name: "This computer".to_owned(),
+                machine_name: host_name.clone(),
                 monitor_id: 1,
                 phys_width: 1920,
                 phys_height: 1080,
@@ -193,29 +208,13 @@ impl DaemonPersistentConfig {
                 is_local: true,
                 online: true,
             });
-            next_x_dip = 1920;
         }
 
-        // Add a helpful preview remote display snapped to the right edge for immediate arrangement testing.
-        desk_monitors.push(DeskMonitorEntry {
-            key: "preview:10".to_owned(),
-            peer_id_hex: "preview".to_owned(),
-            machine_name: "Laptop (unpaired preview)".to_owned(),
-            monitor_id: 10,
-            phys_width: 2560,
-            phys_height: 1600,
-            scale_percent: 150,
-            desk_x_dip: next_x_dip,
-            desk_y_dip: 0,
-            is_local: false,
-            online: false,
-        });
-
         Self {
-            config_schema: 2,
+            config_schema: 3,
             role: "server".to_owned(),
             onboarding_completed: true,
-            machine_name: "This computer".to_owned(),
+            machine_name: host_name,
             desk_monitors,
             settings: AppSettings::default(),
         }
@@ -228,9 +227,26 @@ impl DaemonPersistentConfig {
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
         {
+            let mut changed = false;
             if parsed.config_schema < 2 {
-                parsed.config_schema = 2;
                 parsed.settings.theme = "light".to_owned();
+                changed = true;
+            }
+            if parsed.config_schema < 3 || parsed.machine_name == "This computer" {
+                let real_host = detect_machine_name();
+                if parsed.machine_name == "This computer" || parsed.machine_name.trim().is_empty() {
+                    parsed.machine_name = real_host.clone();
+                }
+                for m in &mut parsed.desk_monitors {
+                    if m.is_local && m.machine_name == "This computer" {
+                        m.machine_name = parsed.machine_name.clone();
+                    }
+                }
+                parsed.desk_monitors.retain(|m| m.peer_id_hex != "preview");
+                parsed.config_schema = 3;
+                changed = true;
+            }
+            if changed {
                 let _ = parsed.save_to_dir(dir);
             }
             return parsed;

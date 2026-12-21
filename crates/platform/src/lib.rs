@@ -242,6 +242,53 @@ pub fn native_monitor_backend() -> Result<Box<dyn MonitorBackend + Send>, Platfo
     }
 }
 
+/// Creates the native OS input capture backend for the current target platform.
+///
+/// # Errors
+/// Returns [`PlatformError`] if capture hooks cannot be initialized on this session.
+pub fn native_input_capture() -> Result<Box<dyn InputCaptureBackend + Send>, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsCaptureBackend::start()?))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::UnsupportedBackend {
+            reason: "live native input capture is currently wired for Windows desktop sessions",
+        })
+    }
+}
+
+/// Creates the native OS input injection backend for the current target platform.
+///
+/// # Errors
+/// Returns [`PlatformError`] if injection cannot be initialized on this session.
+pub fn native_input_injection() -> Result<Box<dyn InputInjectionBackend + Send>, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsInjectionBackend::new()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(PlatformError::UnsupportedBackend {
+            reason: "live native input injection is currently wired for Windows desktop sessions",
+        })
+    }
+}
+
+/// Returns the current physical cursor position relative to its containing local monitor.
+#[must_use]
+pub fn native_cursor_position() -> Option<(MonitorId, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::current_cursor_position()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

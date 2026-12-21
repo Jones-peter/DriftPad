@@ -61,6 +61,11 @@ pub enum DaemonCommand {
         /// Hex peer ID to revoke.
         peer_id_hex: String,
     },
+    /// Permanently deletes a paired or revoked peer and its desk monitor entries.
+    DeletePeer {
+        /// Hex peer ID to delete.
+        peer_id_hex: String,
+    },
     /// Triggers local fail-safe release of all remote input.
     PanicRelease,
     /// Generates a redacted JSON diagnostics bundle with zero private data.
@@ -272,6 +277,56 @@ impl DaemonIpcState {
         }
     }
 
+    /// Replaces any preview/stale entries for `peer_id_hex` with the live remote computer's monitors.
+    pub fn register_remote_monitors(
+        &self,
+        peer_id_hex: &str,
+        peer_name: &str,
+        monitors: &[driftpad_protocol::MonitorSpec],
+    ) {
+        if let Ok(mut guard) = self.config.write() {
+            guard
+                .desk_monitors
+                .retain(|m| m.peer_id_hex != "preview" && m.peer_id_hex != peer_id_hex);
+            let mut next_x_dip = guard
+                .desk_monitors
+                .iter()
+                .map(|m| {
+                    m.desk_x_dip
+                        .saturating_add(driftpad_core::phys_to_dip(m.phys_width, m.scale_percent))
+                })
+                .max()
+                .unwrap_or(1920);
+            for m in monitors {
+                let w_dip = driftpad_core::phys_to_dip(m.phys_width, m.scale_percent);
+                guard.desk_monitors.push(crate::config::DeskMonitorEntry {
+                    key: format!("{peer_id_hex}:{}", m.id.0),
+                    peer_id_hex: peer_id_hex.to_owned(),
+                    machine_name: peer_name.to_owned(),
+                    monitor_id: m.id.0,
+                    phys_width: m.phys_width,
+                    phys_height: m.phys_height,
+                    scale_percent: m.scale_percent,
+                    desk_x_dip: next_x_dip,
+                    desk_y_dip: 0,
+                    is_local: false,
+                    online: true,
+                });
+                next_x_dip = next_x_dip.saturating_add(w_dip);
+            }
+            let _ = guard.save_to_dir(&self.data_dir);
+        }
+    }
+
+    /// Returns a snapshot of the current arranged desk monitors.
+    #[must_use]
+    pub fn desk_monitors(&self) -> Vec<crate::config::DeskMonitorEntry> {
+        self.config
+            .read()
+            .map(|c| c.desk_monitors.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns a reference to the backing trust store.
     #[must_use]
     pub const fn trust_store(&self) -> &TrustStore {
@@ -467,6 +522,23 @@ impl DaemonIpcState {
                     });
                     IpcResponse::Ok {
                         message: format!("revoked peer {peer_id_hex}"),
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("unknown peer {peer_id_hex}"),
+                    }
+                }
+            }
+            DaemonCommand::DeletePeer { peer_id_hex } => {
+                let removed = self.trust_store.remove_by_peer_id_hex(&peer_id_hex);
+                let _ = self.trust_store.save_to_dir(&self.data_dir);
+                if let Ok(mut guard) = self.config.write() {
+                    guard.desk_monitors.retain(|m| m.peer_id_hex != peer_id_hex);
+                    let _ = guard.save_to_dir(&self.data_dir);
+                }
+                if removed {
+                    IpcResponse::Ok {
+                        message: format!("deleted peer {peer_id_hex}"),
                     }
                 } else {
                     IpcResponse::Error {

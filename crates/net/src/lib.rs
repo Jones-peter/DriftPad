@@ -12,8 +12,8 @@ pub use error::NetError;
 pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};
 pub use pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};
 pub use transport::{
-    IncomingQuicEvent, LatencySummary, PeerConnection, QuicBiStream, QuicEndpoint,
-    benchmark_loopback_quic,
+    IncomingQuicEvent, LatencySummary, PeerConnection, PeerInboundEvent, QuicBiStream,
+    QuicEndpoint, benchmark_loopback_quic,
 };
 pub use trust::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, TrustStore, TrustedPeer,

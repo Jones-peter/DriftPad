@@ -255,6 +255,51 @@ export async function revokePeer(peerIdHex: string): Promise<void> {
   await invoke("revoke_paired_peer", { peerIdHex });
 }
 
+export async function deletePeer(peerIdHex: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_paired_peer", { peerIdHex });
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestTag: string;
+  publishedAt: string;
+  releaseUrl: string;
+  hasUpdate: boolean;
+}
+
+export async function checkForGithubUpdate(currentVersion: string): Promise<UpdateCheckResult> {
+  const resp = await fetch("https://api.github.com/repos/Jones-peter/DriftPad/releases", {
+    headers: { Accept: "application/vnd.github+json" },
+  });
+  if (!resp.ok) {
+    throw new Error(`GitHub release check returned HTTP ${resp.status}`);
+  }
+  const releases = (await resp.json()) as Array<{
+    tag_name?: string;
+    published_at?: string;
+    html_url?: string;
+  }>;
+  const latest = releases[0];
+  if (!latest) {
+    return {
+      currentVersion,
+      latestTag: `v${currentVersion}`,
+      publishedAt: "",
+      releaseUrl: "https://github.com/Jones-peter/DriftPad/releases",
+      hasUpdate: false,
+    };
+  }
+  const tag = latest.tag_name ?? `v${currentVersion}`;
+  return {
+    currentVersion,
+    latestTag: tag,
+    publishedAt: latest.published_at ?? "",
+    releaseUrl: latest.html_url ?? "https://github.com/Jones-peter/DriftPad/releases",
+    hasUpdate: tag !== `v${currentVersion}`,
+  };
+}
+
 export async function panicRelease(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("trigger_panic_release");

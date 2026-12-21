@@ -293,6 +293,24 @@ impl QuicEndpoint {
             .map_err(|e| NetError::Quic(format!("incoming QUIC handshake failed: {e}")))?;
         let peer_fp = peer_cert_fingerprint(&conn)?;
 
+        if self.trust_store.is_trusted(&peer_fp) {
+            let (send, mut recv) = conn
+                .accept_bi()
+                .await
+                .map_err(|e| NetError::Quic(format!("accept control stream failed: {e}")))?;
+            let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
+            let mut preface = [0u8; 2];
+            recv.read_exact(&mut preface)
+                .await
+                .map_err(|e| NetError::Quic(format!("control stream preface read failed: {e}")))?;
+            if &preface != CONTROL_STREAM_PREFACE {
+                return Err(NetError::Quic("invalid control stream preface".to_owned()));
+            }
+            return Ok(IncomingQuicEvent::PinnedConnected(Box::new(
+                PeerConnection::new(conn, peer_fp, send, recv),
+            )));
+        }
+
         if self.pairing_gate.is_open() {
             let result =
                 pair_as_server(&conn, &self.identity, &self.trust_store, &self.pairing_gate).await;
@@ -312,32 +330,23 @@ impl QuicEndpoint {
             };
         }
 
-        if !self.trust_store.is_trusted(&peer_fp) {
-            conn.close(2u32.into(), b"untrusted");
-            return Err(NetError::UntrustedPeer);
-        }
-
-        let (send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| NetError::Quic(format!("accept control stream failed: {e}")))?;
-        let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
-        let mut preface = [0u8; 2];
-        recv.read_exact(&mut preface)
-            .await
-            .map_err(|e| NetError::Quic(format!("control stream preface read failed: {e}")))?;
-        if &preface != CONTROL_STREAM_PREFACE {
-            return Err(NetError::Quic("invalid control stream preface".to_owned()));
-        }
-        Ok(IncomingQuicEvent::PinnedConnected(Box::new(
-            PeerConnection::new(conn, peer_fp, send, recv),
-        )))
+        conn.close(2u32.into(), b"untrusted");
+        Err(NetError::UntrustedPeer)
     }
 
     /// Closes the QUIC endpoint gracefully.
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
+}
+
+/// Event yielded by [`PeerConnection::recv_next_input`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerInboundEvent {
+    /// High-frequency unreliable motion/scroll datagram.
+    Motion(MotionDatagram),
+    /// Ordered reliable control frame from Stream A.
+    Control(ControlFrame),
 }
 
 /// Event yielded by [`QuicEndpoint::accept_incoming_event`].
@@ -455,6 +464,36 @@ impl PeerConnection {
             self.decoder.feed(&self.read_buf[..n], |f| {
                 queue.push_back(f);
             })?;
+        }
+    }
+
+    /// Receives either the next [`MotionDatagram`] or the next ordered [`ControlFrame`] concurrently.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] on connection close, stream EOF, or invalid wire bytes.
+    pub async fn recv_next_input(&mut self) -> Result<PeerInboundEvent, NetError> {
+        if let Some(frame) = self.decoded_queue.pop_front() {
+            return Ok(PeerInboundEvent::Control(frame));
+        }
+        loop {
+            tokio::select! {
+                raw = self.conn.read_datagram() => {
+                    let bytes = raw.map_err(|e| NetError::Quic(format!("read_datagram failed: {e}")))?;
+                    return Ok(PeerInboundEvent::Motion(MotionDatagram::decode(&bytes)?));
+                }
+                chunk = self.control_recv.read(&mut self.read_buf) => {
+                    let Some(n) = chunk.map_err(|e| NetError::Quic(format!("control read failed: {e}")))? else {
+                        return Err(NetError::Quic("control stream closed".to_owned()));
+                    };
+                    let queue = &mut self.decoded_queue;
+                    self.decoder.feed(&self.read_buf[..n], |frame| {
+                        queue.push_back(frame);
+                    })?;
+                    if let Some(frame) = self.decoded_queue.pop_front() {
+                        return Ok(PeerInboundEvent::Control(frame));
+                    }
+                }
+            }
         }
     }
 

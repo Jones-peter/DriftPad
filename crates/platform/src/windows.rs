@@ -57,6 +57,30 @@ const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const RING_CAPACITY: usize = 4096;
 const RING_MASK: usize = RING_CAPACITY - 1;
 
+/// Returns the current physical cursor position relative to its containing monitor.
+#[must_use]
+pub fn current_cursor_position() -> Option<(MonitorId, i32, i32)> {
+    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    #[allow(unsafe_code)]
+    // SAFETY: `&mut pt` is a valid stack-allocated `POINT`.
+    let ok = unsafe { GetCursorPos(&raw mut pt) };
+    if ok == 0 {
+        return None;
+    }
+    let monitors = WindowsMonitorBackend::new().monitors().ok()?;
+    if let Some(mon) = monitors.iter().find(|m| {
+        pt.x >= m.phys_x
+            && pt.x < m.phys_x.saturating_add(m.phys_width as i32)
+            && pt.y >= m.phys_y
+            && pt.y < m.phys_y.saturating_add(m.phys_height as i32)
+    }) {
+        return Some((mon.id, pt.x - mon.phys_x, pt.y - mon.phys_y));
+    }
+    monitors
+        .first()
+        .map(|m| (m.id, pt.x - m.phys_x, pt.y - m.phys_y))
+}
+
 /// Enables Per-Monitor DPI Awareness v2 for the current Windows process.
 pub fn enable_per_monitor_dpi_v2() {
     #[allow(unsafe_code)]

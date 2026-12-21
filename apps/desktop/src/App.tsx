@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { DriftpadLogo } from "./components/DriftpadLogo";
 import {
+  checkForGithubUpdate,
   connectByConnectionNumber,
   createFallbackSnapshot,
+  deletePeer,
   exportAuditLogJson,
   exportRedactedDiagnostics,
   fetchDiscoveredLanPeers,
@@ -137,6 +139,12 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     title: "Export audit log (JSON)",
     description: "Export BLAKE3-chained pairing, connection, and file transfer metadata.",
   },
+  {
+    id: "check_updates",
+    category: "diagnostics",
+    title: "Check GitHub Releases for updates",
+    description: "Opt-in check against github.com/Jones-peter/DriftPad/releases (never runs automatically).",
+  },
 ];
 
 export function App() {
@@ -163,6 +171,7 @@ export function App() {
   const [cursorPhase, setCursorPhase] = useState(0);
   const [settingsQuery, setSettingsQuery] = useState("");
   const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
   const [transferTarget, setTransferTarget] = useState("Screen 2");
 
@@ -546,6 +555,16 @@ export function App() {
                                 </button>
                               </>
                             )}
+                            <button
+                              type="button"
+                              className="dp-button dp-button--sm"
+                              onClick={async () => {
+                                await deletePeer(peer.peer_id_hex);
+                                setSnapshot(await fetchUiSnapshot());
+                              }}
+                            >
+                              {t("action.delete")}
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -958,6 +977,32 @@ export function App() {
                             {t("action.exportAuditLog")}
                           </button>
                         )}
+                        {item.id === "check_updates" && (
+                          <button
+                            type="button"
+                            className="dp-button dp-button--sm"
+                            onClick={async () => {
+                              setUpdateStatus("Checking GitHub Releases...");
+                              try {
+                                const info = await checkForGithubUpdate(snapshot.version);
+                                const stamp = info.publishedAt
+                                  ? ` (published ${info.publishedAt.slice(0, 10)})`
+                                  : "";
+                                setUpdateStatus(
+                                  info.hasUpdate
+                                    ? `Latest build on GitHub: ${info.latestTag}${stamp} — download at ${info.releaseUrl}`
+                                    : `Up to date (v${info.currentVersion}, latest tag ${info.latestTag}${stamp}).`,
+                                );
+                              } catch (err) {
+                                setUpdateStatus(
+                                  err instanceof Error ? err.message : "Update check failed.",
+                                );
+                              }
+                            }}
+                          >
+                            {t("action.checkUpdates")}
+                          </button>
+                        )}
                         {(item.id === "double_tap_edge" ||
                           item.id === "fullscreen_protection" ||
                           item.id === "translate_ctrl_cmd" ||
@@ -983,6 +1028,12 @@ export function App() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {updateStatus && (
+              <div className="dp-notice" style={{ marginTop: "0.75rem" }} role="status">
+                {updateStatus}
               </div>
             )}
 
