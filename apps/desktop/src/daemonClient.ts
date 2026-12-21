@@ -305,6 +305,55 @@ export async function panicRelease(): Promise<void> {
   await invoke("trigger_panic_release");
 }
 
+export interface LivePeerMetric {
+  peer_id_hex: string;
+  screen_number: number;
+  connected: boolean;
+  rtt_ms: number;
+}
+
+export interface TransferProgressEvent {
+  id: string;
+  file_name: string;
+  target: string;
+  bytes_done: number;
+  total_bytes: number;
+  status: string;
+}
+
+export async function fetchLivePeerMetrics(): Promise<LivePeerMetric[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<LivePeerMetric[]>("list_live_peer_metrics");
+  } catch {
+    return [];
+  }
+}
+
+export async function setTransfersPaused(paused: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_transfers_paused", { paused });
+}
+
+export async function sendPathsToPeer(peerIdHex: string, paths: string[]): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Preview mode: queued ${paths.length} item(s)`;
+  }
+  return invoke<string>("send_files_to_peer", { peerIdHex, paths });
+}
+
+export async function subscribeTransferProgress(
+  onProgress: (payload: TransferProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<TransferProgressEvent>("driftpad://transfer-progress", (event) =>
+    onProgress(event.payload),
+  );
+}
+
 export async function triggerIdentifyBroadcast(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("trigger_identify");

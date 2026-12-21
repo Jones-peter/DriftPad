@@ -17,7 +17,7 @@ use driftpad_net::{
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use serde::Serialize;
-use session_bridge::ServerHub;
+use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
@@ -139,6 +139,7 @@ fn list_discovered_lan_peers(bridge: State<'_, DesktopBridgeState>) -> Vec<Disco
 
 #[tauri::command]
 async fn connect_by_connection_number(
+    app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
     connection_number: String,
     manual_address: Option<String>,
@@ -261,13 +262,18 @@ async fn connect_by_connection_number(
             pinned_conn,
             session_identity,
             peer_id_hex,
+            digits,
+            remote_addr,
+            trust,
+            Arc::clone(&bridge.discovered_peers),
             bridge.embedded_state.clone(),
+            app,
         )
         .await
     {
         Ok((remote_name, mons)) => Ok(IpcResponse::Ok {
             message: format!(
-                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are now synced.",
+                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are synced with auto-reconnect.",
                 mons.len()
             ),
         }),
@@ -342,6 +348,16 @@ fn send_files_to_peer(
     Ok(format!(
         "Queued {count} item(s) for BLAKE3-verified transfer."
     ))
+}
+
+#[tauri::command]
+fn list_live_peer_metrics(bridge: State<'_, DesktopBridgeState>) -> Vec<LivePeerMetric> {
+    bridge.hub.live_metrics()
+}
+
+#[tauri::command]
+fn set_transfers_paused(bridge: State<'_, DesktopBridgeState>, paused: bool) {
+    bridge.hub.set_transfers_paused(paused);
 }
 
 #[tauri::command]
@@ -558,6 +574,8 @@ pub fn run() -> Result<(), tauri::Error> {
             delete_paired_peer,
             trigger_identify,
             send_files_to_peer,
+            list_live_peer_metrics,
+            set_transfers_paused,
             trigger_panic_release,
             export_diagnostics_json,
             export_audit_log_json,

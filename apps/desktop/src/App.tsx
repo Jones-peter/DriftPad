@@ -8,14 +8,20 @@ import {
   exportAuditLogJson,
   exportRedactedDiagnostics,
   fetchDiscoveredLanPeers,
+  fetchLivePeerMetrics,
   fetchUiSnapshot,
   panicRelease,
   persistUiConfig,
   revokePeer,
+  sendPathsToPeer,
+  setTransfersPaused,
   subscribeIdentifyEvents,
+  subscribeTransferProgress,
   triggerIdentifyBroadcast,
   type DaemonPersistentConfig,
   type DiscoveredLanPeer,
+  type LivePeerMetric,
+  type TransferProgressEvent,
   type UiSnapshotData,
 } from "./daemonClient";
 import {
@@ -150,9 +156,31 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
 ];
 
 export function App() {
+  // Desktop-wide always-on-top frameless Identify overlay window mode (?identify=N&name=...)
+  const overlayParams =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const overlayIdentifyNum = overlayParams?.get("identify");
+  if (overlayIdentifyNum) {
+    const overlayName = overlayParams?.get("name") ?? "Driftpad";
+    return (
+      <div className="dp-overlay-window" role="status" aria-live="assertive">
+        <span className="dp-identify-digit">{overlayIdentifyNum}</span>
+        <span className="dp-identify-label">{overlayName}</span>
+      </div>
+    );
+  }
+
+  return <MainApp />;
+}
+
+function MainApp() {
   const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(() => createFallbackSnapshot());
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>([]);
+  const [transfersPaused, setTransfersPausedState] = useState(false);
+  const [sendPathInput, setSendPathInput] = useState("");
+  const [transferNotice, setTransferNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("home");
   const [remoteNumberInput, setRemoteNumberInput] = useState("");
   const [manualIpInput, setManualIpInput] = useState("");
@@ -196,7 +224,10 @@ export function App() {
       void fetchDiscoveredLanPeers().then((nearby) => {
         if (active) setDiscoveredPeers(nearby);
       });
-    }, 2500);
+      void fetchLivePeerMetrics().then((metrics) => {
+        if (active) setLiveMetrics(metrics);
+      });
+    }, 1500);
 
     let unlistenIdentify: (() => void) | undefined;
     void subscribeIdentifyEvents((payload) => {
@@ -206,10 +237,37 @@ export function App() {
       unlistenIdentify = fn;
     });
 
+    let unlistenTransfer: (() => void) | undefined;
+    void subscribeTransferProgress((ev: TransferProgressEvent) => {
+      setTransfers((prev) => {
+        const pct = ev.total_bytes > 0 ? Math.round((ev.bytes_done * 100) / ev.total_bytes) : 100;
+        const status: QueuedTransfer["status"] =
+          ev.status === "verified" ? "verified" : ev.status === "paused" ? "paused" : "queued";
+        const idx = prev.findIndex((tItem) => tItem.id === ev.id);
+        const updated: QueuedTransfer = {
+          id: ev.id,
+          name: ev.file_name,
+          sizeBytes: ev.total_bytes,
+          target: ev.target,
+          progress: pct,
+          status,
+        };
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = updated;
+          return copy;
+        }
+        return [updated, ...prev];
+      });
+    }).then((fn) => {
+      unlistenTransfer = fn;
+    });
+
     return () => {
       active = false;
       window.clearInterval(pollId);
       if (unlistenIdentify) unlistenIdentify();
+      if (unlistenTransfer) unlistenTransfer();
     };
   }, []);
 
@@ -533,57 +591,70 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {snapshot.peers.map((peer, idx) => (
-                      <tr key={peer.peer_id_hex}>
-                        <td>
-                          <span className="dp-screen-num">{idx + 2}</span>
-                        </td>
-                        <td>
-                          <strong>{peer.display_name}</strong>
-                        </td>
-                        <td className="dp-mono">{peer.peer_id_hex.slice(0, 12)}</td>
-                        <td>
-                          <span className={`dp-tag ${peer.revoked ? "" : "dp-tag--ok"}`}>
-                            {peer.revoked ? t("devices.status.revoked") : t("devices.status.pinned")}
-                          </span>
-                        </td>
-                        <td>
-                          <div className="dp-controls">
-                            {!peer.revoked && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="dp-button dp-button--sm"
-                                  onClick={() => setActiveTab("arrange")}
-                                >
-                                  {t("action.arrange")}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="dp-button dp-button--warn dp-button--sm"
-                                  onClick={async () => {
-                                    await revokePeer(peer.peer_id_hex);
-                                    setSnapshot(await fetchUiSnapshot());
-                                  }}
-                                >
-                                  {t("action.revoke")}
-                                </button>
-                              </>
+                    {snapshot.peers.map((peer, idx) => {
+                      const metric = liveMetrics.find((m) => m.peer_id_hex === peer.peer_id_hex);
+                      return (
+                        <tr key={peer.peer_id_hex}>
+                          <td>
+                            <span className="dp-screen-num">
+                              {metric ? metric.screen_number : idx + 2}
+                            </span>
+                          </td>
+                          <td>
+                            <strong>{peer.display_name}</strong>
+                          </td>
+                          <td className="dp-mono">{peer.peer_id_hex.slice(0, 12)}</td>
+                          <td>
+                            {peer.revoked ? (
+                              <span className="dp-tag">{t("devices.status.revoked")}</span>
+                            ) : metric?.connected ? (
+                              <span className="dp-tag dp-tag--ok">
+                                Connected · {metric.rtt_ms} ms
+                              </span>
+                            ) : metric ? (
+                              <span className="dp-tag dp-tag--lock">Reconnecting...</span>
+                            ) : (
+                              <span className="dp-tag dp-tag--ok">{t("devices.status.pinned")}</span>
                             )}
-                            <button
-                              type="button"
-                              className="dp-button dp-button--sm"
-                              onClick={async () => {
-                                await deletePeer(peer.peer_id_hex);
-                                setSnapshot(await fetchUiSnapshot());
-                              }}
-                            >
-                              {t("action.delete")}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td>
+                            <div className="dp-controls">
+                              {!peer.revoked && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="dp-button dp-button--sm"
+                                    onClick={() => setActiveTab("arrange")}
+                                  >
+                                    {t("action.arrange")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="dp-button dp-button--warn dp-button--sm"
+                                    onClick={async () => {
+                                      await revokePeer(peer.peer_id_hex);
+                                      setSnapshot(await fetchUiSnapshot());
+                                    }}
+                                  >
+                                    {t("action.revoke")}
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                className="dp-button dp-button--sm"
+                                onClick={async () => {
+                                  await deletePeer(peer.peer_id_hex);
+                                  setSnapshot(await fetchUiSnapshot());
+                                }}
+                              >
+                                {t("action.delete")}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -719,26 +790,52 @@ export function App() {
               <p className="dp-setting-desc" style={{ marginBottom: "0.75rem" }}>
                 {t("transfers.shelfHint")}
               </p>
-              <input
-                type="file"
-                multiple
-                aria-label={t("transfers.selectFiles")}
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? []);
-                  if (files.length === 0) return;
-                  setTransfers((prev) => [
-                    ...files.map((f, idx) => ({
-                      id: `${Date.now()}-${idx}`,
-                      name: f.name,
-                      sizeBytes: f.size,
-                      target: transferTarget,
-                      progress: 0,
-                      status: "queued" as const,
-                    })),
-                    ...prev,
-                  ]);
-                }}
-              />
+              <div className="dp-field-row" style={{ marginBottom: "0.75rem" }}>
+                <input
+                  type="text"
+                  className="dp-input dp-mono"
+                  placeholder="Local file or folder path (e.g. C:\Users\You\report.pdf)"
+                  value={sendPathInput}
+                  onChange={(e) => setSendPathInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="dp-button dp-button--primary"
+                  onClick={async () => {
+                    const targetPeer = activePeers.find(
+                      (p) => p.display_name === transferTarget || p.peer_id_hex === transferTarget,
+                    ) ?? activePeers[0];
+                    if (!targetPeer) {
+                      setTransferNotice("Connect a remote computer first.");
+                      return;
+                    }
+                    if (!sendPathInput.trim()) return;
+                    try {
+                      const msg = await sendPathsToPeer(targetPeer.peer_id_hex, [
+                        sendPathInput.trim(),
+                      ]);
+                      setTransferNotice(msg);
+                      setSendPathInput("");
+                    } catch (err) {
+                      setTransferNotice(err instanceof Error ? err.message : "Transfer failed.");
+                    }
+                  }}
+                >
+                  Send over QUIC
+                </button>
+                <button
+                  type="button"
+                  className="dp-button"
+                  onClick={async () => {
+                    const next = !transfersPaused;
+                    setTransfersPausedState(next);
+                    await setTransfersPaused(next);
+                  }}
+                >
+                  {transfersPaused ? "Resume all" : "Pause all"}
+                </button>
+              </div>
+              {transferNotice && <div className="dp-notice">{transferNotice}</div>}
             </section>
 
             {transfers.length === 0 ? (
