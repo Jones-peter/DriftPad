@@ -1,0 +1,8 @@
+# Keep LF line endings everywhere so `cargo fmt --check` (newline_style = "Unix")
+# passes on Windows runners where Git defaults to core.autocrlf=true.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary
+*.woff2 binary

@@ -57,7 +57,8 @@ jobs:
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
         with:
-          arguments: check
+          command: check
+          command-arguments: licenses advisories bans sources
 
   rust:
     name: Rust (${{ matrix.os }})

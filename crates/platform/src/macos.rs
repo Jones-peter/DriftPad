@@ -447,6 +447,9 @@ mod native_ffi {
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
     #[link(name = "CoreGraphics", kind = "framework")]
+    #[allow(unsafe_code)]
+    // SAFETY: Signatures match Apple's documented CoreGraphics C ABI; every call site below is
+    // wrapped in its own `unsafe` block that upholds pointer validity and ownership rules.
     unsafe extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGGetActiveDisplayList(
@@ -478,16 +481,23 @@ mod native_ffi {
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
+    #[allow(unsafe_code)]
+    // SAFETY: `CFRelease` matches the documented CoreFoundation ABI and is only called on owned,
+    // non-null `CFTypeRef`s returned by `CGEventCreate*`.
     unsafe extern "C" {
         fn CFRelease(cf: *mut c_void);
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
+    #[allow(unsafe_code)]
+    // SAFETY: `AXIsProcessTrusted` takes no arguments and only reads process trust state.
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> bool;
     }
 
     #[link(name = "Carbon", kind = "framework")]
+    #[allow(unsafe_code)]
+    // SAFETY: `IsSecureEventInputEnabled` takes no arguments and only reads global input state.
     unsafe extern "C" {
         fn IsSecureEventInputEnabled() -> bool;
     }

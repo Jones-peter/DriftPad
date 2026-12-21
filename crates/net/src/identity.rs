@@ -67,9 +67,10 @@ pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    for &[hi_c, lo_c] in pairs {
+        let hi = hex_nibble(hi_c)?;
+        let lo = hex_nibble(lo_c)?;
         out.push((hi << 4) | lo);
     }
     Some(out)
