@@ -1,0 +1,20 @@
+# Template manifest for submitting signed tagged releases to microsoft/winget-pkgs
+# Replace <VERSION>, <INSTALLER_URL>, and <SHA256> from SHA256SUMS.txt on each tagged release.
+PackageIdentifier: Driftpad.Driftpad
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Driftpad Contributors
+PublisherUrl: https://jones-peter.github.io/DriftPad/
+PublisherSupportUrl: https://github.com/Jones-peter/DriftPad/issues
+PackageName: Driftpad
+PackageUrl: https://jones-peter.github.io/DriftPad/
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Jones-peter/DriftPad/blob/main/LICENSE-MIT
+ShortDescription: Open-source software KVM for sharing one mouse, keyboard, clipboard, and files over encrypted LAN QUIC.
+InstallerType: nullsoft
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Jones-peter/DriftPad/releases/download/v1.0.0/Driftpad_1.0.0_x64-setup.exe
+    InstallerSha256: <REPLACE_WITH_SHA256_FROM_SHA256SUMS_TXT>
+ManifestType: singleton
+ManifestVersion: 1.6.0
