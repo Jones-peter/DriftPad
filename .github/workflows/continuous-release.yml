@@ -44,10 +44,11 @@ jobs:
               target/release/bundle/deb/*.deb
               target/release/bundle/appimage/*.AppImage
             tauri-args: --bundles deb,appimage
-          - platform: macOS
-            os: macos-latest
-            bundle-paths: target/release/bundle/dmg/*.dmg
-            tauri-args: --bundles dmg
+          # macOS temporarily commented out due to GitHub macos-latest runner queue delays; re-enable later.
+          # - platform: macOS
+          #   os: macos-latest
+          #   bundle-paths: target/release/bundle/dmg/*.dmg
+          #   tauri-args: --bundles dmg
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
