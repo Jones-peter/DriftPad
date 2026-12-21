@@ -160,7 +160,7 @@ impl DeviceIdentity {
         let path = dir.join("identity.json");
         if path.exists() {
             let text = std::fs::read_to_string(&path)?;
-            let stored: StoredIdentity = serde_json::from_str(&text)
+            let mut stored: StoredIdentity = serde_json::from_str(&text)
                 .map_err(|e| NetError::Storage(format!("invalid identity.json: {e}")))?;
             let cert_der = decode_hex(&stored.cert_der_hex)
                 .ok_or_else(|| NetError::Storage("corrupt cert_der_hex".to_owned()))?;
@@ -168,6 +168,20 @@ impl DeviceIdentity {
                 .ok_or_else(|| NetError::Storage("corrupt key_der_hex".to_owned()))?;
             let fingerprint = CertFingerprint::from_der(&cert_der);
             let peer_id = fingerprint.peer_id();
+            let clean_name = display_name.trim();
+            if !clean_name.is_empty()
+                && clean_name != "This computer"
+                && stored.display_name != clean_name
+            {
+                let mut updated = clean_name.to_owned();
+                if updated.len() > MAX_PEER_NAME_BYTES {
+                    updated.truncate(MAX_PEER_NAME_BYTES);
+                }
+                stored.display_name = updated;
+                if let Ok(json) = serde_json::to_string_pretty(&stored) {
+                    let _ = std::fs::write(&path, json);
+                }
+            }
             return Ok(Self {
                 cert_der,
                 key_der_pkcs8,

@@ -305,6 +305,25 @@ export async function panicRelease(): Promise<void> {
   await invoke("trigger_panic_release");
 }
 
+export async function triggerIdentifyBroadcast(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("trigger_identify");
+}
+
+export async function subscribeIdentifyEvents(
+  onIdentify: (payload: { screen_number: number; machine_name: string }) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<{ screen_number: number; machine_name: string }>(
+    "driftpad://identify",
+    (event) => onIdentify(event.payload),
+  );
+  return unlisten;
+}
+
 export async function exportRedactedDiagnostics(fallback: UiSnapshotData): Promise<string> {
   if (!isTauriRuntime()) {
     return JSON.stringify(

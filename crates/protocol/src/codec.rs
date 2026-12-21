@@ -18,6 +18,7 @@ const TAG_KEY_EVENT: u8 = 0x07;
 const TAG_MOUSE_BUTTON_EVENT: u8 = 0x08;
 const TAG_HEARTBEAT: u8 = 0x09;
 const TAG_RELEASE_ALL: u8 = 0x0A;
+const TAG_IDENTIFY: u8 = 0x0B;
 
 const MONITOR_WIRE_LEN: usize = 22;
 
@@ -167,6 +168,11 @@ pub fn encode_fast_msg(
             out[6] = TAG_RELEASE_ALL;
             1
         }
+        FastControlMsg::Identify { screen_number } => {
+            out[6] = TAG_IDENTIFY;
+            out[7] = screen_number;
+            2
+        }
     };
 
     write_control_header(out, payload_len);
@@ -229,6 +235,7 @@ pub fn encode_fast_control(
             FastControlMsg::Heartbeat { sent_ms, echo_ms }
         }
         ControlFrame::ReleaseAll => FastControlMsg::ReleaseAll,
+        ControlFrame::Identify { screen_number } => FastControlMsg::Identify { screen_number },
     };
     encode_fast_msg(fast, out).map(Some)
 }
@@ -511,6 +518,9 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlFrame, ProtocolEr
             echo_ms: cur.read_u64()?,
         },
         TAG_RELEASE_ALL => ControlFrame::ReleaseAll,
+        TAG_IDENTIFY => ControlFrame::Identify {
+            screen_number: cur.read_u8()?,
+        },
         other => return Err(ProtocolError::UnknownFrameTag(other)),
     };
 

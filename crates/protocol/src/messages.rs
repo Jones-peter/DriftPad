@@ -231,6 +231,11 @@ pub enum FastControlMsg {
     },
     /// Fail-safe instruction to immediately release every held key and button.
     ReleaseAll,
+    /// Server asks this computer to display its assigned screen number overlay (`1`, `2`, `3`, ...).
+    Identify {
+        /// 1-based screen number to display in the bottom-right overlay.
+        screen_number: u8,
+    },
 }
 
 impl From<FastControlMsg> for ControlFrame {
@@ -278,6 +283,7 @@ impl From<FastControlMsg> for ControlFrame {
             },
             FastControlMsg::Heartbeat { sent_ms, echo_ms } => Self::Heartbeat { sent_ms, echo_ms },
             FastControlMsg::ReleaseAll => Self::ReleaseAll,
+            FastControlMsg::Identify { screen_number } => Self::Identify { screen_number },
         }
     }
 }
@@ -364,6 +370,11 @@ pub enum ControlFrame {
     },
     /// Fail-safe instruction to immediately release every held key and button.
     ReleaseAll,
+    /// Server asks this computer to display its assigned screen number overlay (`1`, `2`, `3`, ...).
+    Identify {
+        /// 1-based screen number to display in the bottom-right overlay.
+        screen_number: u8,
+    },
 }
 
 /// Errors produced when validating, encoding, or decoding untrusted wire messages.

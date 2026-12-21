@@ -12,6 +12,8 @@ import {
   panicRelease,
   persistUiConfig,
   revokePeer,
+  subscribeIdentifyEvents,
+  triggerIdentifyBroadcast,
   type DaemonPersistentConfig,
   type DiscoveredLanPeer,
   type UiSnapshotData,
@@ -159,7 +161,10 @@ export function App() {
   );
   const [connecting, setConnecting] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [identifyScreenNum, setIdentifyScreenNum] = useState<number | null>(null);
+  const [identifyToast, setIdentifyToast] = useState<{
+    screen_number: number;
+    machine_name: string;
+  } | null>(null);
   const [dragState, setDragState] = useState<{
     key: string;
     startClientX: number;
@@ -193,9 +198,18 @@ export function App() {
       });
     }, 2500);
 
+    let unlistenIdentify: (() => void) | undefined;
+    void subscribeIdentifyEvents((payload) => {
+      setIdentifyToast(payload);
+      window.setTimeout(() => setIdentifyToast(null), 3500);
+    }).then((fn) => {
+      unlistenIdentify = fn;
+    });
+
     return () => {
       active = false;
       window.clearInterval(pollId);
+      if (unlistenIdentify) unlistenIdentify();
     };
   }, []);
 
@@ -216,8 +230,9 @@ export function App() {
   };
 
   const triggerIdentify = () => {
-    setIdentifyScreenNum(1);
-    window.setTimeout(() => setIdentifyScreenNum(null), 3500);
+    setIdentifyToast({ screen_number: 1, machine_name: snapshot.config.machine_name });
+    window.setTimeout(() => setIdentifyToast(null), 3500);
+    void triggerIdentifyBroadcast();
   };
 
   const updateConfig = (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => {
@@ -1042,15 +1057,15 @@ export function App() {
         )}
       </div>
 
-      {identifyScreenNum !== null && (
+      {identifyToast !== null && (
         <div
           className="dp-identify-toast"
           role="status"
           aria-live="assertive"
-          aria-label={`Screen ${identifyScreenNum}`}
+          aria-label={`Screen ${identifyToast.screen_number}`}
         >
-          <span className="dp-identify-digit">{identifyScreenNum}</span>
-          <span className="dp-identify-label">{snapshot.config.machine_name}</span>
+          <span className="dp-identify-digit">{identifyToast.screen_number}</span>
+          <span className="dp-identify-label">{identifyToast.machine_name}</span>
         </div>
       )}
 

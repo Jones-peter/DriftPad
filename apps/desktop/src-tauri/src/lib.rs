@@ -4,7 +4,7 @@ mod session_bridge;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use driftpad_daemon::{
@@ -17,9 +17,10 @@ use driftpad_net::{
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use serde::Serialize;
+use session_bridge::ServerHub;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Serializable daemon metadata returned to the desktop UI.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -40,7 +41,7 @@ struct DesktopBridgeState {
     embedded_token: String,
     embedded_state: DaemonIpcState,
     discovered_peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
-    active_session_stop: Arc<RwLock<Option<Arc<AtomicBool>>>>,
+    hub: ServerHub,
 }
 
 impl DesktopBridgeState {
@@ -63,15 +64,7 @@ impl DesktopBridgeState {
             embedded_token,
             embedded_state,
             discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
-            active_session_stop: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    fn stop_active_server_session(&self) {
-        if let Ok(mut guard) = self.active_session_stop.write()
-            && let Some(flag) = guard.take()
-        {
-            flag.store(true, Ordering::Release);
+            hub: ServerHub::new(),
         }
     }
 
@@ -258,27 +251,23 @@ async fn connect_by_connection_number(
         },
     };
 
-    bridge.stop_active_server_session();
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = bridge.active_session_stop.write() {
-        *guard = Some(Arc::clone(&stop_flag));
-    }
     let session_identity =
         DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
             .map_err(|e| e.to_string())?;
-    match session_bridge::run_server_session(
-        ep,
-        pinned_conn,
-        session_identity,
-        peer_id_hex,
-        bridge.embedded_state.clone(),
-        stop_flag,
-    )
-    .await
+    match bridge
+        .hub
+        .attach_peer(
+            ep,
+            pinned_conn,
+            session_identity,
+            peer_id_hex,
+            bridge.embedded_state.clone(),
+        )
+        .await
     {
         Ok((remote_name, mons)) => Ok(IpcResponse::Ok {
             message: format!(
-                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Move your mouse past the screen edge to control Screen 2.",
+                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are now synced.",
                 mons.len()
             ),
         }),
@@ -337,11 +326,30 @@ async fn pair_with_peer(
 }
 
 #[tauri::command]
+fn trigger_identify(app: AppHandle, bridge: State<'_, DesktopBridgeState>) {
+    let local_name = bridge.embedded_state.machine_name();
+    bridge.hub.broadcast_identify(&app, &local_name);
+}
+
+#[tauri::command]
+fn send_files_to_peer(
+    bridge: State<'_, DesktopBridgeState>,
+    peer_id_hex: String,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let count = bridge.hub.queue_files_for_peer(&peer_id_hex, path_bufs)?;
+    Ok(format!(
+        "Queued {count} item(s) for BLAKE3-verified transfer."
+    ))
+}
+
+#[tauri::command]
 async fn revoke_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
 ) -> Result<IpcResponse, String> {
-    bridge.stop_active_server_session();
+    bridge.hub.disconnect_peer(&peer_id_hex);
     Ok(bridge
         .dispatch(DaemonCommand::RevokePeer { peer_id_hex })
         .await)
@@ -352,7 +360,7 @@ async fn delete_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
 ) -> Result<IpcResponse, String> {
-    bridge.stop_active_server_session();
+    bridge.hub.disconnect_peer(&peer_id_hex);
     Ok(bridge
         .dispatch(DaemonCommand::DeletePeer { peer_id_hex })
         .await)
@@ -362,7 +370,7 @@ async fn delete_paired_peer(
 async fn trigger_panic_release(
     bridge: State<'_, DesktopBridgeState>,
 ) -> Result<IpcResponse, String> {
-    bridge.stop_active_server_session();
+    bridge.hub.force_return_local();
     Ok(bridge.dispatch(DaemonCommand::PanicRelease).await)
 }
 
@@ -398,6 +406,7 @@ pub fn run() -> Result<(), tauri::Error> {
         .setup(move |app| {
             let listener_state = quic_state.clone();
             let discovered_handle = Arc::clone(&shared_discovered);
+            let client_app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let data_dir = listener_state.data_dir().to_path_buf();
                 let port = listener_state.listen_port();
@@ -475,8 +484,14 @@ pub fn run() -> Result<(), tauri::Error> {
                             if let Ok(client_id) =
                                 DeviceIdentity::load_or_generate(&data_dir, &machine_name)
                             {
+                                let app_for_client = client_app_handle.clone();
                                 tauri::async_runtime::spawn(async move {
-                                    session_bridge::run_client_session(*conn, client_id).await;
+                                    session_bridge::run_client_session(
+                                        *conn,
+                                        client_id,
+                                        app_for_client,
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -541,6 +556,8 @@ pub fn run() -> Result<(), tauri::Error> {
             pair_with_peer,
             revoke_paired_peer,
             delete_paired_peer,
+            trigger_identify,
+            send_files_to_peer,
             trigger_panic_release,
             export_diagnostics_json,
             export_audit_log_json,

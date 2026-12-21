@@ -341,12 +341,16 @@ impl QuicEndpoint {
 }
 
 /// Event yielded by [`PeerConnection::recv_next_input`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PeerInboundEvent {
     /// High-frequency unreliable motion/scroll datagram.
     Motion(MotionDatagram),
     /// Ordered reliable control frame from Stream A.
     Control(ControlFrame),
+    /// Incoming text or RGBA8 image clipboard payload.
+    Clipboard(ClipboardPayload),
+    /// Incoming resumable file transfer bidirectional stream (`b"F1"`).
+    FileStream(QuicBiStream),
 }
 
 /// Event yielded by [`QuicEndpoint::accept_incoming_event`].
@@ -467,7 +471,7 @@ impl PeerConnection {
         }
     }
 
-    /// Receives either the next [`MotionDatagram`] or the next ordered [`ControlFrame`] concurrently.
+    /// Receives the next motion datagram, ordered control frame, clipboard stream, or file stream concurrently.
     ///
     /// # Errors
     /// Returns [`NetError`] on connection close, stream EOF, or invalid wire bytes.
@@ -491,6 +495,22 @@ impl PeerConnection {
                     })?;
                     if let Some(frame) = self.decoded_queue.pop_front() {
                         return Ok(PeerInboundEvent::Control(frame));
+                    }
+                }
+                uni = self.conn.accept_uni() => {
+                    let mut recv = uni.map_err(|e| NetError::Quic(format!("accept clipboard stream failed: {e}")))?;
+                    let raw = recv
+                        .read_to_end(MAX_CLIPBOARD_IMAGE_BYTES + 64)
+                        .await
+                        .map_err(|e| NetError::Quic(format!("read clipboard stream failed: {e}")))?;
+                    return Ok(PeerInboundEvent::Clipboard(ClipboardPayload::decode(&raw)?));
+                }
+                bi = self.conn.accept_bi() => {
+                    let (send, mut recv) = bi.map_err(|e| NetError::Quic(format!("accept file stream failed: {e}")))?;
+                    let _ = send.set_priority(FILE_STREAM_PRIORITY);
+                    let mut preface = [0u8; 2];
+                    if recv.read_exact(&mut preface).await.is_ok() && &preface == FILE_STREAM_PREFACE {
+                        return Ok(PeerInboundEvent::FileStream(QuicBiStream { send, recv }));
                     }
                 }
             }
