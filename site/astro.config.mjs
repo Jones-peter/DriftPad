@@ -13,6 +13,9 @@ export default defineConfig({
         src: "./public/logo.svg",
         alt: "Driftpad",
       },
+      social: [
+        { icon: "github", label: "GitHub", href: "https://github.com/Jones-peter/DriftPad" },
+      ],
       customCss: ["./src/styles/theme.css"],
       sidebar: [
         {
@@ -20,6 +23,7 @@ export default defineConfig({
           items: [
             { label: "Download & Install", slug: "docs/install" },
             { label: "Getting Started", slug: "docs/getting-started" },
+            { label: "Extended & Multi-Monitor Desks", slug: "docs/multi-monitor" },
             { label: "OS Permissions & Service", slug: "docs/permissions" },
             { label: "Platform Support Matrix", slug: "docs/support-matrix" },
           ],

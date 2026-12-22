@@ -87,7 +87,7 @@ struct ConnectedPeerEntry {
     stop_reconnect: Arc<AtomicBool>,
 }
 
-type EdgeHitEvent = (String, ScreenEdge, u16);
+type EdgeHitEvent = (String, MonitorId, ScreenEdge, u16);
 type EdgeHitRxSlot = Arc<Mutex<Option<mpsc::UnboundedReceiver<EdgeHitEvent>>>>;
 
 fn now_unix_ms() -> u64 {
@@ -364,8 +364,9 @@ impl ServerHub {
                 let n = Arc::clone(&input_notify);
                 register_input_wake(Arc::new(move || n.notify_one()));
             }
-            let local_monitors = local_monitors_or_fallback();
-            let local_primary = local_monitors[0];
+            let mut local_monitors = local_monitors_or_fallback();
+            let mut local_primary = local_monitors[0];
+            let mut monitor_refresh_ticks: u32 = 0;
 
             let mut active_remote_peer: Option<String> = None;
             let mut active_remote_mon = MonitorId(1);
@@ -428,11 +429,18 @@ impl ServerHub {
                         let s = state.effective_settings();
                         corner_dead_zone_px = s.corner_dead_zone_dip.clamp(0, 48);
                         invert_scroll = s.natural_scroll;
+                        monitor_refresh_ticks = monitor_refresh_ticks.wrapping_add(1);
+                        if monitor_refresh_ticks.is_multiple_of(80) {
+                            // Refresh attached local displays every ~2s for external monitor hot-plug.
+                            local_monitors = local_monitors_or_fallback();
+                            local_primary = local_monitors[0];
+                            state.sync_local_monitors();
+                        }
                         process_inputs = true;
                     }
-                    Some((from_pid, hit_edge, norm_pos_q16)) = edge_rx.recv() => {
+                    Some((from_pid, from_mon_id, hit_edge, norm_pos_q16)) = edge_rx.recv() => {
                         if active_remote_peer.as_deref() == Some(from_pid.as_str()) {
-                            match resolve_graph_crossing(&state, &hub, &from_pid, hit_edge, norm_pos_q16) {
+                            match resolve_graph_crossing(&state, &hub, &from_pid, from_mon_id, hit_edge, norm_pos_q16) {
                                 Some(CrossingTarget::Remote { peer_id: next_pid, monitor_id, entry_x, entry_y }) => {
                                     if let Ok(mut cs) = hub.last_cursor_state.write() {
                                         cs.insert(next_pid.clone(), (monitor_id, entry_x, entry_y));
@@ -464,13 +472,13 @@ impl ServerHub {
                                         }
                                     }
                                 }
-                                Some(CrossingTarget::Local { entry_x, entry_y }) => {
+                                Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
                                     active_remote_peer = None;
                                     if let Ok(mut cs) = hub.last_cursor_state.write() {
-                                        cs.insert("local".to_owned(), (local_primary.id, entry_x, entry_y));
+                                        cs.insert("local".to_owned(), (monitor_id, entry_x, entry_y));
                                     }
                                     let _ = capture.set_suppression(false);
-                                    let _ = capture.warp_local_cursor(local_primary.id, entry_x, entry_y);
+                                    let _ = capture.warp_local_cursor(monitor_id, entry_x, entry_y);
                                 }
                                 None => {}
                             }
@@ -657,7 +665,9 @@ impl ServerHub {
                                 monitor_id,
                                 entry_x,
                                 entry_y,
-                            }) = resolve_graph_crossing(&state, &hub, "local", edge, norm_q16)
+                            }) = resolve_graph_crossing(
+                                &state, &hub, "local", cur_mon.id, edge, norm_q16,
+                            )
                         {
                             active_remote_peer = Some(peer_id.clone());
                             active_remote_mon = monitor_id;
@@ -1084,8 +1094,8 @@ impl ServerHub {
                         }
                         inbound = c.recv_next_hot_input() => {
                             match inbound {
-                                Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { edge, norm_pos_q16, .. })) => {
-                                    let _ = edge_tx.send((pid_bg.clone(), edge, norm_pos_q16));
+                                Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { monitor_id, edge, norm_pos_q16, .. })) => {
+                                    let _ = edge_tx.send((pid_bg.clone(), monitor_id, edge, norm_pos_q16));
                                 }
                                 Ok(PeerHotEvent::Control(ControlFrame::Heartbeat { echo_ms, .. })) => {
                                     let now = now_unix_ms();
@@ -1129,6 +1139,7 @@ impl ServerHub {
 
 enum CrossingTarget {
     Local {
+        monitor_id: MonitorId,
         entry_x: i32,
         entry_y: i32,
     },
@@ -1140,20 +1151,44 @@ enum CrossingTarget {
     },
 }
 
-/// Resolves a screen-edge crossing across ANY arranged screens (`1 <-> 2 <-> 3 <-> 4`) using `desk_monitors`.
+/// Resolves a screen-edge crossing across ANY arranged screens (`1 <-> 2 <-> 3 <-> 4`),
+/// including multi-monitor extended desktops on Computer A or remote peers.
 fn resolve_graph_crossing(
     state: &DaemonIpcState,
     hub: &ServerHub,
     from_peer_id: &str,
+    from_monitor_id: MonitorId,
     edge: ScreenEdge,
     norm_q16: u16,
 ) -> Option<CrossingTarget> {
     let desk = state.desk_monitors();
-    let src = desk.iter().find(|m| m.peer_id_hex == from_peer_id)?;
+    let src = desk
+        .iter()
+        .find(|m| m.peer_id_hex == from_peer_id && m.monitor_id == from_monitor_id.0)
+        .or_else(|| desk.iter().find(|m| m.peer_id_hex == from_peer_id))?;
     let sw_dip = phys_to_dip(src.phys_width, src.scale_percent);
     let sh_dip = phys_to_dip(src.phys_height, src.scale_percent);
     let sx = src.desk_x_dip;
     let sy = src.desk_y_dip;
+
+    // If another monitor belonging to the SAME computer touches this edge (e.g. Computer A's
+    // Laptop <-> Extended External Monitor seam), let the OS move the cursor natively!
+    let has_same_host_neighbor = desk.iter().any(|cand| {
+        if cand.peer_id_hex != from_peer_id || cand.monitor_id == src.monitor_id {
+            return false;
+        }
+        let cw_dip = phys_to_dip(cand.phys_width, cand.scale_percent);
+        let ch_dip = phys_to_dip(cand.phys_height, cand.scale_percent);
+        match edge {
+            ScreenEdge::Right => (cand.desk_x_dip - (sx + sw_dip)).abs() <= 48,
+            ScreenEdge::Left => ((cand.desk_x_dip + cw_dip) - sx).abs() <= 48,
+            ScreenEdge::Bottom => (cand.desk_y_dip - (sy + sh_dip)).abs() <= 48,
+            ScreenEdge::Top => ((cand.desk_y_dip + ch_dip) - sy).abs() <= 48,
+        }
+    });
+    if has_same_host_neighbor {
+        return None;
+    }
 
     let peers_guard = hub.peers.read().ok()?;
     for cand in &desk {
@@ -1192,6 +1227,7 @@ fn resolve_graph_crossing(
 
         if cand.is_local {
             return Some(CrossingTarget::Local {
+                monitor_id: MonitorId(cand.monitor_id),
                 entry_x: ex.clamp(6, tw - 6),
                 entry_y: ey.clamp(6, th - 6),
             });

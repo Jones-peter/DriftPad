@@ -318,6 +318,66 @@ impl DaemonIpcState {
         }
     }
 
+    /// Synchronizes local `desk_monitors` entries with the OS's currently attached displays
+    /// (supporting extended external monitors plugged in or unplugged at any time).
+    pub fn sync_local_monitors(&self) {
+        let Ok(backend) = native_monitor_backend() else {
+            return;
+        };
+        let Ok(list) = backend.monitors() else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.config.write() {
+            let host_name = guard.machine_name.clone();
+            let remote_only: Vec<_> = guard
+                .desk_monitors
+                .iter()
+                .filter(|m| !m.is_local)
+                .cloned()
+                .collect();
+            let multi = list.len() > 1;
+            let mut updated_local = Vec::with_capacity(list.len());
+            for (idx, m) in list.into_iter().enumerate() {
+                let x_dip = if m.phys_x >= 0 {
+                    driftpad_core::phys_to_dip(m.phys_x as u32, m.scale_percent)
+                } else {
+                    -driftpad_core::phys_to_dip(m.phys_x.unsigned_abs(), m.scale_percent)
+                };
+                let y_dip = if m.phys_y >= 0 {
+                    driftpad_core::phys_to_dip(m.phys_y as u32, m.scale_percent)
+                } else {
+                    -driftpad_core::phys_to_dip(m.phys_y.unsigned_abs(), m.scale_percent)
+                };
+                let label = if multi {
+                    format!("{host_name} · Display {}", idx + 1)
+                } else {
+                    host_name.clone()
+                };
+                updated_local.push(crate::config::DeskMonitorEntry {
+                    key: format!("local:{}", m.id.0),
+                    peer_id_hex: "local".to_owned(),
+                    machine_name: label,
+                    monitor_id: m.id.0,
+                    phys_width: m.phys_width,
+                    phys_height: m.phys_height,
+                    scale_percent: m.scale_percent,
+                    desk_x_dip: x_dip,
+                    desk_y_dip: y_dip,
+                    is_local: true,
+                    online: true,
+                });
+            }
+            updated_local.extend(remote_only);
+            if guard.desk_monitors != updated_local {
+                guard.desk_monitors = updated_local;
+                let _ = guard.save_to_dir(&self.data_dir);
+            }
+        }
+    }
+
     /// Returns a snapshot of the current arranged desk monitors.
     #[must_use]
     pub fn desk_monitors(&self) -> Vec<crate::config::DeskMonitorEntry> {
@@ -425,6 +485,7 @@ impl DaemonIpcState {
                 }
             }
             DaemonCommand::GetUiSnapshot => {
+                self.sync_local_monitors();
                 let info = snapshot();
                 let mut cfg =
                     self.config.read().map(|c| c.clone()).unwrap_or_else(|_| {

@@ -170,27 +170,40 @@ impl DaemonPersistentConfig {
     pub fn default_with_detected_monitors() -> Self {
         let host_name = detect_machine_name();
         let mut desk_monitors = Vec::new();
-        let mut next_x_dip = 0i32;
 
         if let Ok(backend) = native_monitor_backend()
             && let Ok(list) = backend.monitors()
         {
-            for m in list {
-                let w_dip = phys_to_dip(m.phys_width, m.scale_percent);
+            let multi = list.len() > 1;
+            for (idx, m) in list.into_iter().enumerate() {
+                let x_dip = if m.phys_x >= 0 {
+                    phys_to_dip(m.phys_x as u32, m.scale_percent)
+                } else {
+                    -phys_to_dip(m.phys_x.unsigned_abs(), m.scale_percent)
+                };
+                let y_dip = if m.phys_y >= 0 {
+                    phys_to_dip(m.phys_y as u32, m.scale_percent)
+                } else {
+                    -phys_to_dip(m.phys_y.unsigned_abs(), m.scale_percent)
+                };
+                let label = if multi {
+                    format!("{host_name} · Display {}", idx + 1)
+                } else {
+                    host_name.clone()
+                };
                 desk_monitors.push(DeskMonitorEntry {
                     key: format!("local:{}", m.id.0),
                     peer_id_hex: "local".to_owned(),
-                    machine_name: host_name.clone(),
+                    machine_name: label,
                     monitor_id: m.id.0,
                     phys_width: m.phys_width,
                     phys_height: m.phys_height,
                     scale_percent: m.scale_percent,
-                    desk_x_dip: next_x_dip,
-                    desk_y_dip: 0,
+                    desk_x_dip: x_dip,
+                    desk_y_dip: y_dip,
                     is_local: true,
                     online: true,
                 });
-                next_x_dip = next_x_dip.saturating_add(w_dip);
             }
         }
 

@@ -1,40 +1,45 @@
 ---
-title: Firewall & Documented Ports
-description: Required local network ports and copy-paste firewall rules for Windows, macOS, and Linux.
+title: Firewall & Ports
+description: Local network ports used by Driftpad for encrypted QUIC transport and zero-config LAN discovery.
 ---
 
-Driftpad communicates exclusively over your local network.
+Driftpad communicates **strictly over your local network (LAN)**. No cloud relay, no inbound internet port forwarding, and no telemetry ports are ever opened.
+
+## Required Local Network Ports
 
 | Port | Protocol | Purpose | Required? |
-| --- | --- | --- | --- |
-| `24800` (configurable) | **UDP** | QUIC TLS 1.3 mTLS peer link (input, clipboard, file transfers) | **Yes** |
-| `5353` | **UDP** (multicast `224.0.0.251` / `ff02::fb`) | Optional mDNS LAN discovery (`_driftpad._udp.local.`) | Optional (manual IP:port works without it) |
+|---|---|---|---|
+| **24800** | UDP | Encrypted QUIC (TLS 1.3 mTLS) for mouse, keyboard, clipboard, and file transfers | **Yes** |
+| **24801** | UDP | Lightweight LAN broadcast discovery beacon (fallback when mDNS is blocked) | Recommended |
+| **5353** | UDP | Standard mDNS (`_driftpad._udp.local.`) peer discovery | Optional |
 
-## Windows Firewall (PowerShell, Administrator)
+## Automatic Windows Firewall Setup
 
-If pairing times out with `QUIC pairing handshake failed: timed out`, allow inbound UDP `24800` on your Private/Domain network profile:
+The official Windows NSIS installer (`Driftpad_*_x64-setup.exe`) automatically registers an inbound Windows Firewall rule (`Driftpad LAN (UDP 24800-24801)`) scoped strictly to **Private and Domain** networks during installation, and removes it cleanly on uninstall.
+
+### Manual Windows PowerShell Rule (Portable `.exe` or Custom Port)
 
 ```powershell
 New-NetFirewallRule `
-  -DisplayName "Driftpad QUIC (UDP 24800)" `
+  -DisplayName "Driftpad LAN (UDP 24800-24801)" `
   -Direction Inbound `
+  -Action Allow `
   -Protocol UDP `
-  -LocalPort 24800 `
-  -Profile Private,Domain `
-  -Action Allow
+  -LocalPort 24800-24801 `
+  -Profile Private,Domain
 ```
 
 ## Linux (`ufw` / `firewalld`)
 
 ```bash
-# Ubuntu / Debian (ufw)
-sudo ufw allow 24800/udp comment "Driftpad QUIC"
+# UFW (Ubuntu / Debian)
+sudo ufw allow 24800:24801/udp comment "Driftpad LAN"
 
-# Fedora / RHEL (firewalld)
-sudo firewall-cmd --permanent --add-port=24800/udp
+# firewalld (Fedora / RHEL)
+sudo firewall-cmd --add-port=24800-24801/udp --permanent
 sudo firewall-cmd --reload
 ```
 
-## macOS
+## Manual IP Fallback (When Broadcast / mDNS Is Blocked)
 
-Allow **Driftpad** under **System Settings -> Network -> Firewall -> Options** when the Application Firewall is enabled.
+On segmented corporate VLANs where both mDNS and UDP broadcast are blocked, expand **Manual IP fallback** on the **Home** tab and enter the remote computer's LAN `IP:24800` shown in its bottom status bar alongside its 9-digit Connection Number. Once paired, Driftpad caches the address for instant future reconnects.

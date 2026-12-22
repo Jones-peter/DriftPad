@@ -1,19 +1,34 @@
 ---
 title: Troubleshooting
-description: Diagnose pairing timeouts, firewall rules, display server permissions, and stuck keys.
+description: Practical solutions for common LAN discovery, firewall, extended display, touchpad, and Windows UAC issues.
 ---
 
-## `QUIC pairing handshake failed: timed out`
+## Computers Don't Appear Under "Detected on your local network"
 
-1. Confirm Driftpad is open on **both** computers and check the bottom status bar on the host computer — it should show a green **QUIC Listening** indicator and its real LAN IP (for example `192.168.1.15:24800`).
-2. Confirm both computers are on the same local subnet (not isolated by guest Wi-Fi client isolation).
-3. Allow **UDP port `24800`** in Windows Firewall / macOS Firewall / Linux `ufw` (see [Firewall & Ports](../firewall/)).
-4. Click **Generate 6-digit code** again if more than 60 seconds elapsed.
+1. Confirm both computers are on the **same local subnet** (not Guest Wi-Fi with AP client isolation enabled).
+2. Confirm Windows Firewall allows **UDP 24800–24801** on Private/Domain profiles (see [Firewall & Ports](../firewall/)).
+3. If your corporate Wi-Fi blocks multicast and broadcast, expand **Manual IP fallback** on the **Home** tab and enter the remote computer's `IP:24800` shown in its bottom status bar.
 
-## Cursor Stuck or Won't Return Local
+## Cursor Won't Cross Onto Computer B (Extended External Monitor Setup)
 
-Press **`Ctrl+Alt+Shift+Esc`** on the server keyboard. This local panic hotkey requires no network and immediately releases every held modifier key and mouse button.
+- Open the **Desk** tab on Computer A and confirm that **Computer B** is snapped directly against an **outer edge** of your extended display setup (a bright blue crossing seam line appears along touching edges).
+- Moving between two local monitors on Computer A is handled natively by Windows; only outer edges touching a remote computer trigger a QUIC crossing. See [Extended & Multi-Monitor Desks](../multi-monitor/).
 
-## Diagnostics Export (Zero Private Data)
+## Cursor or Keyboard Stops Working Inside Task Manager / Admin Windows (Windows UAC)
 
-Run `driftpad doctor` in a terminal, or open **Settings -> Diagnostics -> Export diagnostics (no private data)** inside the app. The exported JSON contains only OS capabilities, layout geometry, and non-sensitive settings — never keys, clipboard contents, or file contents.
+Windows User Interface Privilege Isolation (UIPI) prevents a non-elevated process from injecting mouse or keyboard events into elevated Administrator windows (such as Task Manager, Device Manager, or Admin PowerShell).
+- **Workaround**: Launch Driftpad as Administrator on the target PC when you need to control elevated windows, or deploy the Windows Service (`driftpadd`) in managed environments.
+
+## Reconnecting After Revoking a Device
+
+Revoking a device immediately severs the active QUIC link on both machines and marks the key revoked. To reconnect later, simply click **Connect** on the revoked device card on the **Home** tab (or enter its 9-digit Connection Number again) to run a fresh SPAKE2 key exchange.
+
+## Emergency Local Control Recovery
+
+If a network drops mid-session or you ever want control back immediately:
+- Press **`Ctrl+Alt+Shift+Esc`** on Computer A (processed locally in the OS hook before the network).
+- All held keys and mouse buttons are released immediately on both machines.
+
+## Exporting Diagnostics for Bug Reports
+
+Open **Settings → Diagnostics** and click **Export diagnostics**. The JSON bundle includes OS display topology, capabilities, and settings with **zero** keystrokes, clipboard data, or file contents.
