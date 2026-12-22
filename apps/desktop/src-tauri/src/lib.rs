@@ -185,6 +185,12 @@ async fn connect_by_connection_number(
         .and_then(|g| g.get(&digits).cloned())
     {
         peer.lan_address
+    } else if let Some(cached) = bridge
+        .embedded_state
+        .trust_store()
+        .last_lan_address_by_digits(&digits)
+    {
+        cached
     } else {
         return Ok(IpcResponse::Error {
             message: format!(
@@ -251,6 +257,9 @@ async fn connect_by_connection_number(
             }
         },
     };
+
+    trust.update_last_lan_address(&peer_id_hex, &resolved_addr_str);
+    let _ = trust.save_to_dir(data_dir);
 
     let session_identity =
         DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
@@ -393,6 +402,22 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn download_and_install_update(
+    installer_url: String,
+    sha256sums_url: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        driftpad_platform::download_verified_update_and_launch(
+            &installer_url,
+            sha256sums_url.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("update task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn revoke_paired_peer(
     bridge: State<'_, DesktopBridgeState>,
     peer_id_hex: String,
@@ -460,6 +485,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 )
             {
                 session_bridge::close_all_identify_overlays(window.app_handle());
+                window.app_handle().exit(0);
             }
         })
         .setup(move |app| {
@@ -623,6 +649,7 @@ pub fn run() -> Result<(), tauri::Error> {
             pick_files_for_transfer,
             open_downloads_folder,
             open_external_url,
+            download_and_install_update,
             list_live_peer_metrics,
             set_transfers_paused,
             trigger_panic_release,

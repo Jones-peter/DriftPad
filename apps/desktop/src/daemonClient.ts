@@ -266,7 +266,22 @@ export interface UpdateCheckResult {
   publishedAt: string;
   releaseUrl: string;
   installerUrl: string | null;
+  sha256SumsUrl: string | null;
   hasUpdate: boolean;
+}
+
+export async function downloadAndInstallUpdate(
+  installerUrl: string,
+  sha256SumsUrl: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    await openExternalUrl(installerUrl);
+    return "Opened installer download in browser.";
+  }
+  return invoke<string>("download_and_install_update", {
+    installerUrl,
+    sha256sumsUrl: sha256SumsUrl,
+  });
 }
 
 export function compareSemver(a: string, b: string): number {
@@ -312,6 +327,7 @@ export async function checkForGithubUpdate(currentVersion: string): Promise<Upda
   const tag = latest.tag_name ?? `v${currentVersion}`;
   const assets = latest.assets ?? [];
   const winSetup = assets.find((a) => (a.name ?? "").toLowerCase().endsWith("-setup.exe"));
+  const shaSums = assets.find((a) => (a.name ?? "").toUpperCase() === "SHA256SUMS.TXT");
   const isSemverTag = /^v?\d+\.\d+\.\d+$/.test(tag);
   const hasUpdate = isSemverTag
     ? compareSemver(tag, currentVersion) > 0
@@ -323,6 +339,7 @@ export async function checkForGithubUpdate(currentVersion: string): Promise<Upda
     publishedAt: latest.published_at ?? "",
     releaseUrl: latest.html_url ?? "https://github.com/Jones-peter/DriftPad/releases",
     installerUrl: winSetup?.browser_download_url ?? null,
+    sha256SumsUrl: shaSums?.browser_download_url ?? null,
     hasUpdate,
   };
 }

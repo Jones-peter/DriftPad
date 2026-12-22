@@ -16,12 +16,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use driftpad_core::phys_to_dip;
 use driftpad_daemon::DaemonIpcState;
 use driftpad_net::{
-    DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerInboundEvent, QuicEndpoint,
-    TrustStore,
+    DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerDataEvent, PeerHotEvent,
+    QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{
     ClipboardBackend, NativeClipboardBackend, RawInputEvent, hash_clipboard_payload,
     native_cursor_position, native_input_capture, native_input_injection, native_monitor_backend,
+    register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, MonitorId, MonitorSpec, MotionDatagram,
@@ -31,7 +32,7 @@ use driftpad_transfer::{
     TransferPacer, TransferPolicy, plan_outgoing_path, receive_file_stream, send_file_stream,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 const HID_LCTRL: u16 = 0xE0;
@@ -42,7 +43,7 @@ const HID_RSHIFT: u16 = 0xE5;
 const HID_RALT: u16 = 0xE6;
 const HID_ESC: u16 = 0x29;
 const CORNER_DEAD_ZONE_PX: i32 = 12;
-const SILENCE_FAILSAFE_MS: u64 = 1_000;
+const SILENCE_FAILSAFE_MS: u64 = 3_500;
 
 /// Live file transfer progress event emitted to the Transfers UI (`driftpad://transfer-progress`).
 #[derive(Debug, Clone, Serialize)]
@@ -94,109 +95,22 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-static IDENTIFY_OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
-
 /// Destroys any active desktop `Identify` overlay windows immediately.
-pub(crate) fn close_all_identify_overlays(app: &AppHandle) {
-    for (label, win) in app.webview_windows() {
-        if label.starts_with("identify-overlay") {
-            let _ = win.destroy();
-        }
-    }
+pub(crate) fn close_all_identify_overlays(_app: &AppHandle) {
+    driftpad_platform::close_native_identify_overlay();
 }
 
 /// Displays a desktop-wide, frameless, always-on-top, non-focus-stealing bottom-right square
-/// `Identify` overlay window (works even if Driftpad is minimized to the tray).
+/// `Identify` HUD overlay (native OS window, renders in < 1 ms, auto-closes after 3 s).
 pub(crate) fn show_desktop_identify_overlay(
-    app: &AppHandle,
+    _app: &AppHandle,
     screen_number: u8,
     machine_name: &str,
 ) {
-    let my_gen = IDENTIFY_OVERLAY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    close_all_identify_overlays(app);
-
-    let safe_name: String = machine_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == ' ')
-        .take(22)
-        .collect();
-    let display_name = if safe_name.trim().is_empty() {
-        "Driftpad".to_owned()
-    } else {
-        safe_name
-    };
-    let label = format!("identify-overlay-{my_gen}");
-
-    let mut pos_x = 1200.0_f64;
-    let mut pos_y = 700.0_f64;
-    if let Ok(Some(mon)) = app.primary_monitor() {
-        let sf = mon.scale_factor().max(1.0);
-        let w = f64::from(mon.size().width) / sf;
-        let h = f64::from(mon.size().height) / sf;
-        pos_x = (w - 156.0).max(20.0);
-        pos_y = (h - 196.0).max(20.0);
-    }
-
-    let safe_json_name =
-        serde_json::to_string(&display_name).unwrap_or_else(|_| "\"Driftpad\"".to_owned());
-    let init_script = format!(
-        "(function(){{\
-          var render=function(){{\
-            var d=document.documentElement;\
-            if(!d)return;\
-            d.innerHTML='<head><meta charset=\"utf-8\"><style>\
-              *{{box-sizing:border-box;margin:0;padding:0}}\
-              html,body{{width:100%;height:100%;overflow:hidden;background:#1c1c1e;color:#ffffff;\
-              font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;user-select:none}}\
-              .box{{width:100vw;height:100vh;border:3px solid #007aff;border-radius:10px;\
-              display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;\
-              background:#1c1c1e}}\
-              .num{{font-size:56px;font-weight:700;line-height:1;letter-spacing:-0.02em;\
-              font-variant-numeric:tabular-nums}}\
-              .lbl{{font-size:11px;font-weight:600;color:#d1d1d6;max-width:108px;\
-              overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
-            </style></head><body><div class=\"box\"><div class=\"num\">{screen_number}</div>\
-            <div class=\"lbl\">'+{safe_json_name}+'</div></div></body>';\
-          }};\
-          if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',render);}}\
-          else{{render();}}\
-        }})();"
-    );
-
-    if let Ok(win) = WebviewWindowBuilder::new(
-        app,
-        &label,
-        WebviewUrl::App(
-            format!(
-                "?identify={screen_number}&name={}",
-                display_name.replace(' ', "%20")
-            )
-            .into(),
-        ),
-    )
-    .title("Driftpad Identify")
-    .inner_size(128.0, 128.0)
-    .position(pos_x, pos_y)
-    .background_color(tauri::window::Color(28, 28, 30, 255))
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .focused(false)
-    .initialization_script(&init_script)
-    .build()
-    {
-        let app_clone = app.clone();
-        let label_clone = label.clone();
-        let _ = win.show();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(3200)).await;
-            if let Some(w) = app_clone.get_webview_window(&label_clone) {
-                let _ = w.destroy();
-            }
-        });
-    }
+    driftpad_platform::show_native_identify_overlay(screen_number, machine_name, 3_000);
 }
+
+type CursorStateMap = Arc<RwLock<BTreeMap<String, (MonitorId, i32, i32)>>>;
 
 /// Shared multi-peer Server Hub coordinating one OS input capture hook, 1<->2<->3<->4 graph routing,
 /// auto-reconnect supervisors, silence watchdog, mesh clipboard sync, Identify, and RTT-paced file transfers.
@@ -204,6 +118,7 @@ pub(crate) fn show_desktop_identify_overlay(
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
     inbound_clients: Arc<RwLock<BTreeMap<String, mpsc::UnboundedSender<()>>>>,
+    last_cursor_state: CursorStateMap,
     capture_started: Arc<AtomicBool>,
     clipboard_started: Arc<AtomicBool>,
     clipboard_backend: Arc<Mutex<Option<NativeClipboardBackend>>>,
@@ -221,6 +136,7 @@ impl ServerHub {
         Self {
             peers: Arc::new(RwLock::new(BTreeMap::new())),
             inbound_clients: Arc::new(RwLock::new(BTreeMap::new())),
+            last_cursor_state: Arc::new(RwLock::new(BTreeMap::new())),
             capture_started: Arc::new(AtomicBool::new(false)),
             clipboard_started: Arc::new(AtomicBool::new(false)),
             clipboard_backend: Arc::new(Mutex::new(NativeClipboardBackend::new().ok())),
@@ -409,6 +325,11 @@ impl ServerHub {
                 hub.capture_started.store(false, Ordering::Release);
                 return;
             };
+            let input_notify = Arc::new(tokio::sync::Notify::new());
+            {
+                let n = Arc::clone(&input_notify);
+                register_input_wake(Arc::new(move || n.notify_one()));
+            }
             let local_monitors = local_monitors_or_fallback();
             let local_primary = local_monitors[0];
 
@@ -460,210 +381,23 @@ impl ServerHub {
                     }
                 }
 
-                // Adaptive tick: 1 ms when controlling remote for crisp 1000 Hz coalescing, 6 ms when idle local.
-                let tick_ms = if active_remote_peer.is_some() { 1 } else { 6 };
-
+                // Event-driven wake: input_notify fires within microseconds of every hardware
+                // mouse move or key press (eliminating Windows 15.6 ms timer-polling jitter).
+                let mut process_inputs = false;
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {
-                        // Coalesce all queued mouse/scroll deltas from HOOK_RING into ONE datagram per cycle!
-                        let mut batch_dx: i32 = 0;
-                        let mut batch_dy: i32 = 0;
-                        let mut batch_sx: i32 = 0;
-                        let mut batch_sy: i32 = 0;
-
-                        while let Ok(Some(ev)) = capture.poll_event() {
-                            match ev {
-                                RawInputEvent::SessionDeactivated => {
-                                    if let Some(pid) = active_remote_peer.take() {
-                                        let _ = capture.set_suppression(false);
-                                        if let Ok(guard) = hub.peers.read()
-                                            && let Some(p) = guard.get(&pid)
-                                        {
-                                            let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
-                                        }
-                                    }
-                                }
-                                RawInputEvent::Key { usage, pressed } => {
-                                    match usage.0 {
-                                        HID_LCTRL | HID_RCTRL => ctrl_down = pressed,
-                                        HID_LALT | HID_RALT => alt_down = pressed,
-                                        HID_LSHIFT | HID_RSHIFT => shift_down = pressed,
-                                        HID_ESC if pressed && ctrl_down && alt_down && shift_down => {
-                                            if let Some(pid) = active_remote_peer.take() {
-                                                let _ = capture.set_suppression(false);
-                                                if let Ok(guard) = hub.peers.read()
-                                                    && let Some(p) = guard.get(&pid)
-                                                {
-                                                    let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                        _ => {}
-                                    }
-                                    if let Some(ref pid) = active_remote_peer
-                                        && let Ok(guard) = hub.peers.read()
-                                        && let Some(p) = guard.get(pid)
-                                    {
-                                        let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::KeyEvent { usage, pressed }));
-                                    }
-                                }
-                                RawInputEvent::MouseButton { button, pressed } => {
-                                    if let Some(ref pid) = active_remote_peer
-                                        && let Ok(guard) = hub.peers.read()
-                                        && let Some(p) = guard.get(pid)
-                                    {
-                                        let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::MouseButtonEvent {
-                                            button,
-                                            pressed,
-                                            monitor_id: active_remote_mon,
-                                            abs_x_px: 0,
-                                            abs_y_px: 0,
-                                        }));
-                                    }
-                                }
-                                RawInputEvent::MouseWheel { dx, dy } => {
-                                    batch_sx = batch_sx.saturating_add(dx);
-                                    batch_sy = batch_sy.saturating_add(dy);
-                                }
-                                RawInputEvent::MouseMoveDelta { dx, dy } => {
-                                    batch_dx = batch_dx.saturating_add(dx);
-                                    batch_dy = batch_dy.saturating_add(dy);
-                                }
-                            }
-                        }
-
-                        if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
-                            && let Some(ref pid) = active_remote_peer
-                        {
-                            let sent = hub
-                                .peers
-                                .read()
-                                .ok()
-                                .and_then(|g| {
-                                    g.get(pid).map(|p| {
-                                        motion_seq = motion_seq.wrapping_add(1);
-                                        acc_x = acc_x.saturating_add(i64::from(batch_dx));
-                                        acc_y = acc_y.saturating_add(i64::from(batch_dy));
-                                        acc_sx = acc_sx.wrapping_add(batch_sx);
-                                        acc_sy = acc_sy.wrapping_add(batch_sy);
-                                        p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                            version: ProtocolVersion::current(),
-                                            seq: motion_seq,
-                                            acc_x,
-                                            acc_y,
-                                            acc_scroll_x: acc_sx,
-                                            acc_scroll_y: acc_sy,
-                                        }))
-                                        .is_ok()
-                                    })
-                                })
-                                .unwrap_or(false);
-                            if !sent {
-                                active_remote_peer = None;
-                                let _ = capture.set_suppression(false);
-                            }
-                        }
-
-                        if active_remote_peer.is_none()
-                            && let Some((mon_id, cx, cy)) = native_cursor_position()
-                        {
-                            let cur_mon = local_monitors
-                                .iter()
-                                .find(|m| m.id == mon_id)
-                                .copied()
-                                .unwrap_or(local_primary);
-                            let local_w = (cur_mon.phys_width as i32).max(1);
-                            let local_h = (cur_mon.phys_height as i32).max(1);
-                            let moved_right = batch_dx > 0 || prev_local_cx.is_some_and(|p| cx > p);
-                            let moved_left = batch_dx < 0 || prev_local_cx.is_some_and(|p| cx < p);
-                            let moved_up = batch_dy < 0 || prev_local_cy.is_some_and(|p| cy < p);
-                            let moved_down = batch_dy > 0 || prev_local_cy.is_some_and(|p| cy > p);
-                            prev_local_cx = Some(cx);
-                            prev_local_cy = Some(cy);
-
-                            let pushed_edge = if cx >= local_w - 2
-                                && moved_right
-                                && cy > CORNER_DEAD_ZONE_PX
-                                && cy < local_h - CORNER_DEAD_ZONE_PX
-                            {
-                                Some((
-                                    ScreenEdge::Right,
-                                    ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
-                                ))
-                            } else if cx <= 1
-                                && moved_left
-                                && cy > CORNER_DEAD_ZONE_PX
-                                && cy < local_h - CORNER_DEAD_ZONE_PX
-                            {
-                                Some((
-                                    ScreenEdge::Left,
-                                    ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
-                                ))
-                            } else if cy <= 1
-                                && moved_up
-                                && cx > CORNER_DEAD_ZONE_PX
-                                && cx < local_w - CORNER_DEAD_ZONE_PX
-                            {
-                                Some((
-                                    ScreenEdge::Top,
-                                    ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
-                                ))
-                            } else if cy >= local_h - 2
-                                && moved_down
-                                && cx > CORNER_DEAD_ZONE_PX
-                                && cx < local_w - CORNER_DEAD_ZONE_PX
-                            {
-                                Some((
-                                    ScreenEdge::Bottom,
-                                    ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
-                                ))
-                            } else {
-                                None
-                            };
-
-                            if let Some((edge, norm_q16)) = pushed_edge
-                                && let Some(CrossingTarget::Remote {
-                                    peer_id,
-                                    monitor_id,
-                                    entry_x,
-                                    entry_y,
-                                }) = resolve_graph_crossing(&state, &hub, "local", edge, norm_q16)
-                            {
-                                active_remote_peer = Some(peer_id.clone());
-                                active_remote_mon = monitor_id;
-                                entry_seq = entry_seq.saturating_add(1);
-                                let _ = capture.set_suppression(true);
-                                if let Ok(guard) = hub.peers.read()
-                                    && let Some(p) = guard.get(&peer_id)
-                                {
-                                    motion_seq = motion_seq.wrapping_add(1);
-                                    let _ = p.tx.send(PeerOutbound::Control(
-                                        FastControlMsg::EnterScreen {
-                                            entry_seq,
-                                            monitor_id,
-                                            abs_x_px: entry_x,
-                                            abs_y_px: entry_y,
-                                            held_modifiers: 0,
-                                        },
-                                    ));
-                                    let _ = p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                        version: ProtocolVersion::current(),
-                                        seq: motion_seq,
-                                        acc_x,
-                                        acc_y,
-                                        acc_scroll_x: acc_sx,
-                                        acc_scroll_y: acc_sy,
-                                    }));
-                                }
-                            }
-                        }
+                    () = input_notify.notified() => {
+                        process_inputs = true;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        process_inputs = true;
                     }
                     Some((from_pid, hit_edge, norm_pos_q16)) = edge_rx.recv() => {
                         if active_remote_peer.as_deref() == Some(from_pid.as_str()) {
                             match resolve_graph_crossing(&state, &hub, &from_pid, hit_edge, norm_pos_q16) {
                                 Some(CrossingTarget::Remote { peer_id: next_pid, monitor_id, entry_x, entry_y }) => {
-                                    // Direct peer-to-peer chaining: Screen 2 -> Screen 3!
+                                    if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                        cs.insert(next_pid.clone(), (monitor_id, entry_x, entry_y));
+                                    }
                                     if let Ok(guard) = hub.peers.read() {
                                         if let Some(old_p) = guard.get(&from_pid) {
                                             let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
@@ -693,12 +427,221 @@ impl ServerHub {
                                 }
                                 Some(CrossingTarget::Local { entry_x, entry_y }) => {
                                     active_remote_peer = None;
+                                    if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                        cs.insert("local".to_owned(), (local_primary.id, entry_x, entry_y));
+                                    }
                                     let _ = capture.set_suppression(false);
                                     let _ = capture.warp_local_cursor(local_primary.id, entry_x, entry_y);
                                 }
-                                None => {
-                                    // Outer edge with no neighbor: keep remote active without trapping
+                                None => {}
+                            }
+                        }
+                    }
+                }
+
+                if process_inputs {
+                    let mut batch_dx: i32 = 0;
+                    let mut batch_dy: i32 = 0;
+                    let mut batch_sx: i32 = 0;
+                    let mut batch_sy: i32 = 0;
+
+                    while let Ok(Some(ev)) = capture.poll_event() {
+                        match ev {
+                            RawInputEvent::SessionDeactivated => {
+                                if let Some(pid) = active_remote_peer.take() {
+                                    let _ = capture.set_suppression(false);
+                                    if let Ok(guard) = hub.peers.read()
+                                        && let Some(p) = guard.get(&pid)
+                                    {
+                                        let _ = p.tx.send(PeerOutbound::Control(
+                                            FastControlMsg::ReleaseAll,
+                                        ));
+                                    }
                                 }
+                            }
+                            RawInputEvent::Key { usage, pressed } => {
+                                match usage.0 {
+                                    HID_LCTRL | HID_RCTRL => ctrl_down = pressed,
+                                    HID_LALT | HID_RALT => alt_down = pressed,
+                                    HID_LSHIFT | HID_RSHIFT => shift_down = pressed,
+                                    HID_ESC if pressed && ctrl_down && alt_down && shift_down => {
+                                        if let Some(pid) = active_remote_peer.take() {
+                                            let _ = capture.set_suppression(false);
+                                            if let Ok(guard) = hub.peers.read()
+                                                && let Some(p) = guard.get(&pid)
+                                            {
+                                                let _ = p.tx.send(PeerOutbound::Control(
+                                                    FastControlMsg::ReleaseAll,
+                                                ));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(ref pid) = active_remote_peer
+                                    && let Ok(guard) = hub.peers.read()
+                                    && let Some(p) = guard.get(pid)
+                                {
+                                    let _ = p.tx.send(PeerOutbound::Control(
+                                        FastControlMsg::KeyEvent { usage, pressed },
+                                    ));
+                                }
+                            }
+                            RawInputEvent::MouseButton { button, pressed } => {
+                                if let Some(ref pid) = active_remote_peer
+                                    && let Ok(guard) = hub.peers.read()
+                                    && let Some(p) = guard.get(pid)
+                                {
+                                    let _ = p.tx.send(PeerOutbound::Control(
+                                        FastControlMsg::MouseButtonEvent {
+                                            button,
+                                            pressed,
+                                            monitor_id: active_remote_mon,
+                                            abs_x_px: 0,
+                                            abs_y_px: 0,
+                                        },
+                                    ));
+                                }
+                            }
+                            RawInputEvent::MouseWheel { dx, dy } => {
+                                batch_sx = batch_sx.saturating_add(dx);
+                                batch_sy = batch_sy.saturating_add(dy);
+                            }
+                            RawInputEvent::MouseMoveDelta { dx, dy } => {
+                                batch_dx = batch_dx.saturating_add(dx);
+                                batch_dy = batch_dy.saturating_add(dy);
+                            }
+                        }
+                    }
+
+                    if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
+                        && let Some(ref pid) = active_remote_peer
+                    {
+                        let sent = hub
+                            .peers
+                            .read()
+                            .ok()
+                            .and_then(|g| {
+                                g.get(pid).map(|p| {
+                                    motion_seq = motion_seq.wrapping_add(1);
+                                    acc_x = acc_x.saturating_add(i64::from(batch_dx));
+                                    acc_y = acc_y.saturating_add(i64::from(batch_dy));
+                                    acc_sx = acc_sx.wrapping_add(batch_sx);
+                                    acc_sy = acc_sy.wrapping_add(batch_sy);
+                                    p.tx.send(PeerOutbound::Motion(MotionDatagram {
+                                        version: ProtocolVersion::current(),
+                                        seq: motion_seq,
+                                        acc_x,
+                                        acc_y,
+                                        acc_scroll_x: acc_sx,
+                                        acc_scroll_y: acc_sy,
+                                    }))
+                                    .is_ok()
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !sent {
+                            active_remote_peer = None;
+                            let _ = capture.set_suppression(false);
+                        }
+                    }
+
+                    if active_remote_peer.is_none()
+                        && let Some((mon_id, cx, cy)) = native_cursor_position()
+                    {
+                        if let Ok(mut cs) = hub.last_cursor_state.write() {
+                            cs.insert("local".to_owned(), (mon_id, cx, cy));
+                        }
+                        let cur_mon = local_monitors
+                            .iter()
+                            .find(|m| m.id == mon_id)
+                            .copied()
+                            .unwrap_or(local_primary);
+                        let local_w = (cur_mon.phys_width as i32).max(1);
+                        let local_h = (cur_mon.phys_height as i32).max(1);
+                        let moved_right = batch_dx > 0 || prev_local_cx.is_some_and(|p| cx > p);
+                        let moved_left = batch_dx < 0 || prev_local_cx.is_some_and(|p| cx < p);
+                        let moved_up = batch_dy < 0 || prev_local_cy.is_some_and(|p| cy < p);
+                        let moved_down = batch_dy > 0 || prev_local_cy.is_some_and(|p| cy > p);
+                        prev_local_cx = Some(cx);
+                        prev_local_cy = Some(cy);
+
+                        let pushed_edge = if cx >= local_w - 2
+                            && moved_right
+                            && cy > CORNER_DEAD_ZONE_PX
+                            && cy < local_h - CORNER_DEAD_ZONE_PX
+                        {
+                            Some((
+                                ScreenEdge::Right,
+                                ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
+                            ))
+                        } else if cx <= 1
+                            && moved_left
+                            && cy > CORNER_DEAD_ZONE_PX
+                            && cy < local_h - CORNER_DEAD_ZONE_PX
+                        {
+                            Some((
+                                ScreenEdge::Left,
+                                ((cy.clamp(0, local_h) as u64) * 65535 / (local_h as u64)) as u16,
+                            ))
+                        } else if cy <= 1
+                            && moved_up
+                            && cx > CORNER_DEAD_ZONE_PX
+                            && cx < local_w - CORNER_DEAD_ZONE_PX
+                        {
+                            Some((
+                                ScreenEdge::Top,
+                                ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
+                            ))
+                        } else if cy >= local_h - 2
+                            && moved_down
+                            && cx > CORNER_DEAD_ZONE_PX
+                            && cx < local_w - CORNER_DEAD_ZONE_PX
+                        {
+                            Some((
+                                ScreenEdge::Bottom,
+                                ((cx.clamp(0, local_w) as u64) * 65535 / (local_w as u64)) as u16,
+                            ))
+                        } else {
+                            None
+                        };
+
+                        if let Some((edge, norm_q16)) = pushed_edge
+                            && let Some(CrossingTarget::Remote {
+                                peer_id,
+                                monitor_id,
+                                entry_x,
+                                entry_y,
+                            }) = resolve_graph_crossing(&state, &hub, "local", edge, norm_q16)
+                        {
+                            active_remote_peer = Some(peer_id.clone());
+                            active_remote_mon = monitor_id;
+                            entry_seq = entry_seq.saturating_add(1);
+                            if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                cs.insert(peer_id.clone(), (monitor_id, entry_x, entry_y));
+                            }
+                            let _ = capture.set_suppression(true);
+                            if let Ok(guard) = hub.peers.read()
+                                && let Some(p) = guard.get(&peer_id)
+                            {
+                                motion_seq = motion_seq.wrapping_add(1);
+                                let _ =
+                                    p.tx.send(PeerOutbound::Control(FastControlMsg::EnterScreen {
+                                        entry_seq,
+                                        monitor_id,
+                                        abs_x_px: entry_x,
+                                        abs_y_px: entry_y,
+                                        held_modifiers: 0,
+                                    }));
+                                let _ = p.tx.send(PeerOutbound::Motion(MotionDatagram {
+                                    version: ProtocolVersion::current(),
+                                    seq: motion_seq,
+                                    acc_x,
+                                    acc_y,
+                                    acc_scroll_x: acc_sx,
+                                    acc_scroll_y: acc_sy,
+                                }));
                             }
                         }
                     }
@@ -873,6 +816,79 @@ impl ServerHub {
                     continue;
                 };
 
+                let data_chan = c.data_channel();
+                let data_task = {
+                    let dc = data_chan.clone();
+                    let hub_data = hub_bg.clone();
+                    let pid_data = pid_bg.clone();
+                    let app_data = app.clone();
+                    let from_lbl_base = remote_label.clone();
+                    tauri::async_runtime::spawn(async move {
+                        while let Ok(ev) = dc.accept_next_data().await {
+                            match ev {
+                                PeerDataEvent::Clipboard(payload) => {
+                                    let digest = hash_clipboard_payload(&payload);
+                                    if let Ok(mut prev) = hub_data.last_clipboard_hash.lock() {
+                                        *prev = Some(digest);
+                                    }
+                                    if let Ok(mut clip_guard) = hub_data.clipboard_backend.lock()
+                                        && let Some(clip) = clip_guard.as_mut()
+                                    {
+                                        let _ = clip.apply_remote(&payload);
+                                    }
+                                    hub_data.broadcast_clipboard(&payload, Some(&pid_data));
+                                }
+                                PeerDataEvent::FileStream(mut stream) => {
+                                    let dst = dirs::download_dir()
+                                        .unwrap_or_else(std::env::temp_dir)
+                                        .join("Driftpad");
+                                    let app_rx = app_data.clone();
+                                    let from_lbl = from_lbl_base.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let res = receive_file_stream(
+                                            &mut stream,
+                                            &dst,
+                                            &TransferPolicy::default(),
+                                            |rel, done, total| {
+                                                let _ = app_rx.emit(
+                                                    "driftpad://transfer-progress",
+                                                    TransferProgressPayload {
+                                                        id: format!("rx-{rel}"),
+                                                        file_name: rel.to_owned(),
+                                                        target: format!("From {from_lbl}"),
+                                                        bytes_done: done,
+                                                        total_bytes: total,
+                                                        status: "transferring".to_owned(),
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .await;
+                                        if let Ok((final_path, _)) = res {
+                                            let name = final_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("file")
+                                                .to_owned();
+                                            let _ = app_rx.emit(
+                                                "driftpad://transfer-progress",
+                                                TransferProgressPayload {
+                                                    id: format!("rx-{name}"),
+                                                    file_name: name,
+                                                    target: format!("From {from_lbl}"),
+                                                    bytes_done: 1,
+                                                    total_bytes: 1,
+                                                    status: "verified".to_owned(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    })
+                };
+
                 let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
                 heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut shutdown_requested = false;
@@ -896,53 +912,107 @@ impl ServerHub {
                                     }
                                 }
                                 PeerOutbound::Clipboard(payload) => {
-                                    let _ = c.send_clipboard(&payload).await;
+                                    let dc = data_chan.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = dc.send_clipboard(&payload).await;
+                                    });
                                 }
                                 PeerOutbound::SendFiles(paths) => {
-                                    for path in paths {
-                                        if let Ok(plans) = plan_outgoing_path(&path).await {
-                                            for (src_file, offer) in plans {
-                                                let tid = offer.transfer_id_hex.clone();
-                                                let fname = offer.relative_path.clone();
-                                                let total = offer.total_bytes;
-                                                let app_ev = app.clone();
-                                                let target_lbl = remote_label.clone();
-                                                if let Ok(mut stream) = c.open_file_stream().await {
-                                                    let res = send_file_stream(
-                                                        &mut stream,
-                                                        &src_file,
-                                                        &offer,
-                                                        &hub_bg.pacer,
-                                                        |sent| {
-                                                            let _ = app_ev.emit(
-                                                                "driftpad://transfer-progress",
-                                                                TransferProgressPayload {
-                                                                    id: tid.clone(),
-                                                                    file_name: fname.clone(),
-                                                                    target: target_lbl.clone(),
-                                                                    bytes_done: sent,
-                                                                    total_bytes: total,
-                                                                    status: "transferring".to_owned(),
-                                                                },
-                                                            );
-                                                        },
-                                                    ).await;
-                                                    let final_status = if res.is_ok() { "verified" } else { "failed" };
+                                    let dc = data_chan.clone();
+                                    let pacer = Arc::clone(&hub_bg.pacer);
+                                    let app_ev = app.clone();
+                                    let target_lbl = remote_label.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        for path in paths {
+                                            match plan_outgoing_path(&path).await {
+                                                Ok(plans) => {
+                                                    for (src_file, offer) in plans {
+                                                        let tid = offer.transfer_id_hex.clone();
+                                                        let fname = offer.relative_path.clone();
+                                                        let total = offer.total_bytes;
+                                                        let _ = app_ev.emit(
+                                                            "driftpad://transfer-progress",
+                                                            TransferProgressPayload {
+                                                                id: tid.clone(),
+                                                                file_name: fname.clone(),
+                                                                target: target_lbl.clone(),
+                                                                bytes_done: 0,
+                                                                total_bytes: total,
+                                                                status: "transferring".to_owned(),
+                                                            },
+                                                        );
+                                                        match dc.open_file_stream().await {
+                                                            Ok(mut stream) => {
+                                                                let res = send_file_stream(
+                                                                    &mut stream,
+                                                                    &src_file,
+                                                                    &offer,
+                                                                    &pacer,
+                                                                    |sent| {
+                                                                        let _ = app_ev.emit(
+                                                                            "driftpad://transfer-progress",
+                                                                            TransferProgressPayload {
+                                                                                id: tid.clone(),
+                                                                                file_name: fname.clone(),
+                                                                                target: target_lbl.clone(),
+                                                                                bytes_done: sent,
+                                                                                total_bytes: total,
+                                                                                status: "transferring".to_owned(),
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .await;
+                                                                let final_status = if res.is_ok() { "verified" } else { "failed" };
+                                                                let _ = app_ev.emit(
+                                                                    "driftpad://transfer-progress",
+                                                                    TransferProgressPayload {
+                                                                        id: tid,
+                                                                        file_name: fname,
+                                                                        target: target_lbl.clone(),
+                                                                        bytes_done: if res.is_ok() { total } else { 0 },
+                                                                        total_bytes: total,
+                                                                        status: final_status.to_owned(),
+                                                                    },
+                                                                );
+                                                            }
+                                                            Err(_) => {
+                                                                let _ = app_ev.emit(
+                                                                    "driftpad://transfer-progress",
+                                                                    TransferProgressPayload {
+                                                                        id: tid,
+                                                                        file_name: fname,
+                                                                        target: target_lbl.clone(),
+                                                                        bytes_done: 0,
+                                                                        total_bytes: total,
+                                                                        status: "failed".to_owned(),
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    let fname = path
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("file")
+                                                        .to_owned();
                                                     let _ = app_ev.emit(
                                                         "driftpad://transfer-progress",
                                                         TransferProgressPayload {
-                                                            id: tid,
+                                                            id: format!("err-{fname}"),
                                                             file_name: fname,
-                                                            target: target_lbl,
-                                                            bytes_done: if res.is_ok() { total } else { 0 },
-                                                            total_bytes: total,
-                                                            status: final_status.to_owned(),
+                                                            target: target_lbl.clone(),
+                                                            bytes_done: 0,
+                                                            total_bytes: 0,
+                                                            status: "failed".to_owned(),
                                                         },
                                                     );
                                                 }
                                             }
                                         }
-                                    }
+                                    });
                                 }
                                 PeerOutbound::Shutdown => {
                                     shutdown_requested = true;
@@ -950,12 +1020,12 @@ impl ServerHub {
                                 }
                             }
                         }
-                        inbound = c.recv_next_input() => {
+                        inbound = c.recv_next_hot_input() => {
                             match inbound {
-                                Ok(PeerInboundEvent::Control(ControlFrame::EdgeHit { edge, norm_pos_q16, .. })) => {
+                                Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { edge, norm_pos_q16, .. })) => {
                                     let _ = edge_tx.send((pid_bg.clone(), edge, norm_pos_q16));
                                 }
-                                Ok(PeerInboundEvent::Control(ControlFrame::Heartbeat { echo_ms, .. })) => {
+                                Ok(PeerHotEvent::Control(ControlFrame::Heartbeat { echo_ms, .. })) => {
                                     let now = now_unix_ms();
                                     last_hb_ms.store(now, Ordering::Release);
                                     if echo_ms > 0 && now >= echo_ms {
@@ -964,69 +1034,14 @@ impl ServerHub {
                                         hub_bg.pacer.update_link_metrics(500, rtt_micros, true);
                                     }
                                 }
-                                Ok(PeerInboundEvent::Clipboard(payload)) => {
-                                    let digest = hash_clipboard_payload(&payload);
-                                    if let Ok(mut prev) = hub_bg.last_clipboard_hash.lock() {
-                                        *prev = Some(digest);
-                                    }
-                                    if let Ok(mut clip_guard) = hub_bg.clipboard_backend.lock()
-                                        && let Some(clip) = clip_guard.as_mut()
-                                    {
-                                        let _ = clip.apply_remote(&payload);
-                                    }
-                                    hub_bg.broadcast_clipboard(&payload, Some(&pid_bg));
-                                }
-                                Ok(PeerInboundEvent::FileStream(mut stream)) => {
-                                    let dst = dirs::download_dir()
-                                        .unwrap_or_else(std::env::temp_dir)
-                                        .join("Driftpad");
-                                    let app_rx = app.clone();
-                                    let from_lbl = remote_label.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        let res = receive_file_stream(
-                                            &mut stream,
-                                            &dst,
-                                            &TransferPolicy::default(),
-                                            |rel, done, total| {
-                                                let _ = app_rx.emit(
-                                                    "driftpad://transfer-progress",
-                                                    TransferProgressPayload {
-                                                        id: format!("rx-{rel}"),
-                                                        file_name: rel.to_owned(),
-                                                        target: format!("From {from_lbl}"),
-                                                        bytes_done: done,
-                                                        total_bytes: total,
-                                                        status: "transferring".to_owned(),
-                                                    },
-                                                );
-                                            },
-                                        ).await;
-                                        if let Ok((final_path, _)) = res {
-                                            let name = final_path
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("file")
-                                                .to_owned();
-                                            let _ = app_rx.emit(
-                                                "driftpad://transfer-progress",
-                                                TransferProgressPayload {
-                                                    id: format!("rx-{name}"),
-                                                    file_name: name,
-                                                    target: format!("From {from_lbl}"),
-                                                    bytes_done: 1,
-                                                    total_bytes: 1,
-                                                    status: "verified".to_owned(),
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
                                 Ok(_) => {}
                                 Err(_) => break,
                             }
                         }
                     }
                 }
+
+                data_task.abort();
 
                 // Tear down dead QUIC connection; if not explicitly shut down, loop will auto-reconnect!
                 active_conn = None;
@@ -1197,8 +1212,84 @@ pub(crate) async fn run_client_session(
     let downloads_dir = dirs::download_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("Driftpad");
-    let mut clip_backend = NativeClipboardBackend::new().ok();
-    let mut last_clip_hash: Option<[u8; 32]> = None;
+    let clip_backend = Arc::new(Mutex::new(NativeClipboardBackend::new().ok()));
+    let last_clip_hash: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let data_chan = conn.data_channel();
+
+    // Dedicated background data task so incoming clipboard/files never stall mouse/keyboard injection!
+    let client_data_task = {
+        let dc = data_chan.clone();
+        let clip_rx = Arc::clone(&clip_backend);
+        let hash_rx = Arc::clone(&last_clip_hash);
+        let dst_dir = downloads_dir.clone();
+        let app_rx_base = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Ok(ev) = dc.accept_next_data().await {
+                match ev {
+                    PeerDataEvent::Clipboard(payload) => {
+                        let digest = hash_clipboard_payload(&payload);
+                        if let Ok(mut prev) = hash_rx.lock() {
+                            *prev = Some(digest);
+                        }
+                        if let Ok(mut guard) = clip_rx.lock()
+                            && let Some(clip) = guard.as_mut()
+                        {
+                            let _ = clip.apply_remote(&payload);
+                        }
+                    }
+                    PeerDataEvent::FileStream(mut stream) => {
+                        let dst = dst_dir.clone();
+                        let app_rx = app_rx_base.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let res = receive_file_stream(
+                                &mut stream,
+                                &dst,
+                                &TransferPolicy::default(),
+                                |rel, done, total| {
+                                    let _ = app_rx.emit(
+                                        "driftpad://transfer-progress",
+                                        TransferProgressPayload {
+                                            id: format!("rx-{rel}"),
+                                            file_name: rel.to_owned(),
+                                            target: "Downloads/Driftpad".to_owned(),
+                                            bytes_done: done,
+                                            total_bytes: total,
+                                            status: if done >= total {
+                                                "verified"
+                                            } else {
+                                                "transferring"
+                                            }
+                                            .to_owned(),
+                                        },
+                                    );
+                                },
+                            )
+                            .await;
+                            if let Ok((final_path, _)) = res {
+                                let name = final_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                                    .to_owned();
+                                let _ = app_rx.emit(
+                                    "driftpad://transfer-progress",
+                                    TransferProgressPayload {
+                                        id: format!("rx-{name}"),
+                                        file_name: name,
+                                        target: "Downloads/Driftpad".to_owned(),
+                                        bytes_done: 1,
+                                        total_bytes: 1,
+                                        status: "verified".to_owned(),
+                                    },
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        })
+    };
+
     let mut clip_tick = tokio::time::interval(Duration::from_millis(300));
     clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1216,9 +1307,9 @@ pub(crate) async fn run_client_session(
             _ = stop_rx.recv() => {
                 break;
             }
-            inbound = conn.recv_next_input() => {
+            inbound = conn.recv_next_hot_input() => {
                 match inbound {
-                    Ok(PeerInboundEvent::Motion(d)) => {
+                    Ok(PeerHotEvent::Motion(d)) => {
                         if !has_prev_motion {
                             has_prev_motion = true;
                             last_seq = d.seq;
@@ -1247,8 +1338,13 @@ pub(crate) async fn run_client_session(
                         if (dx != 0 || dy != 0)
                             && let Ok((mon_id, nx, ny)) = injector.move_cursor_delta(dx, dy)
                         {
-                            let w = (primary.phys_width as i32).max(1);
-                            let h = (primary.phys_height as i32).max(1);
+                            let cur_mon = local_monitors
+                                .iter()
+                                .find(|m| m.id == mon_id)
+                                .copied()
+                                .unwrap_or(primary);
+                            let w = (cur_mon.phys_width as i32).max(1);
+                            let h = (cur_mon.phys_height as i32).max(1);
                             let edge_hit = if nx <= 0 && dx < 0 && ny > CORNER_DEAD_ZONE_PX && ny < h - CORNER_DEAD_ZONE_PX {
                                 Some((ScreenEdge::Left, ((ny.clamp(0, h) as u64) * 65535 / (h as u64)) as u16))
                             } else if nx >= w - 2 && dx > 0 && ny > CORNER_DEAD_ZONE_PX && ny < h - CORNER_DEAD_ZONE_PX {
@@ -1275,7 +1371,7 @@ pub(crate) async fn run_client_session(
                             let _ = injector.inject_scroll(sdx, sdy);
                         }
                     }
-                    Ok(PeerInboundEvent::Control(frame)) => match frame {
+                    Ok(PeerHotEvent::Control(frame)) => match frame {
                         ControlFrame::EnterScreen {
                             entry_seq,
                             monitor_id,
@@ -1325,52 +1421,39 @@ pub(crate) async fn run_client_session(
                         }
                         _ => {}
                     },
-                    Ok(PeerInboundEvent::Clipboard(payload)) => {
-                        last_clip_hash = Some(hash_clipboard_payload(&payload));
-                        if let Some(ref mut clip) = clip_backend {
-                            let _ = clip.apply_remote(&payload);
-                        }
-                    }
-                    Ok(PeerInboundEvent::FileStream(mut stream)) => {
-                        let dst = downloads_dir.clone();
-                        let app_rx = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = receive_file_stream(
-                                &mut stream,
-                                &dst,
-                                &TransferPolicy::default(),
-                                |rel, done, total| {
-                                    let _ = app_rx.emit(
-                                        "driftpad://transfer-progress",
-                                        TransferProgressPayload {
-                                            id: format!("rx-{rel}"),
-                                            file_name: rel.to_owned(),
-                                            target: "Downloads/Driftpad".to_owned(),
-                                            bytes_done: done,
-                                            total_bytes: total,
-                                            status: if done >= total { "verified" } else { "transferring" }.to_owned(),
-                                        },
-                                    );
-                                },
-                            ).await;
-                        });
-                    }
                     Err(_) => break,
                 }
             }
             _ = clip_tick.tick() => {
-                if let Some(ref mut clip) = clip_backend
-                    && let Ok(Some(payload)) = clip.poll_change()
-                {
+                let maybe_payload = clip_backend
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().and_then(|c| c.poll_change().ok().flatten()));
+                if let Some(payload) = maybe_payload {
                     let digest = hash_clipboard_payload(&payload);
-                    if last_clip_hash != Some(digest) {
-                        last_clip_hash = Some(digest);
-                        let _ = conn.send_clipboard(&payload).await;
+                    let changed = last_clip_hash
+                        .lock()
+                        .map(|mut prev| {
+                            if *prev == Some(digest) {
+                                false
+                            } else {
+                                *prev = Some(digest);
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        let dc = data_chan.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = dc.send_clipboard(&payload).await;
+                        });
                     }
                 }
             }
         }
     }
+
+    client_data_task.abort();
 
     let _ = injector.release_all();
     hub.unregister_inbound_client(&peer_id_hex);

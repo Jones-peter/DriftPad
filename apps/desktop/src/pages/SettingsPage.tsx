@@ -23,6 +23,7 @@ import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
 import {
   checkForGithubUpdate,
+  downloadAndInstallUpdate,
   exportAuditLogJson,
   exportRedactedDiagnostics,
   openExternalUrl,
@@ -202,6 +203,8 @@ export function SettingsPage({
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installMessage, setInstallMessage] = useState<string | null>(null);
 
   const isSearching = settingsQuery.trim().length > 0;
 
@@ -570,9 +573,29 @@ export function SettingsPage({
                     <ActionButton
                       variant="primary"
                       size="sm"
-                      onClick={() => void openExternalUrl(updateResult.installerUrl ?? updateResult.releaseUrl)}
+                      disabled={installingUpdate}
+                      onClick={async () => {
+                        if (!updateResult.installerUrl) return;
+                        setInstallingUpdate(true);
+                        setUpdateError(null);
+                        setInstallMessage("Downloading and verifying SHA-256 checksum...");
+                        try {
+                          const msg = await downloadAndInstallUpdate(
+                            updateResult.installerUrl,
+                            updateResult.sha256SumsUrl,
+                          );
+                          setInstallMessage(msg);
+                        } catch (err) {
+                          setInstallMessage(null);
+                          setUpdateError(
+                            err instanceof Error ? err.message : "Failed to install update.",
+                          );
+                        } finally {
+                          setInstallingUpdate(false);
+                        }
+                      }}
                     >
-                      Download installer
+                      {installingUpdate ? "Installing..." : "Download & Install"}
                     </ActionButton>
                   )}
                   <ActionButton
@@ -584,6 +607,13 @@ export function SettingsPage({
                 </>
               }
             />
+            {installMessage && (
+              <div className="dp-row">
+                <span className="dp-row-desc" style={{ color: "var(--dp-green)" }}>
+                  {installMessage}
+                </span>
+              </div>
+            )}
           </GroupedSection>
         )}
 

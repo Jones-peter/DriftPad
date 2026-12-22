@@ -3,14 +3,19 @@
 use std::cell::UnsafeCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use driftpad_core::HeldInputSet;
 use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -36,13 +41,16 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
-    MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SetCursorPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WTS_CONSOLE_DISCONNECT,
-    WTS_SESSION_LOCK,
+    GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetTimer, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE,
+    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use windows_sys::core::BOOL;
 
@@ -127,6 +135,9 @@ impl EventRing {
             *self.slots[head & RING_MASK].get() = event;
         }
         self.head.store(head.wrapping_add(1), Ordering::Release);
+        if let Some(wake) = INPUT_WAKE.get() {
+            wake();
+        }
         true
     }
 
@@ -151,7 +162,13 @@ impl EventRing {
 }
 
 static HOOK_RING: EventRing = EventRing::new();
+static INPUT_WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static SUPPRESS_LOCAL: AtomicBool = AtomicBool::new(false);
+
+/// Registers a lock-free wake callback invoked immediately whenever a hardware input event is pushed.
+pub fn register_input_wake(callback: Arc<dyn Fn() + Send + Sync>) {
+    let _ = INPUT_WAKE.set(callback);
+}
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAWINPUT_REL_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_SEEN_RAW_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -589,6 +606,20 @@ impl InputCaptureBackend for WindowsCaptureBackend {
 
     fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError> {
         SUPPRESS_LOCAL.store(suppress, Ordering::Release);
+        if suppress {
+            // Park the suppressed local cursor at the center of the primary screen so Precision
+            // Touchpad WM_MOUSEMOVE deltas are never clamped against a screen edge.
+            #[allow(unsafe_code)]
+            // SAFETY: `GetSystemMetrics` and `SetCursorPos` have no pointer preconditions.
+            unsafe {
+                let cx = (GetSystemMetrics(SM_CXSCREEN) / 2).max(100);
+                let cy = (GetSystemMetrics(SM_CYSCREEN) / 2).max(100);
+                let _ = SetCursorPos(cx, cy);
+                LAST_HOOK_X.store(cx, Ordering::Release);
+                LAST_HOOK_Y.store(cy, Ordering::Release);
+                HAS_HOOK_POS.store(true, Ordering::Release);
+            }
+        }
         Ok(())
     }
 
@@ -849,5 +880,227 @@ impl InputInjectionBackend for WindowsInjectionBackend {
             let _ = self.inject_button(button, false);
         }
         Ok(())
+    }
+}
+
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static OVERLAY_NUMBER: AtomicU32 = AtomicU32::new(1);
+static OVERLAY_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+const OVERLAY_TIMER_ID: usize = 1;
+const DT_CENTER: u32 = 0x0000_0001;
+const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_VCENTER: u32 = 0x0000_0004;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+
+/// Immediately closes any active native Windows `Identify` HUD overlay window.
+pub fn close_native_identify_overlay() {
+    let raw = OVERLAY_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a valid HWND stored by `show_native_identify_overlay`; posting
+        // `WM_CLOSE` is thread-safe and ignored by Windows if already destroyed.
+        unsafe {
+            let _ = PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+/// Displays a lightweight, zero-WebView native Win32 topmost bottom-right `Identify` HUD square
+/// that renders in < 1 ms and auto-destroys after `duration_ms`.
+pub fn show_native_identify_overlay(screen_number: u8, machine_name: &str, duration_ms: u32) {
+    close_native_identify_overlay();
+    OVERLAY_NUMBER.store(u32::from(screen_number), Ordering::Release);
+    if let Ok(mut guard) = OVERLAY_NAME.lock() {
+        *guard = machine_name.chars().take(24).collect();
+    }
+
+    let _ = thread::Builder::new()
+        .name("driftpad-identify-hud".to_owned())
+        .spawn(move || {
+            run_native_overlay_window(duration_ms.max(500));
+        });
+}
+
+#[allow(unsafe_code)]
+unsafe extern "system" fn identify_hud_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            // SAFETY: Standard Win32 GDI BeginPaint/EndPaint cycle inside WM_PAINT.
+            unsafe {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let hdc = BeginPaint(hwnd, &raw mut ps);
+                if !hdc.is_null() {
+                    let rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 132,
+                        bottom: 132,
+                    };
+                    // Dark charcoal #1C1C1E background (COLORREF is 0x00BBGGRR)
+                    let bg_brush = CreateSolidBrush(0x001E_1C1C);
+                    let _ = FillRect(hdc, &raw const rc, bg_brush);
+                    let _ = DeleteObject(bg_brush);
+
+                    // Crisp 2px Apple blue #007AFF border (BGR: 0x00FF7A00)
+                    let border_brush = CreateSolidBrush(0x00FF_7A00);
+                    let _ = FrameRect(hdc, &raw const rc, border_brush);
+                    let inner_rc = RECT {
+                        left: 1,
+                        top: 1,
+                        right: 131,
+                        bottom: 131,
+                    };
+                    let _ = FrameRect(hdc, &raw const inner_rc, border_brush);
+                    let _ = DeleteObject(border_brush);
+
+                    let _ = SetBkMode(hdc, TRANSPARENT as i32);
+
+                    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                    let big_font =
+                        CreateFontW(-64, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+                    let old_font = SelectObject(hdc, big_font);
+                    let _ = SetTextColor(hdc, 0x00FF_FFFF);
+                    let num_str = OVERLAY_NUMBER.load(Ordering::Acquire).to_string();
+                    let mut num_w: Vec<u16> = num_str.encode_utf16().collect();
+                    let mut num_rc = RECT {
+                        left: 8,
+                        top: 14,
+                        right: 124,
+                        bottom: 92,
+                    };
+                    let _ = DrawTextW(
+                        hdc,
+                        num_w.as_mut_ptr(),
+                        num_w.len() as i32,
+                        &raw mut num_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let _ = SelectObject(hdc, old_font);
+                    let _ = DeleteObject(big_font);
+
+                    let small_font =
+                        CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+                    let old_font2 = SelectObject(hdc, small_font);
+                    let _ = SetTextColor(hdc, 0x00D6_D1D1);
+                    let label = OVERLAY_NAME
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "Driftpad".to_owned());
+                    let mut lbl_w: Vec<u16> = label.encode_utf16().collect();
+                    let mut lbl_rc = RECT {
+                        left: 8,
+                        top: 94,
+                        right: 124,
+                        bottom: 120,
+                    };
+                    let _ = DrawTextW(
+                        hdc,
+                        lbl_w.as_mut_ptr(),
+                        lbl_w.len() as i32,
+                        &raw mut lbl_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let _ = SelectObject(hdc, old_font2);
+                    let _ = DeleteObject(small_font);
+                }
+                let _ = EndPaint(hwnd, &raw const ps);
+            }
+            0
+        }
+        WM_TIMER => {
+            // SAFETY: Timer expired; kill timer and destroy this overlay window.
+            unsafe {
+                let _ = KillTimer(hwnd, OVERLAY_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: Clean close requested by app shutdown or new Identify trigger.
+            unsafe {
+                let _ = KillTimer(hwnd, OVERLAY_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            let _ = OVERLAY_HWND.compare_exchange(
+                hwnd as isize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            // SAFETY: Ends the dedicated overlay thread's GetMessageW loop.
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => {
+            // SAFETY: Standard Win32 default window procedure forwarding.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn run_native_overlay_window(duration_ms: u32) {
+    #[allow(unsafe_code)]
+    // SAFETY: Creates and pumps a self-contained Win32 GDI popup window on this dedicated thread.
+    unsafe {
+        let hinstance = GetModuleHandleW(null());
+        let class_name: Vec<u16> = "DriftpadIdentifyHudWin\0".encode_utf16().collect();
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(identify_hud_wnd_proc);
+        wc.hInstance = hinstance;
+        wc.lpszClassName = class_name.as_ptr();
+        let _ = RegisterClassW(&raw const wc);
+
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(200);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(200);
+        let size = 132;
+        let pos_x = (screen_w - size - 24).max(16);
+        let pos_y = (screen_h - size - 68).max(16);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP,
+            pos_x,
+            pos_y,
+            size,
+            size,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        OVERLAY_HWND.store(hwnd as isize, Ordering::Release);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            pos_x,
+            pos_y,
+            size,
+            size,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetTimer(hwnd, OVERLAY_TIMER_ID, duration_ms, None);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&raw mut msg);
+        }
     }
 }

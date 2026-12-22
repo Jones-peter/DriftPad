@@ -34,6 +34,9 @@ pub struct TrustedPeer {
     pub paired_at_unix_s: u64,
     /// Whether this peer has been explicitly revoked.
     pub revoked: bool,
+    /// Last known reachable LAN `ip:port` for instant reconnection on launch.
+    #[serde(default)]
+    pub last_lan_address: Option<String>,
 }
 
 impl TrustedPeer {
@@ -49,6 +52,7 @@ impl TrustedPeer {
             display_name,
             paired_at_unix_s,
             revoked: false,
+            last_lan_address: None,
         }
     }
 
@@ -192,6 +196,36 @@ impl TrustStore {
         let before = guard.len();
         guard.retain(|_, peer| peer.peer_id_hex != peer_id_hex);
         guard.len() < before
+    }
+
+    /// Records the last reachable LAN `ip:port` for a paired peer so future reconnects are instant.
+    pub fn update_last_lan_address(&self, peer_id_hex: &str, addr: &str) {
+        if let Ok(mut guard) = self.inner.write() {
+            for peer in guard.values_mut() {
+                if peer.peer_id_hex == peer_id_hex {
+                    peer.last_lan_address = Some(addr.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Looks up a cached `last_lan_address` for any peer whose 9-digit Connection Number matches `digits`.
+    #[must_use]
+    pub fn last_lan_address_by_digits(&self, digits: &str) -> Option<String> {
+        let guard = self.inner.read().ok()?;
+        guard.values().find_map(|peer| {
+            let peer_digits: String = peer
+                .fingerprint
+                .connection_number()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            if peer_digits == digits {
+                peer.last_lan_address.clone()
+            } else {
+                None
+            }
+        })
     }
 
     /// Returns a snapshot of all known peers (active and revoked).

@@ -364,6 +364,96 @@ pub enum PeerInboundEvent {
     FileStream(QuicBiStream),
 }
 
+/// Hot-path-only event yielded by [`PeerConnection::recv_next_hot_input`] (never blocked by clipboard/files).
+#[derive(Debug)]
+pub enum PeerHotEvent {
+    /// High-frequency unreliable motion/scroll datagram.
+    Motion(MotionDatagram),
+    /// Ordered reliable control frame from Stream A.
+    Control(ControlFrame),
+}
+
+/// Background data-lane event yielded by [`PeerDataChannel::accept_next_data`].
+#[derive(Debug)]
+pub enum PeerDataEvent {
+    /// Incoming text or RGBA8 image clipboard payload.
+    Clipboard(ClipboardPayload),
+    /// Incoming resumable file transfer bidirectional stream (`b"F1"`).
+    FileStream(QuicBiStream),
+}
+
+/// Cloneable handle to the QUIC connection's background data lanes (clipboard + file streams),
+/// allowing independent Tokio tasks so bulk transfers never block mouse/keyboard hot paths.
+#[derive(Debug, Clone)]
+pub struct PeerDataChannel {
+    conn: quinn::Connection,
+}
+
+impl PeerDataChannel {
+    /// Sends a text or RGBA8 image [`ClipboardPayload`] on a lower-priority unidirectional stream.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if encoding or QUIC stream transmission fails.
+    pub async fn send_clipboard(&self, payload: &ClipboardPayload) -> Result<(), NetError> {
+        let wire = payload.encode()?;
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| NetError::Quic(format!("open clipboard stream failed: {e}")))?;
+        let _ = send.set_priority(CLIPBOARD_STREAM_PRIORITY);
+        send.write_all(&wire)
+            .await
+            .map_err(|e| NetError::Quic(format!("clipboard write failed: {e}")))?;
+        let _ = send.finish();
+        Ok(())
+    }
+
+    /// Opens a lowest-priority (`-50`) bidirectional QUIC stream dedicated to one file transfer.
+    ///
+    /// # Errors
+    /// Returns [`NetError::Quic`] if opening or writing the stream preface fails.
+    pub async fn open_file_stream(&self) -> Result<QuicBiStream, NetError> {
+        let (mut send, recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open file stream failed: {e}")))?;
+        let _ = send.set_priority(FILE_STREAM_PRIORITY);
+        send.write_all(FILE_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("file stream preface write failed: {e}")))?;
+        Ok(QuicBiStream { send, recv })
+    }
+
+    /// Accepts the next inbound clipboard uni-stream or file transfer bi-stream concurrently.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] when the underlying QUIC connection closes.
+    pub async fn accept_next_data(&self) -> Result<PeerDataEvent, NetError> {
+        loop {
+            tokio::select! {
+                uni = self.conn.accept_uni() => {
+                    let mut recv = uni.map_err(|e| NetError::Quic(format!("accept clipboard stream failed: {e}")))?;
+                    let raw = recv
+                        .read_to_end(MAX_CLIPBOARD_IMAGE_BYTES + 64)
+                        .await
+                        .map_err(|e| NetError::Quic(format!("read clipboard stream failed: {e}")))?;
+                    return Ok(PeerDataEvent::Clipboard(ClipboardPayload::decode(&raw)?));
+                }
+                bi = self.conn.accept_bi() => {
+                    let (send, mut recv) = bi.map_err(|e| NetError::Quic(format!("accept file stream failed: {e}")))?;
+                    let _ = send.set_priority(FILE_STREAM_PRIORITY);
+                    let mut preface = [0u8; 2];
+                    if recv.read_exact(&mut preface).await.is_ok() && &preface == FILE_STREAM_PREFACE {
+                        return Ok(PeerDataEvent::FileStream(QuicBiStream { send, recv }));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Event yielded by [`QuicEndpoint::accept_incoming_event`].
 #[derive(Debug)]
 pub enum IncomingQuicEvent {
@@ -479,6 +569,45 @@ impl PeerConnection {
             self.decoder.feed(&self.read_buf[..n], |f| {
                 queue.push_back(f);
             })?;
+        }
+    }
+
+    /// Returns a cloneable [`PeerDataChannel`] for decoupled async clipboard and file streams.
+    #[must_use]
+    pub fn data_channel(&self) -> PeerDataChannel {
+        PeerDataChannel {
+            conn: self.conn.clone(),
+        }
+    }
+
+    /// Receives ONLY hot-path motion datagrams and ordered Stream A control frames (never blocked
+    /// by clipboard or file stream reads).
+    ///
+    /// # Errors
+    /// Returns [`NetError`] on connection close, stream EOF, or invalid wire bytes.
+    pub async fn recv_next_hot_input(&mut self) -> Result<PeerHotEvent, NetError> {
+        if let Some(frame) = self.decoded_queue.pop_front() {
+            return Ok(PeerHotEvent::Control(frame));
+        }
+        loop {
+            tokio::select! {
+                raw = self.conn.read_datagram() => {
+                    let bytes = raw.map_err(|e| NetError::Quic(format!("read_datagram failed: {e}")))?;
+                    return Ok(PeerHotEvent::Motion(MotionDatagram::decode(&bytes)?));
+                }
+                chunk = self.control_recv.read(&mut self.read_buf) => {
+                    let Some(n) = chunk.map_err(|e| NetError::Quic(format!("control read failed: {e}")))? else {
+                        return Err(NetError::Quic("control stream closed".to_owned()));
+                    };
+                    let queue = &mut self.decoded_queue;
+                    self.decoder.feed(&self.read_buf[..n], |frame| {
+                        queue.push_back(frame);
+                    })?;
+                    if let Some(frame) = self.decoded_queue.pop_front() {
+                        return Ok(PeerHotEvent::Control(frame));
+                    }
+                }
+            }
         }
     }
 

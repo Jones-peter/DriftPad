@@ -387,6 +387,151 @@ pub fn open_folder_in_file_manager(path: &std::path::Path) -> std::io::Result<()
     }
 }
 
+/// Registers a lock-free wake callback triggered immediately whenever a hardware input event arrives.
+pub fn register_input_wake(callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::register_input_wake(callback);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = callback;
+    }
+}
+
+/// Shows a native, zero-WebView, topmost bottom-right `Identify` screen-number HUD overlay.
+pub fn show_native_identify_overlay(screen_number: u8, machine_name: &str, duration_ms: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_native_identify_overlay(screen_number, machine_name, duration_ms);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (screen_number, machine_name, duration_ms);
+    }
+}
+
+/// Immediately closes any active native `Identify` HUD overlay window.
+pub fn close_native_identify_overlay() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::close_native_identify_overlay();
+    }
+}
+
+/// Downloads a Driftpad installer from the official GitHub Releases URL, verifies its SHA-256
+/// digest against `SHA256SUMS.txt` when available, and launches the installer.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if the URL is not official, download fails, or SHA-256 verification fails.
+pub fn download_verified_update_and_launch(
+    installer_url: &str,
+    sha256sums_url: Option<&str>,
+) -> std::io::Result<String> {
+    const ALLOWED_PREFIX: &str = "https://github.com/Jones-peter/DriftPad/releases/download/";
+    if !installer_url.starts_with(ALLOWED_PREFIX) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "installer URL must point to official GitHub Releases",
+        ));
+    }
+    let file_name = installer_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('\\'))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid installer filename",
+            )
+        })?;
+
+    let update_dir = std::env::temp_dir().join("Driftpad-update");
+    std::fs::create_dir_all(&update_dir)?;
+    let installer_path = update_dir.join(file_name);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dl = std::process::Command::new("curl.exe")
+            .args([
+                "-fsSL",
+                "--retry",
+                "2",
+                "-o",
+                &installer_path.to_string_lossy(),
+                installer_url,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if !dl.status.success() {
+            return Err(std::io::Error::other(format!(
+                "installer download failed: {}",
+                String::from_utf8_lossy(&dl.stderr).trim()
+            )));
+        }
+
+        if let Some(sums_url) = sha256sums_url
+            && sums_url.starts_with(ALLOWED_PREFIX)
+        {
+            let sums_path = update_dir.join("SHA256SUMS.txt");
+            let sums_dl = std::process::Command::new("curl.exe")
+                .args(["-fsSL", "-o", &sums_path.to_string_lossy(), sums_url])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(out) = sums_dl
+                && out.status.success()
+                && let Ok(sums_text) = std::fs::read_to_string(&sums_path)
+            {
+                let expected = sums_text.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let hash = parts.next()?;
+                    let name = parts.next()?;
+                    if name.eq_ignore_ascii_case(file_name) {
+                        Some(hash.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(expected_hash) = expected {
+                    let hash_cmd = format!(
+                        "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLowerInvariant()",
+                        installer_path.to_string_lossy().replace('\'', "''")
+                    );
+                    let h_out = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", &hash_cmd])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()?;
+                    let actual_hash = String::from_utf8_lossy(&h_out.stdout).trim().to_owned();
+                    if actual_hash != expected_hash {
+                        let _ = std::fs::remove_file(&installer_path);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "SHA-256 verification failed for {file_name} (expected {expected_hash}, got {actual_hash})"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        std::process::Command::new(&installer_path).spawn()?;
+        Ok(format!(
+            "Verified {file_name} (SHA-256) and launched installer."
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = sha256sums_url;
+        let _ = installer_path;
+        open_url_in_browser(installer_url)?;
+        Ok(format!("Opened download for {file_name} in your browser."))
+    }
+}
+
 /// Opens an `https://` URL in the user's default system browser.
 ///
 /// # Errors

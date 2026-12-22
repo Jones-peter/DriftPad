@@ -101,10 +101,19 @@ function MainApp() {
 
     let unlistenTransfer: (() => void) | undefined;
     void subscribeTransferProgress((ev: TransferProgressEvent) => {
+      if (ev.status === "failed") {
+        pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+      }
       setTransfers((prev) => {
         const pct = ev.total_bytes > 0 ? Math.round((ev.bytes_done * 100) / ev.total_bytes) : 100;
         const status: QueuedTransfer["status"] =
-          ev.status === "verified" ? "verified" : ev.status === "paused" ? "paused" : "queued";
+          ev.status === "verified"
+            ? "verified"
+            : ev.status === "failed"
+              ? "failed"
+              : ev.status === "paused"
+                ? "paused"
+                : "queued";
         const idx = prev.findIndex((tItem) => tItem.id === ev.id);
         const updated: QueuedTransfer = {
           id: ev.id,

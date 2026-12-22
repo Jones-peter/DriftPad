@@ -19,7 +19,7 @@ export interface QueuedTransfer {
   sizeBytes: number;
   target: string;
   progress: number;
-  status: "queued" | "paused" | "verified";
+  status: "queued" | "paused" | "verified" | "failed";
 }
 
 interface TransfersPageProps {
@@ -278,14 +278,18 @@ export function TransfersPage({
                     tone={
                       tr.status === "verified"
                         ? "ok"
-                        : tr.status === "paused"
+                        : tr.status === "paused" || tr.status === "failed"
                           ? "warn"
                           : "neutral"
                     }
                   >
-                    {tr.status === "verified" ? "Verified" : `${tr.progress}%`}
+                    {tr.status === "verified"
+                      ? "Verified"
+                      : tr.status === "failed"
+                        ? "Failed"
+                        : `${tr.progress}%`}
                   </StatusBadge>
-                  {tr.status !== "verified" && (
+                  {tr.status !== "verified" && tr.status !== "failed" && (
                     <ActionButton size="sm" onClick={() => onToggleTransferPause(tr.id)}>
                       {tr.status === "paused" ? "Resume" : "Pause"}
                     </ActionButton>
