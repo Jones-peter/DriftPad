@@ -6,8 +6,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use driftpad_core::HeldInputSet;
 use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
@@ -65,8 +66,31 @@ const DRIFTPAD_INJECTED_TAG: usize = 0x4452_4946_5450; // "DRIFTP"
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const RING_CAPACITY: usize = 4096;
 const RING_MASK: usize = RING_CAPACITY - 1;
+const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
 
-/// Returns the current physical cursor position relative to its containing monitor.
+static CACHED_LOCAL_MONITORS: OnceLock<RwLock<(Instant, Vec<MonitorSpec>)>> = OnceLock::new();
+
+fn with_cached_monitors<T>(f: impl FnOnce(&[MonitorSpec]) -> T) -> Option<T> {
+    let lock = CACHED_LOCAL_MONITORS.get_or_init(|| {
+        let initial = WindowsMonitorBackend::new().monitors().unwrap_or_default();
+        RwLock::new((Instant::now(), initial))
+    });
+    if let Ok(guard) = lock.read()
+        && !guard.1.is_empty()
+        && guard.0.elapsed() < MONITOR_CACHE_TTL
+    {
+        return Some(f(&guard.1));
+    }
+    let fresh = WindowsMonitorBackend::new().monitors().ok()?;
+    if let Ok(mut guard) = lock.write() {
+        *guard = (Instant::now(), fresh);
+        return Some(f(&guard.1));
+    }
+    None
+}
+
+/// Returns the current physical cursor position relative to its containing monitor
+/// without invoking `EnumDisplayMonitors` on every mouse event.
 #[must_use]
 pub fn current_cursor_position() -> Option<(MonitorId, i32, i32)> {
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -76,18 +100,20 @@ pub fn current_cursor_position() -> Option<(MonitorId, i32, i32)> {
     if ok == 0 {
         return None;
     }
-    let monitors = WindowsMonitorBackend::new().monitors().ok()?;
-    if let Some(mon) = monitors.iter().find(|m| {
-        pt.x >= m.phys_x
-            && pt.x < m.phys_x.saturating_add(m.phys_width as i32)
-            && pt.y >= m.phys_y
-            && pt.y < m.phys_y.saturating_add(m.phys_height as i32)
-    }) {
-        return Some((mon.id, pt.x - mon.phys_x, pt.y - mon.phys_y));
-    }
-    monitors
-        .first()
-        .map(|m| (m.id, pt.x - m.phys_x, pt.y - m.phys_y))
+    with_cached_monitors(|monitors| {
+        if let Some(mon) = monitors.iter().find(|m| {
+            pt.x >= m.phys_x
+                && pt.x < m.phys_x.saturating_add(m.phys_width as i32)
+                && pt.y >= m.phys_y
+                && pt.y < m.phys_y.saturating_add(m.phys_height as i32)
+        }) {
+            return Some((mon.id, pt.x - mon.phys_x, pt.y - mon.phys_y));
+        }
+        monitors
+            .first()
+            .map(|m| (m.id, pt.x - m.phys_x, pt.y - m.phys_y))
+    })
+    .flatten()
 }
 
 /// Enables Per-Monitor DPI Awareness v2 for the current Windows process.
@@ -651,19 +677,62 @@ impl InputCaptureBackend for WindowsCaptureBackend {
 }
 
 /// Windows `SendInput` scan-code & mouse injection backend with drop-time fail-safe key release.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowsInjectionBackend {
     monitors: WindowsMonitorBackend,
     held: HeldInputSet,
+    cached_monitors: Vec<MonitorSpec>,
+    virtual_bounds: (i32, i32, i32, i32),
+    last_monitor_refresh: Instant,
+}
+
+impl Default for WindowsInjectionBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowsInjectionBackend {
-    /// Creates a new Windows input injector.
+    /// Creates a new Windows input injector with cached display geometry for zero-alloc mouse moves.
     #[must_use]
     pub fn new() -> Self {
+        let monitors = WindowsMonitorBackend::new();
+        let initial = monitors.monitors().unwrap_or_default();
+        let bounds = Self::compute_bounds(&initial);
         Self {
-            monitors: WindowsMonitorBackend::new(),
+            monitors,
             held: HeldInputSet::new(),
+            cached_monitors: initial,
+            virtual_bounds: bounds,
+            last_monitor_refresh: Instant::now(),
+        }
+    }
+
+    fn compute_bounds(list: &[MonitorSpec]) -> (i32, i32, i32, i32) {
+        list.iter().fold(
+            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            |(lx, ly, rx, ry), m| {
+                (
+                    lx.min(m.phys_x),
+                    ly.min(m.phys_y),
+                    rx.max(m.phys_x.saturating_add(m.phys_width as i32)),
+                    ry.max(m.phys_y.saturating_add(m.phys_height as i32)),
+                )
+            },
+        )
+    }
+
+    fn refresh_monitors_if_stale(&mut self) {
+        if self.cached_monitors.is_empty()
+            || self.last_monitor_refresh.elapsed() >= MONITOR_CACHE_TTL
+        {
+            if let Ok(fresh) = self.monitors.monitors()
+                && !fresh.is_empty()
+            {
+                self.virtual_bounds = Self::compute_bounds(&fresh);
+                self.cached_monitors = fresh;
+            }
+            self.last_monitor_refresh = Instant::now();
         }
     }
 
@@ -698,18 +767,8 @@ impl InputInjectionBackend for WindowsInjectionBackend {
             let _ = GetCursorPos(&raw mut pt);
         }
 
-        let monitors = self.monitors.monitors()?;
-        let (min_x, min_y, max_x, max_y) = monitors.iter().fold(
-            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
-            |(lx, ly, rx, ry), m| {
-                (
-                    lx.min(m.phys_x),
-                    ly.min(m.phys_y),
-                    rx.max(m.phys_x.saturating_add(m.phys_width as i32)),
-                    ry.max(m.phys_y.saturating_add(m.phys_height as i32)),
-                )
-            },
-        );
+        self.refresh_monitors_if_stale();
+        let (min_x, min_y, max_x, max_y) = self.virtual_bounds;
 
         // Move 1:1 via SetCursorPos so Windows does not apply a second non-linear pointer
         // acceleration curve on top of the host's already-scaled mouse/touchpad motion.
@@ -733,7 +792,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
             return Err(PlatformError::HookFailure);
         }
 
-        if let Some(mon) = monitors.iter().find(|m| {
+        if let Some(mon) = self.cached_monitors.iter().find(|m| {
             target_x >= m.phys_x
                 && target_x < m.phys_x.saturating_add(m.phys_width as i32)
                 && target_y >= m.phys_y
@@ -741,7 +800,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
         }) {
             return Ok((mon.id, target_x - mon.phys_x, target_y - mon.phys_y));
         }
-        let fallback_id = monitors.first().map_or(MonitorId(1), |m| m.id);
+        let fallback_id = self.cached_monitors.first().map_or(MonitorId(1), |m| m.id);
         Ok((fallback_id, target_x, target_y))
     }
 
