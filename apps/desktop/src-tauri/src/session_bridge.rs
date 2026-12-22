@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::phys_to_dip;
-use driftpad_daemon::DaemonIpcState;
+use driftpad_daemon::{AppSettings, DaemonIpcState};
 use driftpad_net::{
     DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerDataEvent, PeerHotEvent,
     QuicEndpoint, TrustStore,
@@ -29,7 +29,8 @@ use driftpad_protocol::{
     ProtocolVersion, ScreenEdge,
 };
 use driftpad_transfer::{
-    TransferPacer, TransferPolicy, plan_outgoing_path, receive_file_stream, send_file_stream,
+    TransferPacer, TransferPolicy, TransferPolicyDirection, plan_outgoing_path,
+    receive_file_stream, send_file_stream_with_policy,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -93,6 +94,35 @@ fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn parse_policy_direction(dir: &str) -> TransferPolicyDirection {
+    match dir {
+        "off" => TransferPolicyDirection::Off,
+        "send_only" => TransferPolicyDirection::SendOnly,
+        "receive_only" => TransferPolicyDirection::ReceiveOnly,
+        _ => TransferPolicyDirection::Bidirectional,
+    }
+}
+
+fn transfer_policy_from_settings(settings: &AppSettings) -> TransferPolicy {
+    TransferPolicy {
+        direction: parse_policy_direction(&settings.file_transfer_direction),
+        max_file_bytes: if settings.max_file_mb == 0 {
+            None
+        } else {
+            Some(u64::from(settings.max_file_mb).saturating_mul(1024 * 1024))
+        },
+        blocked_extensions: settings.blocked_extensions.clone(),
+    }
+}
+
+fn clipboard_allows_send(direction: &str) -> bool {
+    matches!(direction, "bidirectional" | "send_only")
+}
+
+fn clipboard_allows_receive(direction: &str) -> bool {
+    matches!(direction, "bidirectional" | "receive_only")
 }
 
 /// Destroys any active desktop `Identify` overlay windows immediately.
@@ -266,7 +296,7 @@ impl ServerHub {
     }
 
     /// Ensures the persistent local clipboard watcher is running (reusing a single clipboard handle).
-    fn ensure_clipboard_watcher(&self) {
+    fn ensure_clipboard_watcher(&self, state: DaemonIpcState) {
         if self.clipboard_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -276,6 +306,10 @@ impl ServerHub {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                let settings = state.effective_settings();
+                if !clipboard_allows_send(&settings.clipboard_direction) {
+                    continue;
+                }
                 let maybe_payload = if let Ok(mut guard) = hub.clipboard_backend.lock() {
                     if guard.is_none() {
                         *guard = NativeClipboardBackend::new().ok();
@@ -346,6 +380,8 @@ impl ServerHub {
             let mut ctrl_down = false;
             let mut alt_down = false;
             let mut shift_down = false;
+            let mut corner_dead_zone_px = CORNER_DEAD_ZONE_PX;
+            let mut invert_scroll = false;
 
             loop {
                 // Fail-safe #1: Explicit panic/force-local trigger
@@ -389,6 +425,9 @@ impl ServerHub {
                         process_inputs = true;
                     }
                     () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        let s = state.effective_settings();
+                        corner_dead_zone_px = s.corner_dead_zone_dip.clamp(0, 48);
+                        invert_scroll = s.natural_scroll;
                         process_inputs = true;
                     }
                     Some((from_pid, hit_edge, norm_pos_q16)) = edge_rx.recv() => {
@@ -505,8 +544,13 @@ impl ServerHub {
                                 }
                             }
                             RawInputEvent::MouseWheel { dx, dy } => {
+                                let effective_dy = if invert_scroll {
+                                    dy.saturating_neg()
+                                } else {
+                                    dy
+                                };
                                 batch_sx = batch_sx.saturating_add(dx);
-                                batch_sy = batch_sy.saturating_add(dy);
+                                batch_sy = batch_sy.saturating_add(effective_dy);
                             }
                             RawInputEvent::MouseMoveDelta { dx, dy } => {
                                 batch_dx = batch_dx.saturating_add(dx);
@@ -569,8 +613,8 @@ impl ServerHub {
 
                         let pushed_edge = if cx >= local_w - 2
                             && moved_right
-                            && cy > CORNER_DEAD_ZONE_PX
-                            && cy < local_h - CORNER_DEAD_ZONE_PX
+                            && cy > corner_dead_zone_px
+                            && cy < local_h - corner_dead_zone_px
                         {
                             Some((
                                 ScreenEdge::Right,
@@ -578,8 +622,8 @@ impl ServerHub {
                             ))
                         } else if cx <= 1
                             && moved_left
-                            && cy > CORNER_DEAD_ZONE_PX
-                            && cy < local_h - CORNER_DEAD_ZONE_PX
+                            && cy > corner_dead_zone_px
+                            && cy < local_h - corner_dead_zone_px
                         {
                             Some((
                                 ScreenEdge::Left,
@@ -587,8 +631,8 @@ impl ServerHub {
                             ))
                         } else if cy <= 1
                             && moved_up
-                            && cx > CORNER_DEAD_ZONE_PX
-                            && cx < local_w - CORNER_DEAD_ZONE_PX
+                            && cx > corner_dead_zone_px
+                            && cx < local_w - corner_dead_zone_px
                         {
                             Some((
                                 ScreenEdge::Top,
@@ -596,8 +640,8 @@ impl ServerHub {
                             ))
                         } else if cy >= local_h - 2
                             && moved_down
-                            && cx > CORNER_DEAD_ZONE_PX
-                            && cx < local_w - CORNER_DEAD_ZONE_PX
+                            && cx > corner_dead_zone_px
+                            && cx < local_w - corner_dead_zone_px
                         {
                             Some((
                                 ScreenEdge::Bottom,
@@ -738,12 +782,13 @@ impl ServerHub {
         }
 
         self.ensure_capture_loop(state.clone());
-        self.ensure_clipboard_watcher();
+        self.ensure_clipboard_watcher(state.clone());
 
         let hub_bg = self.clone();
         let pid_bg = peer_id_hex.clone();
         let edge_tx = self.edge_hit_tx.clone();
         let remote_label = remote_name.clone();
+        let state_bg = state.clone();
 
         tauri::async_runtime::spawn(async move {
             let mut active_ep = Some(endpoint);
@@ -758,6 +803,9 @@ impl ServerHub {
 
                 // Reconnect supervisor when link dropped
                 if active_conn.is_none() {
+                    if !state_bg.effective_settings().auto_reconnect {
+                        break;
+                    }
                     connected_flag.store(false, Ordering::Release);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     if stop_reconnect.load(Ordering::Acquire) {
@@ -823,20 +871,27 @@ impl ServerHub {
                     let pid_data = pid_bg.clone();
                     let app_data = app.clone();
                     let from_lbl_base = remote_label.clone();
+                    let state_data = state_bg.clone();
                     tauri::async_runtime::spawn(async move {
                         while let Ok(ev) = dc.accept_next_data().await {
                             match ev {
                                 PeerDataEvent::Clipboard(payload) => {
-                                    let digest = hash_clipboard_payload(&payload);
-                                    if let Ok(mut prev) = hub_data.last_clipboard_hash.lock() {
-                                        *prev = Some(digest);
+                                    let dir = state_data.effective_settings().clipboard_direction;
+                                    if clipboard_allows_receive(&dir) {
+                                        let digest = hash_clipboard_payload(&payload);
+                                        if let Ok(mut prev) = hub_data.last_clipboard_hash.lock() {
+                                            *prev = Some(digest);
+                                        }
+                                        if let Ok(mut clip_guard) =
+                                            hub_data.clipboard_backend.lock()
+                                            && let Some(clip) = clip_guard.as_mut()
+                                        {
+                                            let _ = clip.apply_remote(&payload);
+                                        }
                                     }
-                                    if let Ok(mut clip_guard) = hub_data.clipboard_backend.lock()
-                                        && let Some(clip) = clip_guard.as_mut()
-                                    {
-                                        let _ = clip.apply_remote(&payload);
+                                    if clipboard_allows_send(&dir) {
+                                        hub_data.broadcast_clipboard(&payload, Some(&pid_data));
                                     }
-                                    hub_data.broadcast_clipboard(&payload, Some(&pid_data));
                                 }
                                 PeerDataEvent::FileStream(mut stream) => {
                                     let dst = dirs::download_dir()
@@ -844,11 +899,14 @@ impl ServerHub {
                                         .join("Driftpad");
                                     let app_rx = app_data.clone();
                                     let from_lbl = from_lbl_base.clone();
+                                    let rx_policy = transfer_policy_from_settings(
+                                        &state_data.effective_settings(),
+                                    );
                                     tauri::async_runtime::spawn(async move {
                                         let res = receive_file_stream(
                                             &mut stream,
                                             &dst,
-                                            &TransferPolicy::default(),
+                                            &rx_policy,
                                             |rel, done, total| {
                                                 let _ = app_rx.emit(
                                                     "driftpad://transfer-progress",
@@ -922,6 +980,9 @@ impl ServerHub {
                                     let pacer = Arc::clone(&hub_bg.pacer);
                                     let app_ev = app.clone();
                                     let target_lbl = remote_label.clone();
+                                    let tx_policy = transfer_policy_from_settings(
+                                        &state_bg.effective_settings(),
+                                    );
                                     tauri::async_runtime::spawn(async move {
                                         for path in paths {
                                             match plan_outgoing_path(&path).await {
@@ -943,10 +1004,11 @@ impl ServerHub {
                                                         );
                                                         match dc.open_file_stream().await {
                                                             Ok(mut stream) => {
-                                                                let res = send_file_stream(
+                                                                let res = send_file_stream_with_policy(
                                                                     &mut stream,
                                                                     &src_file,
                                                                     &offer,
+                                                                    &tx_policy,
                                                                     &pacer,
                                                                     |sent| {
                                                                         let _ = app_ev.emit(
@@ -1180,6 +1242,7 @@ pub(crate) async fn run_client_session(
     identity: DeviceIdentity,
     peer_id_hex: String,
     hub: ServerHub,
+    state: DaemonIpcState,
     app: AppHandle,
 ) {
     let mut stop_rx = hub.register_inbound_client(&peer_id_hex);
@@ -1223,28 +1286,35 @@ pub(crate) async fn run_client_session(
         let hash_rx = Arc::clone(&last_clip_hash);
         let dst_dir = downloads_dir.clone();
         let app_rx_base = app.clone();
+        let state_rx = state.clone();
         tauri::async_runtime::spawn(async move {
             while let Ok(ev) = dc.accept_next_data().await {
                 match ev {
                     PeerDataEvent::Clipboard(payload) => {
-                        let digest = hash_clipboard_payload(&payload);
-                        if let Ok(mut prev) = hash_rx.lock() {
-                            *prev = Some(digest);
-                        }
-                        if let Ok(mut guard) = clip_rx.lock()
-                            && let Some(clip) = guard.as_mut()
-                        {
-                            let _ = clip.apply_remote(&payload);
+                        if clipboard_allows_receive(
+                            &state_rx.effective_settings().clipboard_direction,
+                        ) {
+                            let digest = hash_clipboard_payload(&payload);
+                            if let Ok(mut prev) = hash_rx.lock() {
+                                *prev = Some(digest);
+                            }
+                            if let Ok(mut guard) = clip_rx.lock()
+                                && let Some(clip) = guard.as_mut()
+                            {
+                                let _ = clip.apply_remote(&payload);
+                            }
                         }
                     }
                     PeerDataEvent::FileStream(mut stream) => {
                         let dst = dst_dir.clone();
                         let app_rx = app_rx_base.clone();
+                        let rx_policy =
+                            transfer_policy_from_settings(&state_rx.effective_settings());
                         tauri::async_runtime::spawn(async move {
                             let res = receive_file_stream(
                                 &mut stream,
                                 &dst,
-                                &TransferPolicy::default(),
+                                &rx_policy,
                                 |rel, done, total| {
                                     let _ = app_rx.emit(
                                         "driftpad://transfer-progress",
@@ -1425,6 +1495,9 @@ pub(crate) async fn run_client_session(
                 }
             }
             _ = clip_tick.tick() => {
+                if !clipboard_allows_send(&state.effective_settings().clipboard_direction) {
+                    continue;
+                }
                 let maybe_payload = clip_backend
                     .lock()
                     .ok()

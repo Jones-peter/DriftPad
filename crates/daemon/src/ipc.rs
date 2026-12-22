@@ -327,6 +327,15 @@ impl DaemonIpcState {
             .unwrap_or_default()
     }
 
+    /// Returns a snapshot of the effective runtime settings (with organization policy applied).
+    #[must_use]
+    pub fn effective_settings(&self) -> crate::config::AppSettings {
+        self.config
+            .read()
+            .map(|c| c.settings.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns a reference to the backing trust store.
     #[must_use]
     pub const fn trust_store(&self) -> &TrustStore {

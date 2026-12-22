@@ -571,12 +571,14 @@ pub fn run() -> Result<(), tauri::Error> {
                             {
                                 let app_for_client = client_app_handle.clone();
                                 let hub_for_client = inbound_hub.clone();
+                                let state_for_client = listener_state.clone();
                                 tauri::async_runtime::spawn(async move {
                                     session_bridge::run_client_session(
                                         *conn,
                                         client_id,
                                         peer_hex,
                                         hub_for_client,
+                                        state_for_client,
                                         app_for_client,
                                     )
                                     .await;
