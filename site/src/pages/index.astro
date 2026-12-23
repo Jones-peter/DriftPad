@@ -182,12 +182,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         gap: 0.75rem;
       }
 
-      .studio-art {
-        width: 100%;
-        height: auto;
-        display: block;
-      }
-
       /* Alternating flat light sections */
       .band {
         padding: 4.75rem 1.5rem;
@@ -439,7 +433,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <main>
       <section class="hero">
         <div>
-          <span class="hero-kicker">Windows · macOS · Linux · MIT / Apache-2.0</span>
+          <span class="hero-kicker">Windows-first · Linux · macOS in progress · MIT / Apache-2.0</span>
           <h1>Your computers, one desk.</h1>
           <p class="hero-lead">
             Control multiple computers on your local network with a single mouse and keyboard.
@@ -457,14 +451,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         </div>
 
         <div>
-          <img
-            class="studio-art"
-            src={`${baseUrl}illustrations/hero-desk.png`}
-            alt="Desktop monitor and laptop side by side with a blue pointer crossing from one screen to the other"
-            width="1344"
-            height="756"
-            loading="eager"
-          />
         </div>
       </section>
 
@@ -579,7 +565,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               </g>
             </svg>
             <div class="crossing-meta">
-              <span>Rust engine · zero heap allocations on the input hot path</span>
+              <span>Rust engine · cumulative motion datagrams over QUIC</span>
               <span style="font-family: var(--font-mono);">Local panic hotkey: Ctrl+Alt+Shift+Esc</span>
             </div>
           </div>
@@ -600,14 +586,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             <span class="mono-line">QUIC stream priority: Input +100 · Clipboard +10 · Files -50</span>
           </div>
           <div>
-            <img
-              class="studio-art"
-              src={`${baseUrl}illustrations/file-transfer.png`}
-              alt="Folder moving across the gap between two screens with a green verification checkmark"
-              width="1344"
-              height="756"
-              loading="lazy"
-            />
           </div>
         </div>
       </section>
@@ -615,14 +593,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       <section id="security" class="band band--alt">
         <div class="container split split--media-left reveal">
           <div>
-            <img
-              class="studio-art"
-              src={`${baseUrl}illustrations/local-security.png`}
-              alt="Two computers linked directly on a local network through a padlock representing TLS 1.3"
-              width="1344"
-              height="756"
-              loading="lazy"
-            />
           </div>
           <div>
             <span class="kicker">Local network security</span>
@@ -630,8 +600,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             <p class="section-copy">
               Each computer generates a local Ed25519 X.509 certificate and derives a 9-digit
               connection number. First connection runs SPAKE2 bound to the TLS 1.3 channel
-              (RFC 9266) and pins the remote certificate fingerprint. Unknown or revoked keys are
-              rejected during the handshake.
+              (RFC 9266) and pins the remote certificate fingerprint. Revoked keys are rejected during the handshake. Pair only on networks you trust.
             </p>
             <span class="mono-line">UDP 24800 · QUIC TLS 1.3 mTLS · mDNS LAN discovery</span>
           </div>
@@ -666,6 +635,28 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         </div>
       </section>
 
+      <section id="compare" class="band">
+        <div class="container reveal">
+          <span class="kicker">How it compares</span>
+          <h2 class="section-title">Built for desks with more than one computer.</h2>
+          <table class="dl-table">
+            <thead><tr><th></th><th>DriftPad</th><th>Synergy</th><th>Input Leap / Barrier</th><th>Mouse Without Borders</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Price / licence</strong></td><td>Free, MIT/Apache-2.0</td><td>Paid</td><td>Free, GPL</td><td>Free, Windows only</td></tr>
+              <tr><td><strong>Encryption</strong></td><td>QUIC TLS 1.3 mTLS, pinned keys</td><td>TLS (Pro)</td><td>TLS optional</td><td>AES, shared key</td></tr>
+              <tr><td><strong>File transfer</strong></td><td>Resumable, BLAKE3-verified folders</td><td>Drag &amp; drop (Pro)</td><td>No</td><td>Copy/paste files</td></tr>
+              <tr><td><strong>Clipboard</strong></td><td>Text + images, mesh sync</td><td>Text + images</td><td>Text + images</td><td>Text + images</td></tr>
+              <tr><td><strong>Managed policy</strong></td><td>policy.json + Windows GPO registry</td><td>Business plans</td><td>No</td><td>No</td></tr>
+            </tbody>
+          </table>
+          <p class="section-copy">
+            Current limits, honestly: Windows is the reference platform; macOS and Wayland
+            capture are not production-ready yet, builds are unsigned, and both computers must
+            be on the same local network. See the support matrix before deploying to a team.
+          </p>
+        </div>
+      </section>
+
       <section id="download" class="band">
         <div class="container reveal">
           <span class="kicker">Download</span>
@@ -691,8 +682,8 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               </tr>
               <tr data-os="macos">
                 <td><strong>macOS 13+</strong></td>
-                <td style="font-family: var(--font-mono); font-size: 0.84rem;">.dmg (Apple Silicon)</td>
-                <td><a class="btn btn--secondary btn--sm" href={releaseUrl}>Download macOS</a></td>
+                <td style="font-family: var(--font-mono); font-size: 0.84rem;">Build from source (installer in progress)</td>
+                <td><a class="btn btn--secondary btn--sm" href={releaseUrl}>macOS status</a></td>
               </tr>
               <tr data-os="linux">
                 <td><strong>Linux</strong></td>

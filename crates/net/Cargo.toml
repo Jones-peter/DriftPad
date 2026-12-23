@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
-driftpad-core.workspace = true
 driftpad-protocol.workspace = true
 mdns-sd.workspace = true
 quinn.workspace = true

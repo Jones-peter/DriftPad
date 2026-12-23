@@ -4,20 +4,27 @@ pub mod discovery;
 pub mod error;
 pub mod identity;
 pub mod pairing;
+pub mod rate_limit;
 pub mod transport;
 pub mod trust;
 
-pub use discovery::{DiscoveredLanPeer, LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4};
+pub use discovery::{
+    CAP_PAIR_CONSENT_V1, DiscoveredLanPeer, LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4,
+};
 pub use error::NetError;
 pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};
-pub use pairing::{pair_as_client, pair_as_server, peer_cert_fingerprint};
+pub use pairing::{
+    handle_pairing_request_as_server, pair_as_client, pair_as_server, pairing_confirmation_code,
+    peer_cert_fingerprint, request_pairing_as_client,
+};
+pub use rate_limit::PairingRateLimiter;
 pub use transport::{
     IncomingQuicEvent, LatencySummary, PeerConnection, PeerDataChannel, PeerDataEvent,
     PeerHotEvent, PeerInboundEvent, QuicBiStream, QuicEndpoint, benchmark_loopback_quic,
 };
 pub use trust::{
-    DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, TrustStore, TrustedPeer,
-    generate_pairing_code,
+    DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, PendingPairingRequest,
+    TrustStore, TrustedPeer, generate_pairing_code,
 };
 
 /// Default link heartbeat and pairing timing constraints.

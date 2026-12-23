@@ -6,13 +6,13 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use driftpad_core::HeldInputSet;
 use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -55,6 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::motion::{MotionSourceArbiter, is_log_worthy_count};
 use crate::windows_keymap::{hid_to_scancode, scancode_to_hid};
 use crate::{
     InputCaptureBackend, InputInjectionBackend, MonitorBackend, PlatformCapabilities,
@@ -196,11 +197,82 @@ pub fn register_input_wake(callback: Arc<dyn Fn() + Send + Sync>) {
     let _ = INPUT_WAKE.set(callback);
 }
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static RAWINPUT_REL_SEQ: AtomicU64 = AtomicU64::new(0);
-static LAST_SEEN_RAW_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Single source of truth for motion: relative Raw Input vs the LL-hook
+/// fallback (Precision Touchpads). See `motion::MotionSourceArbiter` — the
+/// previous sequence-change check double-counted whenever the hook callback
+/// ran before `WM_INPUT` for the same physical move. Both callbacks run on
+/// the hook thread, so this mutex is effectively uncontended.
+static MOTION_ARBITER: Mutex<MotionSourceArbiter> = Mutex::new(MotionSourceArbiter::new());
 static HAS_HOOK_POS: AtomicBool = AtomicBool::new(false);
 static LAST_HOOK_X: AtomicI32 = AtomicI32::new(0);
 static LAST_HOOK_Y: AtomicI32 = AtomicI32::new(0);
+
+/// Monotonic milliseconds for the motion arbiter (process-relative).
+fn motion_now_ms() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn arbiter_on_raw(dx: i32, dy: i32) -> Option<(i32, i32)> {
+    let now = motion_now_ms();
+    match MOTION_ARBITER.lock() {
+        Ok(mut arbiter) => arbiter.on_raw(now, dx, dy),
+        // Poisoned lock: raw counts are still the best available source.
+        Err(_) => Some((dx, dy)),
+    }
+}
+
+fn arbiter_on_hook(dx: i32, dy: i32) -> Option<(i32, i32)> {
+    let now = motion_now_ms();
+    match MOTION_ARBITER.lock() {
+        Ok(mut arbiter) => arbiter.on_hook(now, dx, dy),
+        // Poisoned lock: drop hook deltas rather than risk double-counting
+        // against Raw Input.
+        Err(_) => None,
+    }
+}
+
+fn arbiter_reset() {
+    if let Ok(mut arbiter) = MOTION_ARBITER.lock() {
+        arbiter.reset();
+    }
+    HAS_HOOK_POS.store(false, Ordering::Release);
+}
+
+/// Cumulative `SendInput` failures (returned fewer inputs than requested).
+static SENDINPUT_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Cumulative `SetCursorPos` failures during injection/warp.
+static SET_CURSOR_POS_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Keys/buttons dropped because they have no scancode/button mapping.
+static UNMAPPED_INPUT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Total `SendInput` failures since process start (diagnostics).
+#[must_use]
+pub fn sendinput_failure_count() -> u64 {
+    SENDINPUT_FAILURES.load(Ordering::Acquire)
+}
+
+/// Total `SetCursorPos` injection failures since process start.
+#[must_use]
+pub fn set_cursor_pos_failure_count() -> u64 {
+    SET_CURSOR_POS_FAILURES.load(Ordering::Acquire)
+}
+
+/// Records an injection failure: atomic counter + rate-limited stderr log
+/// (first occurrence, then every 100th) including the Win32 error code.
+/// `SendInput` returning 0 commonly means UIPI blocked injection into an
+/// elevated window, or the desktop is locked / on the secure desktop.
+fn record_injection_failure(counter: &AtomicU64, what: &str) {
+    let count = counter.fetch_add(1, Ordering::AcqRel) + 1;
+    if is_log_worthy_count(count) {
+        #[allow(unsafe_code)]
+        // SAFETY: `GetLastError` reads thread-local state set by the failed call.
+        let err = unsafe { GetLastError() };
+        eprintln!(
+            "driftpad: {what} failed (count={count}, win32_error={err});              if the target window is elevated or the desktop is locked,              Windows blocks synthetic input"
+        );
+    }
+}
 
 /// Windows monitor provider using `EnumDisplayMonitors` + `GetDpiForMonitor`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -320,7 +392,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 WM_KEYUP | WM_SYSKEYUP => false,
                 _ => (kb.flags & LLKHF_UP) == 0,
             };
-            if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended) {
+            if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended)
+                .or_else(|| crate::windows_keymap::vk_to_hid(kb.vkCode))
+            {
                 let _ = HOOK_RING.push(RawInputEvent::Key { usage, pressed });
             }
             if SUPPRESS_LOCAL.load(Ordering::Acquire) {
@@ -383,21 +457,29 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     let cur_x = ms.pt.x;
                     let cur_y = ms.pt.y;
                     let suppressed = SUPPRESS_LOCAL.load(Ordering::Acquire);
-                    let raw_seq = RAWINPUT_REL_SEQ.load(Ordering::Acquire);
-                    let prev_raw_seq = LAST_SEEN_RAW_SEQ.swap(raw_seq, Ordering::AcqRel);
                     let had_pos = HAS_HOOK_POS.swap(true, Ordering::AcqRel);
                     let prev_x = LAST_HOOK_X.load(Ordering::Acquire);
                     let prev_y = LAST_HOOK_Y.load(Ordering::Acquire);
                     if !suppressed || !had_pos {
+                        // Not suppressed: cursor really moves to (cur_x, cur_y),
+                        // so the next delta is relative to it. Suppressed: the
+                        // cursor stays parked, `ms.pt` is parked+delta, and the
+                        // parked position must remain the delta origin.
                         LAST_HOOK_X.store(cur_x, Ordering::Release);
                         LAST_HOOK_Y.store(cur_y, Ordering::Release);
                     }
-                    // Precision Touchpads often bypass relative WM_INPUT; fall back to WH_MOUSE_LL deltas.
-                    if had_pos && raw_seq == prev_raw_seq {
+                    if had_pos {
                         let dx = cur_x.saturating_sub(prev_x);
                         let dy = cur_y.saturating_sub(prev_y);
                         if dx != 0 || dy != 0 {
-                            Some(RawInputEvent::MouseMoveDelta { dx, dy })
+                            // The arbiter decides whether hook deltas are the
+                            // authoritative source (touchpad) or a duplicate of
+                            // Raw Input (mouse) — never both.
+                            arbiter_on_hook(dx, dy).map(|(dx, dy)| RawInputEvent::MouseMoveDelta {
+                                dx,
+                                dy,
+                                raw_counts: false,
+                            })
                         } else {
                             None
                         }
@@ -453,11 +535,14 @@ unsafe extern "system" fn raw_input_wnd_proc(
                 // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE` selects the `mouse` union arm.
                 let mouse = unsafe { raw.data.mouse };
                 // Only emit relative Raw Input deltas (bit 0 = MOUSE_MOVE_ABSOLUTE).
-                if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-                    RAWINPUT_REL_SEQ.fetch_add(1, Ordering::Release);
+                if (mouse.usFlags & 1) == 0
+                    && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                    && let Some((dx, dy)) = arbiter_on_raw(mouse.lLastX, mouse.lLastY)
+                {
                     let _ = HOOK_RING.push(RawInputEvent::MouseMoveDelta {
-                        dx: mouse.lLastX,
-                        dy: mouse.lLastY,
+                        dx,
+                        dy,
+                        raw_counts: true,
                     });
                 }
             }
@@ -498,6 +583,7 @@ impl WindowsCaptureBackend {
         }
         HOOK_RING.clear();
         SUPPRESS_LOCAL.store(false, Ordering::Release);
+        arbiter_reset();
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<u32, PlatformError>>();
         let handle = thread::Builder::new()
@@ -632,6 +718,12 @@ impl InputCaptureBackend for WindowsCaptureBackend {
 
     fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError> {
         SUPPRESS_LOCAL.store(suppress, Ordering::Release);
+        if !suppress {
+            // The cursor is about to be warped back locally; the next hook
+            // move must establish a fresh position instead of computing a
+            // huge delta from the parked suppression position.
+            HAS_HOOK_POS.store(false, Ordering::Release);
+        }
         if suppress {
             // Park the suppressed local cursor at the center of the primary screen so Precision
             // Touchpad WM_MOUSEMOVE deltas are never clamped against a screen edge.
@@ -668,7 +760,9 @@ impl InputCaptureBackend for WindowsCaptureBackend {
         #[allow(unsafe_code)]
         // SAFETY: `SetCursorPos` takes plain screen coordinates and has no pointer preconditions.
         let ok = unsafe { SetCursorPos(abs_x, abs_y) };
+        HAS_HOOK_POS.store(false, Ordering::Release);
         if ok == 0 {
+            record_injection_failure(&SET_CURSOR_POS_FAILURES, "SetCursorPos(local warp)");
             Err(PlatformError::HookFailure)
         } else {
             Ok(())
@@ -736,13 +830,16 @@ impl WindowsInjectionBackend {
         }
     }
 
-    fn send_single_input(input: INPUT) -> Result<(), PlatformError> {
+    fn send_single_input(input: INPUT, what: &'static str) -> Result<(), PlatformError> {
         #[allow(unsafe_code)]
         // SAFETY: `&input` points to a single valid initialized `INPUT` struct of `size_of::<INPUT>()`.
         let sent = unsafe { SendInput(1, &raw const input, size_of::<INPUT>() as i32) };
         if sent == 1 {
             Ok(())
         } else {
+            // Previously swallowed: a blocked SendInput (UIPI/elevated
+            // target, locked desktop) looked exactly like a dead keyboard.
+            record_injection_failure(&SENDINPUT_FAILURES, what);
             Err(PlatformError::HookFailure)
         }
     }
@@ -770,8 +867,9 @@ impl InputInjectionBackend for WindowsInjectionBackend {
         self.refresh_monitors_if_stale();
         let (min_x, min_y, max_x, max_y) = self.virtual_bounds;
 
-        // Move 1:1 via SetCursorPos so Windows does not apply a second non-linear pointer
-        // acceleration curve on top of the host's already-scaled mouse/touchpad motion.
+        // Deltas arrive already gain-scaled to pixels by the sender (see
+        // `motion::PointerGain`); move via SetCursorPos so Windows does not
+        // apply a second non-linear pointer acceleration curve on top.
         let target_x = if min_x < max_x {
             pt.x.saturating_add(dx)
                 .clamp(min_x, max_x.saturating_sub(1))
@@ -789,6 +887,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
         // SAFETY: `SetCursorPos` takes plain screen coordinates and has no pointer preconditions.
         let ok = unsafe { SetCursorPos(target_x, target_y) };
         if ok == 0 {
+            record_injection_failure(&SET_CURSOR_POS_FAILURES, "SetCursorPos(move)");
             return Err(PlatformError::HookFailure);
         }
 
@@ -820,6 +919,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
         // SAFETY: `SetCursorPos` takes plain screen coordinates.
         let ok = unsafe { SetCursorPos(abs_x, abs_y) };
         if ok == 0 {
+            record_injection_failure(&SET_CURSOR_POS_FAILURES, "SetCursorPos(warp)");
             Err(PlatformError::HookFailure)
         } else {
             Ok(())
@@ -841,7 +941,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
                     },
                 },
             };
-            Self::send_single_input(input)?;
+            Self::send_single_input(input, "SendInput(scroll)")?;
         }
         if dx != 0 {
             let input = INPUT {
@@ -857,7 +957,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
                     },
                 },
             };
-            Self::send_single_input(input)?;
+            Self::send_single_input(input, "SendInput(scroll)")?;
         }
         Ok(())
     }
@@ -874,7 +974,10 @@ impl InputInjectionBackend for WindowsInjectionBackend {
             (3, false) => (MOUSEEVENTF_XUP, 1u32),
             (4, true) => (MOUSEEVENTF_XDOWN, 2u32),
             (4, false) => (MOUSEEVENTF_XUP, 2u32),
-            _ => return Ok(()),
+            _ => {
+                record_injection_failure(&UNMAPPED_INPUT_DROPS, "inject_button(unknown button)");
+                return Ok(());
+            }
         };
         if pressed {
             self.held.press_button(button);
@@ -894,11 +997,12 @@ impl InputInjectionBackend for WindowsInjectionBackend {
                 },
             },
         };
-        Self::send_single_input(input)
+        Self::send_single_input(input, "SendInput(button)")
     }
 
     fn inject_key(&mut self, usage: HidUsage, pressed: bool) -> Result<(), PlatformError> {
         let Some((scancode, extended)) = hid_to_scancode(usage) else {
+            record_injection_failure(&UNMAPPED_INPUT_DROPS, "inject_key(no scancode mapping)");
             return Ok(());
         };
         if pressed {
@@ -925,7 +1029,7 @@ impl InputInjectionBackend for WindowsInjectionBackend {
                 },
             },
         };
-        Self::send_single_input(input)
+        Self::send_single_input(input, "SendInput(key)")
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {

@@ -2,6 +2,22 @@
 
 All notable changes to Driftpad are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Structured logging** (`crates/daemon/src/logging.rs`): levels via `DRIFTPAD_LOG`, stderr + `<data-dir>/logs/driftpad.log` with size rotation (5 MiB, 4 backups). Wired into `driftpadd run` and the desktop app. No new dependencies; never logs per input event.
+- **Health/status**: daemon IPC `Status`/`UiSnapshot` now carry `health` (uptime, paired/revoked peer counts, QUIC listener state, cumulative input counters from `crates/core::InputCounters`); `driftpad status` prints it and Settings shows a Doctor/health section. Per-peer RTT was already in the UI. Input counters read zero until the session bridge increments the shared counters (tracked in ARCHITECTURE.md).
+- **Graceful Disconnect**: per-device Disconnect button (Home) + `disconnect_peer` Tauri command — returns control locally, stops auto-reconnect, severs the session, keeps pairing (unlike Revoke/Delete); recorded in the audit log as `peer_disconnected`. Tray "Return Control Local" now actually forces local control in the engine (previously IPC-only).
+- **`driftpad doctor [--json]`**: session/capture/inject/clipboard capability, outstanding OS permissions, data-dir writability, config validity, trust store, UDP listen-port probe, firewall guidance (UDP 24800 + 24801; rule verification needs elevation, reported as unknown), privilege/service state, policy, log path. Non-zero exit on failures.
+
+### Removed
+- Dead `onboarding_completed` config field (never read; old configs still parse), unused `daemon_status` Tauri command, and unused crate dependencies (`driftpad-cli`: core/protocol; `driftpad-daemon`: transfer; desktop: blake3/serde_json).
+- Stale README claims (core "layout geometry", platform "drag", daemon "headless engine", deleted `perf_budget` test) and the browser-preview fallback claiming native drag works.
+
+### Known gaps (unchanged)
+- Pairing consent / identifier-not-secret and motion-channel work are in progress in parallel branches — not claimed here.
+- Wayland capture/injection remains a stub; macOS remains untested; no native drag; unsigned builds.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

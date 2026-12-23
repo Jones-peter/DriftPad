@@ -3,16 +3,21 @@ import { AppHeader, type ActiveTab } from "./components/shell/AppHeader";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
+import { ActionButton } from "./components/ui/ActionButton";
+import { PairingIllustration } from "./components/ui/Illustrations";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import {
   connectByConnectionNumber,
   createFallbackSnapshot,
   deletePeer,
+  disconnectPeer,
   fetchDiscoveredLanPeers,
   fetchLivePeerMetrics,
+  fetchPendingPairingRequest,
   fetchUiSnapshot,
   panicRelease,
   persistUiConfig,
+  respondToPairingRequest,
   revokePeer,
   sendPathsToPeer,
   setTransfersPaused,
@@ -21,6 +26,7 @@ import {
   type DaemonPersistentConfig,
   type DiscoveredLanPeer,
   type LivePeerMetric,
+  type PendingPairingRequest,
   type TransferProgressEvent,
   type UiSnapshotData,
 } from "./daemonClient";
@@ -58,6 +64,21 @@ function MainApp() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [pendingPairing, setPendingPairing] = useState<PendingPairingRequest | null>(() =>
+    // Dev-only consent-dialog preview (?pairingMock=1); never in production.
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("pairingMock") === "1"
+      ? {
+          id: 0,
+          peer_name: "Studio Laptop",
+          fingerprint_hex: "",
+          remote_address: "192.168.1.42",
+          confirmation_code: "418 207",
+          expires_at_unix_s: 0,
+        }
+      : null,
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -91,11 +112,25 @@ function MainApp() {
     });
 
     const pollId = window.setInterval(() => {
+      // Refresh the snapshot too, so inbound pairings/connections show up on
+      // the home radar (trusted-peer names, own status) without a manual action.
+      void fetchUiSnapshot().then((loaded) => {
+        // Keep the local config: it is edited optimistically in Settings/Desk
+        // and persisted async, so a poll must not revert an in-flight edit.
+        if (active) setSnapshot((prev) => ({ ...loaded, config: prev.config }));
+      });
       void fetchDiscoveredLanPeers().then((nearby) => {
         if (active) setDiscoveredPeers(nearby);
       });
       void fetchLivePeerMetrics().then((metrics) => {
         if (active) setLiveMetrics(metrics);
+      });
+      void fetchPendingPairingRequest().then((req) => {
+        // Keep the dev-only preview (?pairingMock=1) from being polled away.
+        const devPreview =
+          import.meta.env.DEV &&
+          new URLSearchParams(window.location.search).get("pairingMock") === "1";
+        if (active && !devPreview) setPendingPairing(req);
       });
     }, 1500);
 
@@ -182,6 +217,53 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
+      {pendingPairing && (
+        <div className="dp-modal-backdrop">
+          <div
+            className="dp-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="Pairing request"
+          >
+            <PairingIllustration size={76} />
+            <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to pair</h2>
+            <p className="dp-modal-sub">
+              It will control this computer's mouse and keyboard.
+            </p>
+            <div className="dp-modal-code">
+              <span className="dp-modal-code-label">Confirmation code</span>
+              <span className="dp-mono dp-modal-code-value">
+                {pendingPairing.confirmation_code}
+              </span>
+              <span className="dp-modal-code-hint">
+                Accept only if this matches the other computer. Auto-rejects in 30s.
+              </span>
+            </div>
+            <div className="dp-modal-actions">
+              <ActionButton
+                onClick={() => {
+                  void respondToPairingRequest(pendingPairing.id, false);
+                  setPendingPairing(null);
+                  pushToast("warn", "Pairing rejected");
+                }}
+              >
+                Reject
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                onClick={() => {
+                  void respondToPairingRequest(pendingPairing.id, true);
+                  setPendingPairing(null);
+                  pushToast("ok", "Pairing accepted", `${pendingPairing.peer_name} is now trusted.`);
+                }}
+              >
+                Accept
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="dp-main-scroll">
         {activeTab === "home" && (
           <HomePage
@@ -197,17 +279,23 @@ function MainApp() {
               return msg;
             }}
             onArrange={() => setActiveTab("arrange")}
+            onDisconnectPeer={async (peerIdHex) => {
+              await disconnectPeer(peerIdHex);
+              setSnapshot(await fetchUiSnapshot());
+              setLiveMetrics(await fetchLivePeerMetrics());
+              pushToast("info", "Disconnected");
+            }}
             onRevokePeer={async (peerIdHex) => {
               await revokePeer(peerIdHex);
               setSnapshot(await fetchUiSnapshot());
               setLiveMetrics(await fetchLivePeerMetrics());
-              pushToast("warn", "Device revoked", "Disconnected peer. Click Connect anytime to re-pair.");
+              pushToast("warn", "Device revoked");
             }}
             onDeletePeer={async (peerIdHex) => {
               await deletePeer(peerIdHex);
               setSnapshot(await fetchUiSnapshot());
               setLiveMetrics(await fetchLivePeerMetrics());
-              pushToast("info", "Device removed", "Removed from previously connected systems.");
+              pushToast("info", "Device removed");
             }}
             onToast={pushToast}
           />

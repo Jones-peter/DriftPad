@@ -7,10 +7,27 @@ use driftpad_daemon::{
 use driftpad_net::{PairingGate, TrustStore};
 use driftpad_platform::{IpcEndpointConfig, LocalIpcListener};
 
+/// Bound each IPC exchange so a wedged pipe/socket fails the test
+/// instead of hanging CI until the job timeout.
+async fn bounded<F: std::future::Future>(what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(30), fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within 30 s"))
+}
+
 #[tokio::test]
 async fn authenticated_local_ipc_serves_commands_and_rejects_wrong_token() {
-    let unique = format!("ipc-test-{}", std::process::id());
+    // Unique per invocation, not just per pid: on Windows the endpoint is
+    // a named pipe created with `first_pipe_instance(true)`, so a stale
+    // pipe from a crashed run plus pid reuse would fail the bind; on Unix
+    // a leftover socket/token dir would be reused.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique = format!("ipc-test-{}-{nanos}", std::process::id());
     let temp_dir = std::env::temp_dir().join(&unique);
+    let _ = std::fs::remove_dir_all(&temp_dir);
     let config = IpcEndpointConfig::for_test(&temp_dir, &unique);
     let token = config.load_or_create_token().unwrap();
 
@@ -24,9 +41,12 @@ async fn authenticated_local_ipc_serves_commands_and_rejects_wrong_token() {
     });
 
     // 1. Valid token -> GetStatus succeeds
-    let status = send_ipc_command(&config, token.clone(), DaemonCommand::GetStatus)
-        .await
-        .unwrap();
+    let status = bounded(
+        "IPC GetStatus",
+        send_ipc_command(&config, token.clone(), DaemonCommand::GetStatus),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         status,
         IpcResponse::Status {
@@ -37,10 +57,13 @@ async fn authenticated_local_ipc_serves_commands_and_rejects_wrong_token() {
     ));
 
     // 2. Valid token -> OpenPairing returns 6-digit code
-    let opened = send_ipc_command(
-        &config,
-        token.clone(),
-        DaemonCommand::OpenPairing { ttl_secs: 60 },
+    let opened = bounded(
+        "IPC OpenPairing",
+        send_ipc_command(
+            &config,
+            token.clone(),
+            DaemonCommand::OpenPairing { ttl_secs: 60 },
+        ),
     )
     .await
     .unwrap();
@@ -54,15 +77,18 @@ async fn authenticated_local_ipc_serves_commands_and_rejects_wrong_token() {
     }
 
     // 3. Invalid bearer token -> Unauthorized
-    let rejected = send_ipc_command(
-        &config,
-        "wrong-token-value".to_owned(),
-        DaemonCommand::GetStatus,
+    let rejected = bounded(
+        "IPC wrong-token GetStatus",
+        send_ipc_command(
+            &config,
+            "wrong-token-value".to_owned(),
+            DaemonCommand::GetStatus,
+        ),
     )
     .await
     .unwrap();
     assert_eq!(rejected, IpcResponse::Unauthorized);
 
-    server_task.await.unwrap();
+    bounded("IPC server task", server_task).await.unwrap();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

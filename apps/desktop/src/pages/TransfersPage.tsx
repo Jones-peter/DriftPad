@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import { GroupedIconBadge, GroupedRow, GroupedSection } from "../components/ui/GroupedSection";
-import { ComputerIcon, FolderIcon, TransferIcon, UploadIcon } from "../components/ui/Icons";
+import { ComputerIcon, FolderIcon, TransferIcon } from "../components/ui/Icons";
+import { DeviceIllustration, TransferIllustration } from "../components/ui/Illustrations";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import type { ToastKind } from "../components/ui/ToastStack";
 import {
@@ -133,9 +134,6 @@ export function TransfersPage({
           <h2 className="dp-page-heading" style={{ marginBottom: "0.15rem" }}>
             {t("transfers.title")}
           </h2>
-          <p className="dp-row-desc">
-            Direct LAN QUIC file transfer with BLAKE3 integrity verification and automatic resume.
-          </p>
         </div>
         <div className="dp-row-right">
           <ActionButton size="sm" onClick={() => void openDownloadsFolder()}>
@@ -159,7 +157,6 @@ export function TransfersPage({
               </GroupedIconBadge>
             }
             title="No connected computers"
-            description="Connect a remote computer on the Home tab to send files over QUIC."
             trailing={
               <ActionButton variant="primary" size="sm" onClick={onGoHome}>
                 Go to Home
@@ -177,9 +174,7 @@ export function TransfersPage({
                   className={`dp-target-pill ${selected ? "dp-target-pill--active" : ""}`}
                   onClick={() => setSelectedPeerHex(peer.peer_id_hex)}
                 >
-                  <span className="dp-screen-num dp-screen-num--active">
-                    {metric.screen_number}
-                  </span>
+                  <DeviceIllustration tone={metric.screen_number} size={34} />
                   <div className="dp-row-text">
                     <strong>{peer.display_name}</strong>
                     <span className="dp-row-desc">Connected · {metric.rtt_ms} ms</span>
@@ -193,9 +188,7 @@ export function TransfersPage({
 
       <GroupedSection title="Send files">
         <div className={`dp-dropzone ${isDragOver ? "dp-dropzone--active" : ""}`}>
-          <div className="dp-dropzone-icon">
-            <UploadIcon size={22} />
-          </div>
+          <TransferIllustration size={88} />
           <div className="dp-dropzone-copy">
             <strong>
               {isDragOver
@@ -204,9 +197,6 @@ export function TransfersPage({
                   ? `Drop files here to send to ${effectivePeer.peer.display_name}`
                   : "Drop files here or choose files from your computer"}
             </strong>
-            <p className="dp-row-desc">
-              Files are streamed over encrypted QUIC and saved safely to the remote Downloads folder.
-            </p>
           </div>
           <ActionButton
             variant="primary"
@@ -222,7 +212,7 @@ export function TransfersPage({
             <input
               type="text"
               className="dp-input dp-mono"
-              placeholder="Or paste a local file or folder path..."
+              placeholder="Paste a file or folder path"
               value={sendPathInput}
               onChange={(e) => setSendPathInput(e.target.value)}
               onKeyDown={(e) => {

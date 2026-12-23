@@ -18,6 +18,7 @@ import {
   ShieldIcon,
   SlidersIcon,
 } from "../components/ui/Icons";
+import { DeviceIllustration } from "../components/ui/Illustrations";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -77,22 +78,10 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     description: "Prevents accidental screen switches when clicking window close corners.",
   },
   {
-    id: "double_tap_edge",
+    id: "pointer_gain_percent",
     category: "switching",
-    title: "Double-tap edge to switch",
-    description: "Require bumping the screen edge twice before crossing.",
-  },
-  {
-    id: "fullscreen_protection",
-    category: "switching",
-    title: "Game & fullscreen protection",
-    description: "Keep the cursor locked locally while a fullscreen game or video is focused.",
-  },
-  {
-    id: "translate_ctrl_cmd",
-    category: "keyboard",
-    title: "Translate Ctrl <-> Cmd",
-    description: "Map Windows/Linux Ctrl shortcuts to macOS Command automatically.",
+    title: "Remote pointer speed (%)",
+    description: "How far the remote cursor moves per mouse count. 175% matches typical Windows pointer feel; 100% is raw 1:1.",
   },
   {
     id: "natural_scroll",
@@ -147,18 +136,6 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     category: "security",
     title: "Export audit log (JSON)",
     description: "Export BLAKE3-chained pairing, connection, and file transfer metadata.",
-  },
-  {
-    id: "autostart",
-    category: "appearance",
-    title: "Launch at sign-in",
-    description: "Start Driftpad in the system tray automatically when you log in.",
-  },
-  {
-    id: "cursor_ripple",
-    category: "appearance",
-    title: "Cursor crossing indicator",
-    description: "Briefly highlight the cursor when crossing onto another computer.",
   },
   {
     id: "diagnostics_export",
@@ -245,6 +222,31 @@ export function SettingsPage({
               onUpdateConfig((cfg) => ({
                 ...cfg,
                 settings: { ...cfg.settings, corner_dead_zone_dip: Number(e.target.value) || 0 },
+              }))
+            }
+          />
+        );
+      case "pointer_gain_percent":
+        return (
+          <input
+            type="number"
+            min={25}
+            max={400}
+            step={25}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.pointer_gain_percent ?? 175}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: {
+                  ...cfg.settings,
+                  pointer_gain_percent: Math.min(
+                    400,
+                    Math.max(25, Number(e.target.value) || 175),
+                  ),
+                },
               }))
             }
           />
@@ -372,14 +374,9 @@ export function SettingsPage({
             {checkingUpdate ? "Checking..." : t("action.checkUpdates")}
           </ActionButton>
         );
-      case "double_tap_edge":
-      case "fullscreen_protection":
-      case "translate_ctrl_cmd":
       case "natural_scroll":
       case "lan_discovery_enabled":
       case "auto_reconnect":
-      case "autostart":
-      case "cursor_ripple":
         return (
           <ToggleSwitch
             label={item.title}
@@ -417,7 +414,7 @@ export function SettingsPage({
 
         <div className="dp-ios-profile">
           <span className="dp-ios-avatar">
-            <ComputerIcon size={18} />
+            <DeviceIllustration tone="self" size={34} variant="monitor" />
           </span>
           <div className="dp-ios-profile-meta">
             <span className="dp-ios-profile-name">{snapshot.config.machine_name}</span>
@@ -491,7 +488,7 @@ export function SettingsPage({
                 </GroupedIconBadge>
               }
               title={t("home.connectionNumber")}
-              description="Permanent 9-digit LAN address for this computer."
+              description="This computer's 9-digit number."
               trailing={
                 <>
                   <span className="dp-mono">{snapshot.connection_number}</span>
@@ -504,6 +501,74 @@ export function SettingsPage({
                 </>
               }
             />
+          </GroupedSection>
+        )}
+
+
+        {showNetworkSummary && (
+          <GroupedSection title="Doctor / health">
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone="slate">
+                  <ActivityIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title="Platform session"
+              description={`${snapshot.platform_report.os} · ${snapshot.platform_report.session} · ${snapshot.platform_report.compositor_detail}`}
+              trailing={
+                <StatusBadge
+                  tone={
+                    snapshot.platform_report.can_capture_input ||
+                    snapshot.platform_report.can_inject_input
+                      ? "ok"
+                      : "warn"
+                  }
+                >
+                  capture {snapshot.platform_report.can_capture_input ? "yes" : "no"} · inject{" "}
+                  {snapshot.platform_report.can_inject_input ? "yes" : "no"} · clipboard{" "}
+                  {snapshot.platform_report.can_sync_clipboard ? "yes" : "no"}
+                </StatusBadge>
+              }
+            />
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone="blue">
+                  <NetworkIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title="Link health"
+              description={`Firewall: allow UDP ${snapshot.config.settings.listen_port} + 24801.`}
+              trailing={
+                <span className="dp-mono">
+                  up {snapshot.health.uptime_secs}s · {snapshot.health.paired_peers} paired
+                </span>
+              }
+            />
+            {snapshot.platform_report.required_permissions.map((perm) => (
+              <GroupedRow
+                key={perm}
+                icon={
+                  <GroupedIconBadge tone="amber">
+                    <ShieldIcon size={15} />
+                  </GroupedIconBadge>
+                }
+                title="Permission required"
+                description={perm}
+                trailing={<StatusBadge tone="warn">action needed</StatusBadge>}
+              />
+            ))}
+            {snapshot.platform_report.notes.map((note) => (
+              <GroupedRow
+                key={note}
+                icon={
+                  <GroupedIconBadge tone="slate">
+                    <ActivityIcon size={15} />
+                  </GroupedIconBadge>
+                }
+                title="Platform note"
+                description={note}
+              />
+            ))}
           </GroupedSection>
         )}
 

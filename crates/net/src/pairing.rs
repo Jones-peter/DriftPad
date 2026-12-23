@@ -1,14 +1,23 @@
-//! TLS-1.3-channel-bound SPAKE2 pairing over QUIC (RFC 9266 exporter + Ed25519Group).
+//! Pairing over QUIC: host-consent requests (primary) and TLS-1.3-channel-bound
+//! SPAKE2 with a one-time 6-digit code (alternative, host-opened window only).
+//!
+//! The 9-digit Connection Number is a public identifier broadcast in LAN
+//! discovery; it is never a pairing secret. Unknown peers pair only after
+//! the host user explicitly accepts a prompt (30 s timeout, rate-limited),
+//! or by proving knowledge of a fresh one-time code the host chose to show.
 
 use std::time::Duration;
 
-use driftpad_protocol::MAX_PEER_NAME_BYTES;
+use driftpad_protocol::{
+    MAX_PAIRING_MESSAGE_BYTES, MAX_PEER_NAME_BYTES, PAIRING_STREAM_PREFACE, PairingMessage,
+    PairingRejectReason, ProtocolVersion,
+};
 use rustls_pki_types::CertificateDer;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 use crate::error::NetError;
 use crate::identity::{CertFingerprint, DeviceIdentity};
-use crate::trust::{PairingGate, TrustStore, TrustedPeer};
+use crate::trust::{PairingGate, TrustStore, TrustedPeer, ring_crypto_provider};
 
 const PAIRING_EXPORTER_LABEL: &[u8] = b"EXPORTER-driftpad-spake2-v1";
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -135,6 +144,13 @@ pub async fn pair_as_client(
     trust_store: &TrustStore,
     code: &str,
 ) -> Result<TrustedPeer, NetError> {
+    // The 9-digit Connection Number is an identifier, not a secret: refuse
+    // it (and anything that is not a one-time 6-digit code) as a password.
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NetError::PairingFailed(
+            "pairing code must be the one-time 6-digit code shown on the other computer; the 9-digit Connection Number is only an identifier",
+        ));
+    }
     let server_fp = peer_cert_fingerprint(conn)?;
     let tls_binding = export_tls_binding(conn)?;
     let (id_a, id_b) =
@@ -202,6 +218,12 @@ pub async fn pair_as_server_with_prefix(
     };
 
     let client_fp = peer_cert_fingerprint(conn)?;
+    let rate_key = format!("{}@{}", client_fp.to_hex(), conn.remote_address().ip());
+    if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
+        return Err(NetError::PairingFailed(
+            "pairing rate limit exceeded; try again later",
+        ));
+    }
     let tls_binding = export_tls_binding(conn)?;
     let (id_a, id_b) =
         derive_channel_identities(&tls_binding, &client_fp, &local_identity.fingerprint());
@@ -229,6 +251,7 @@ pub async fn pair_as_server_with_prefix(
 
         if blake3::Hash::from_bytes(peer_tag) != expected_client_tag {
             pairing_gate.record_failure();
+            pairing_gate.record_pairing_failure(&rate_key);
             conn.close(1u32.into(), b"pairing_failed");
             return Err(NetError::PairingFailed("client key confirmation mismatch"));
         }
@@ -240,6 +263,7 @@ pub async fn pair_as_server_with_prefix(
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
         pairing_gate.consume();
+        pairing_gate.record_pairing_success(&rate_key);
         let peer = TrustedPeer::new(client_fp, client_name);
         trust_store.pin_peer(peer.clone());
         Ok(peer)
@@ -249,6 +273,7 @@ pub async fn pair_as_server_with_prefix(
         .await
         .map_err(|_| {
             pairing_gate.record_failure();
+            pairing_gate.record_pairing_failure(&rate_key);
             NetError::PairingFailed("pairing timed out")
         })?
 }
@@ -268,6 +293,12 @@ pub async fn pair_as_server(
     };
 
     let client_fp = peer_cert_fingerprint(conn)?;
+    let rate_key = format!("{}@{}", client_fp.to_hex(), conn.remote_address().ip());
+    if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
+        return Err(NetError::PairingFailed(
+            "pairing rate limit exceeded; try again later",
+        ));
+    }
     let tls_binding = export_tls_binding(conn)?;
     let (id_a, id_b) =
         derive_channel_identities(&tls_binding, &client_fp, &local_identity.fingerprint());
@@ -299,6 +330,7 @@ pub async fn pair_as_server(
 
         if blake3::Hash::from_bytes(peer_tag) != expected_client_tag {
             pairing_gate.record_failure();
+            pairing_gate.record_pairing_failure(&rate_key);
             conn.close(1u32.into(), b"pairing_failed");
             return Err(NetError::PairingFailed("client key confirmation mismatch"));
         }
@@ -310,6 +342,7 @@ pub async fn pair_as_server(
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
         pairing_gate.consume();
+        pairing_gate.record_pairing_success(&rate_key);
         let peer = TrustedPeer::new(client_fp, client_name);
         trust_store.pin_peer(peer.clone());
         Ok(peer)
@@ -319,6 +352,267 @@ pub async fn pair_as_server(
         .await
         .map_err(|_| {
             pairing_gate.record_failure();
+            pairing_gate.record_pairing_failure(&rate_key);
             NetError::PairingFailed("pairing timed out")
         })?
+}
+
+/// Derives the 6-digit confirmation code both sides display during a
+/// consent pairing, bound to both certificate fingerprints, the request
+/// nonce, and the TLS channel (RFC 9266 exporter), so a man-in-the-middle
+/// on either leg produces a different code.
+#[must_use]
+pub fn pairing_confirmation_code(
+    client_fp: &CertFingerprint,
+    server_fp: &CertFingerprint,
+    tls_binding: &[u8; 32],
+    nonce: &[u8; 16],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"driftpad-pair-confirm-v1");
+    hasher.update(tls_binding);
+    hasher.update(&client_fp.0);
+    hasher.update(&server_fp.0);
+    hasher.update(nonce);
+    let digest = hasher.finalize();
+    let n = u32::from_le_bytes(digest.as_bytes()[..4].try_into().unwrap_or([0; 4])) % 1_000_000;
+    format!("{n:06}")
+}
+
+fn random_nonce() -> Result<[u8; 16], NetError> {
+    let mut nonce = [0u8; 16];
+    ring_crypto_provider()
+        .secure_random
+        .fill(&mut nonce)
+        .map_err(|_| NetError::Tls("CSPRNG failure generating pairing nonce".to_owned()))?;
+    Ok(nonce)
+}
+
+async fn write_pairing_message(
+    send: &mut quinn::SendStream,
+    msg: &PairingMessage,
+) -> Result<(), NetError> {
+    let wire = msg.encode()?;
+    send.write_all(&wire)
+        .await
+        .map_err(|e| NetError::Quic(format!("pairing message write failed: {e}")))?;
+    let _ = send.finish();
+    // Wait until the peer's transport has acknowledged the message + FIN
+    // before returning. Callers close/drop the connection as soon as the
+    // pairing exchange returns; without this wait that close races the
+    // in-flight response and the peer reads "connection lost" instead of
+    // the Accept/Reject (same pattern as the SPAKE2 server path). Bounded
+    // so a peer that never acks cannot stall pairing.
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+    Ok(())
+}
+
+async fn read_pairing_message(recv: &mut quinn::RecvStream) -> Result<PairingMessage, NetError> {
+    let buf = recv
+        .read_to_end(MAX_PAIRING_MESSAGE_BYTES)
+        .await
+        .map_err(|e| NetError::Quic(format!("pairing message read failed: {e}")))?;
+    Ok(PairingMessage::decode(&buf)?)
+}
+
+/// Requests pairing as the initiating client: the host user must explicitly
+/// accept the prompt (name + fingerprint + confirmation code) on their
+/// machine. On accept both sides pin each other; already-pinned peers do
+/// not need this (use the pinned session directly).
+///
+/// Returns the pinned peer and the confirmation code shown to the host, so
+/// the initiator UI can display it for comparison.
+///
+/// # Errors
+/// Returns [`NetError`] if the host declines, times out, rate-limits, has
+/// consent pairing disabled, or the accept does not match the TLS peer.
+pub async fn request_pairing_as_client(
+    conn: &quinn::Connection,
+    local_identity: &DeviceIdentity,
+    trust_store: &TrustStore,
+) -> Result<(TrustedPeer, String), NetError> {
+    let server_fp = peer_cert_fingerprint(conn)?;
+    let tls_binding = export_tls_binding(conn)?;
+    let nonce = random_nonce()?;
+    let confirmation_code = pairing_confirmation_code(
+        &local_identity.fingerprint(),
+        &server_fp,
+        &tls_binding,
+        &nonce,
+    );
+
+    let run = async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open pairing stream failed: {e}")))?;
+        send.write_all(&PAIRING_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("pairing preface write failed: {e}")))?;
+        write_pairing_message(
+            &mut send,
+            &PairingMessage::Request {
+                version: ProtocolVersion::current(),
+                display_name: local_identity.display_name().to_owned(),
+                fingerprint: local_identity.fingerprint().0,
+                nonce,
+            },
+        )
+        .await?;
+
+        match read_pairing_message(&mut recv).await? {
+            PairingMessage::Accept {
+                display_name,
+                fingerprint,
+            } => {
+                if fingerprint != server_fp.0 {
+                    return Err(NetError::PairingFailed(
+                        "accept fingerprint does not match TLS peer certificate",
+                    ));
+                }
+                let peer = TrustedPeer::new(server_fp, display_name);
+                trust_store.pin_peer(peer.clone());
+                Ok(peer)
+            }
+            PairingMessage::Reject { reason } => Err(NetError::PairingFailed(match reason {
+                PairingRejectReason::Declined => {
+                    "pairing was declined or timed out on the other computer"
+                }
+                PairingRejectReason::RateLimited => {
+                    "too many pairing attempts; wait a few minutes and try again"
+                }
+                PairingRejectReason::Busy => {
+                    "another pairing request is already waiting on the other computer"
+                }
+                PairingRejectReason::UnsupportedVersion => {
+                    "the other computer runs an incompatible Driftpad version; update both"
+                }
+                PairingRejectReason::Disabled => {
+                    "pairing requests are disabled on the other computer"
+                }
+            })),
+            PairingMessage::Request { .. } => Err(NetError::PairingFailed(
+                "unexpected pairing request from host",
+            )),
+        }
+    };
+
+    // Host prompt timeout is 30 s; allow margin for the reply to arrive.
+    let peer = tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .map_err(|_| NetError::PairingFailed("pairing request timed out waiting for approval"))??;
+    Ok((peer, confirmation_code))
+}
+
+/// Handles an incoming consent-pairing stream (`P2` preface already read by
+/// the transport): rate-limits, surfaces a prompt via the gate for the host
+/// user to accept/reject within the consent timeout, and pins the peer only
+/// on explicit accept. Already-trusted peers are accepted without a prompt.
+///
+/// # Errors
+/// Returns [`NetError`] on decline/timeout/rate-limit/disabled consent, a
+/// fingerprint that does not match the TLS peer certificate, or I/O failure.
+pub async fn handle_pairing_request_as_server(
+    conn: &quinn::Connection,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    local_identity: &DeviceIdentity,
+    trust_store: &TrustStore,
+    pairing_gate: &PairingGate,
+) -> Result<TrustedPeer, NetError> {
+    let client_fp = peer_cert_fingerprint(conn)?;
+    let remote = conn.remote_address();
+    let rate_key = format!("{}@{}", client_fp.to_hex(), remote.ip());
+
+    let request = tokio::time::timeout(Duration::from_secs(5), read_pairing_message(&mut recv))
+        .await
+        .map_err(|_| NetError::PairingFailed("pairing request read timed out"))??;
+    let PairingMessage::Request {
+        display_name,
+        fingerprint,
+        nonce,
+        ..
+    } = request
+    else {
+        return Err(NetError::PairingFailed("expected pairing request"));
+    };
+    if fingerprint != client_fp.0 {
+        pairing_gate.record_pairing_failure(&rate_key);
+        return Err(NetError::PairingFailed(
+            "request fingerprint does not match TLS peer certificate",
+        ));
+    }
+
+    let accept_msg = PairingMessage::Accept {
+        display_name: local_identity.display_name().to_owned(),
+        fingerprint: local_identity.fingerprint().0,
+    };
+    macro_rules! reject {
+        ($send:expr, $reason:expr) => {
+            write_pairing_message($send, &PairingMessage::Reject { reason: $reason })
+        };
+    }
+
+    // Consent is only needed the first time: a pinned, non-revoked peer is
+    // accepted immediately (it could open a pinned session anyway).
+    if trust_store.is_trusted(&client_fp) {
+        write_pairing_message(&mut send, &accept_msg).await?;
+        pairing_gate.record_pairing_success(&rate_key);
+        let peer = TrustedPeer::new(client_fp, display_name);
+        trust_store.pin_peer(peer.clone());
+        return Ok(peer);
+    }
+
+    if !pairing_gate.consent_enabled() {
+        let _ = reject!(&mut send, PairingRejectReason::Disabled).await;
+        return Err(NetError::PairingClosed);
+    }
+    if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
+        let _ = reject!(&mut send, PairingRejectReason::RateLimited).await;
+        return Err(NetError::PairingFailed("pairing rate limit exceeded"));
+    }
+
+    let tls_binding = export_tls_binding(conn)?;
+    let confirmation_code = pairing_confirmation_code(
+        &client_fp,
+        &local_identity.fingerprint(),
+        &tls_binding,
+        &nonce,
+    );
+    let (request_id, decision_rx) = match pairing_gate.begin_consent_request(
+        display_name.clone(),
+        client_fp.to_hex(),
+        remote.to_string(),
+        confirmation_code,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = reject!(&mut send, PairingRejectReason::Busy).await;
+            return Err(err);
+        }
+    };
+
+    let timeout = pairing_gate.consent_timeout();
+    let decision = tokio::time::timeout(timeout, decision_rx).await;
+    match decision {
+        Ok(Ok(true)) => {
+            write_pairing_message(&mut send, &accept_msg).await?;
+            pairing_gate.record_pairing_success(&rate_key);
+            let peer = TrustedPeer::new(client_fp, display_name);
+            trust_store.pin_peer(peer.clone());
+            Ok(peer)
+        }
+        Ok(Ok(false)) => {
+            pairing_gate.record_pairing_failure(&rate_key);
+            let _ = reject!(&mut send, PairingRejectReason::Declined).await;
+            Err(NetError::PairingFailed("pairing declined by host user"))
+        }
+        Ok(Err(_)) | Err(_) => {
+            // Prompt expired or was cancelled: auto-reject.
+            pairing_gate.cancel_consent(request_id);
+            pairing_gate.record_pairing_failure(&rate_key);
+            let _ = reject!(&mut send, PairingRejectReason::Declined).await;
+            Err(NetError::PairingFailed("pairing request timed out"))
+        }
+    }
 }

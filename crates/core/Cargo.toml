@@ -9,13 +9,6 @@ publish.workspace = true
 [dependencies]
 driftpad-protocol.workspace = true
 
-[dev-dependencies]
-criterion.workspace = true
-proptest.workspace = true
-
-[[bench]]
-name = "hot_path_bench"
-harness = false
 
 [lints]
 workspace = true

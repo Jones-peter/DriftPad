@@ -14,7 +14,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
-blake3.workspace = true
 dirs.workspace = true
 driftpad-core.workspace = true
 driftpad-daemon.workspace = true
@@ -23,7 +22,6 @@ driftpad-platform.workspace = true
 driftpad-protocol.workspace = true
 driftpad-transfer.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tauri.workspace = true
 tokio.workspace = true
 

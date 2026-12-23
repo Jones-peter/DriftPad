@@ -5,7 +5,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use driftpad_daemon::{AuditLogger, DaemonCommand, IpcResponse, send_ipc_command, snapshot};
+use driftpad_daemon::config::ConfigCheck;
+use driftpad_daemon::{
+    AuditLogger, DaemonCommand, IpcResponse, check_config_file, send_ipc_command, snapshot,
+};
 use driftpad_net::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, DeviceIdentity, PairingGate,
     QuicEndpoint, TrustStore, benchmark_loopback_quic, generate_pairing_code,
@@ -21,7 +24,7 @@ enum CliCommand {
     Help,
     Status,
     Monitors,
-    Doctor,
+    Doctor { json: bool },
     Peers,
     Revoke(String),
     PairListen(String),
@@ -39,7 +42,13 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         Some("--version") | Some("-V") => Ok(CliCommand::Version),
         Some("status") => Ok(CliCommand::Status),
         Some("monitors") => Ok(CliCommand::Monitors),
-        Some("doctor") => Ok(CliCommand::Doctor),
+        Some("doctor") => match args.get(1).map(String::as_str) {
+            None => Ok(CliCommand::Doctor { json: false }),
+            Some("--json") => Ok(CliCommand::Doctor { json: true }),
+            Some(other) => Err(format!(
+                "unknown doctor option: {other} (usage: driftpad doctor [--json])"
+            )),
+        },
         Some("peers") => Ok(CliCommand::Peers),
         Some("revoke") => match args.get(1) {
             Some(peer_id) if !peer_id.is_empty() => Ok(CliCommand::Revoke(peer_id.clone())),
@@ -98,7 +107,7 @@ async fn main() -> ExitCode {
         }
         CliCommand::Status => cmd_status().await,
         CliCommand::Monitors => cmd_monitors(),
-        CliCommand::Doctor => cmd_doctor(),
+        CliCommand::Doctor { json } => cmd_doctor(json),
         CliCommand::Peers => cmd_peers(),
         CliCommand::Revoke(peer_id) => cmd_revoke(&peer_id),
         CliCommand::PairListen(bind_str) => cmd_pair_listen(&bind_str).await,
@@ -115,7 +124,7 @@ fn print_usage() {
     let info = snapshot();
     println!("driftpad {}", info.version);
     println!(
-        "usage: driftpad [status | monitors | doctor | peers | revoke <id> | pair-listen [addr] | pair-connect <addr> <code> | plan-transfer <path> | policy | audit-export [file] | service-status | bench-link | --version | --help]"
+        "usage: driftpad [status | monitors | doctor [--json] | peers | revoke <id> | pair-listen [addr] | pair-connect <addr> <code> | plan-transfer <path> | policy | audit-export [file] | service-status | bench-link | --version | --help]"
     );
 }
 
@@ -128,10 +137,22 @@ async fn cmd_status() -> ExitCode {
             role,
             state,
             pairing_open,
+            health,
         }) = send_ipc_command(&config, token, DaemonCommand::GetStatus).await
     {
         println!(
             "daemon={version} protocol=v{protocol_version} role={role} state={state} pairing_open={pairing_open} ipc=connected"
+        );
+        println!(
+            "health uptime_secs={} paired_peers={} revoked_peers={} quic_listening={} input_motion={} input_keys={} input_buttons={} input_control={}",
+            health.uptime_secs,
+            health.paired_peers,
+            health.revoked_peers,
+            health.quic_listening,
+            health.input_motion_datagrams,
+            health.input_key_events,
+            health.input_button_events,
+            health.input_control_messages
         );
         return ExitCode::SUCCESS;
     }
@@ -169,24 +190,252 @@ fn cmd_monitors() -> ExitCode {
     }
 }
 
-fn cmd_doctor() -> ExitCode {
+/// One doctor check line: `pass` / `warn` / `fail` / `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoctorCheck {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+fn check(name: &'static str, ok: bool, detail: String) -> DoctorCheck {
+    DoctorCheck {
+        name,
+        status: if ok { "pass" } else { "warn" },
+        detail,
+    }
+}
+
+/// Builds the full doctor report. Pure-ish (reads local state only, binds
+/// one UDP probe socket and immediately drops it) so it is safe to run
+/// while Driftpad is running — a busy listen port is a warning, not a
+/// failure, because the desktop app itself may hold it.
+fn doctor_checks() -> Vec<DoctorCheck> {
     let report = probe_current_session();
-    println!("os={} session={:?}", report.os, report.session);
-    println!("compositor={}", report.compositor_detail);
-    println!(
-        "capabilities capture={} inject={} clipboard={} native_drag={}",
-        report.can_capture_input,
-        report.can_inject_input,
-        report.can_sync_clipboard,
-        report.can_native_drag
-    );
-    for perm in &report.required_permissions {
-        println!("required_permission: {perm}");
+    let svc = probe_service_privilege();
+    let dir = default_data_dir();
+    let mut checks = vec![
+        check(
+            "session",
+            report.can_capture_input || report.can_inject_input,
+            format!(
+                "os={} session={:?} compositor={}",
+                report.os, report.session, report.compositor_detail
+            ),
+        ),
+        check(
+            "capture_input",
+            report.can_capture_input,
+            if report.can_capture_input {
+                "this machine can share its mouse/keyboard".to_owned()
+            } else {
+                "cannot capture local input (see required_permissions)".to_owned()
+            },
+        ),
+        check(
+            "inject_input",
+            report.can_inject_input,
+            if report.can_inject_input {
+                "this machine can be controlled by a paired peer".to_owned()
+            } else {
+                "cannot inject remote input (see required_permissions)".to_owned()
+            },
+        ),
+        check(
+            "clipboard",
+            report.can_sync_clipboard,
+            format!("clipboard sync available={}", report.can_sync_clipboard),
+        ),
+        DoctorCheck {
+            name: "native_drag",
+            status: "unknown",
+            detail: "native cross-edge drag is not implemented on any platform; use Drop Shelf / send-files".to_owned(),
+        },
+    ];
+
+    if report.required_permissions.is_empty() {
+        checks.push(check(
+            "permissions",
+            true,
+            "no outstanding OS permissions reported".to_owned(),
+        ));
+    } else {
+        for perm in &report.required_permissions {
+            checks.push(DoctorCheck {
+                name: "permissions",
+                status: "warn",
+                detail: format!("required: {perm}"),
+            });
+        }
     }
     for note in &report.notes {
-        println!("note: {note}");
+        checks.push(DoctorCheck {
+            name: "platform_note",
+            status: "unknown",
+            detail: note.clone(),
+        });
     }
-    ExitCode::SUCCESS
+
+    // Data dir writability (config, trust store, audit log, logs live here).
+    let writable = std::fs::create_dir_all(&dir).is_ok() && {
+        let probe = dir.join(".doctor-write-probe");
+        let ok = std::fs::write(&probe, b"ok").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    };
+    checks.push(DoctorCheck {
+        name: "data_dir",
+        status: if writable { "pass" } else { "fail" },
+        detail: format!("{} writable={writable}", dir.display()),
+    });
+
+    let listen_port = match check_config_file(&dir) {
+        ConfigCheck::Missing => {
+            checks.push(check(
+                "config",
+                true,
+                "no config.json yet; defaults (UDP 24800) will be generated".to_owned(),
+            ));
+            24800
+        }
+        ConfigCheck::Ok {
+            config_schema,
+            listen_port,
+        } => {
+            checks.push(check(
+                "config",
+                true,
+                format!("config.json ok schema={config_schema} listen_port={listen_port}"),
+            ));
+            listen_port
+        }
+        ConfigCheck::Invalid(reason) => {
+            checks.push(DoctorCheck {
+                name: "config",
+                status: "fail",
+                detail: reason,
+            });
+            24800
+        }
+    };
+
+    match TrustStore::load_from_dir(&dir) {
+        Ok(store) => {
+            let peers = store.list_peers();
+            let revoked = peers.iter().filter(|p| p.revoked).count();
+            checks.push(check(
+                "trust_store",
+                true,
+                format!(
+                    "paired_peers={} revoked_peers={revoked}",
+                    peers.len() - revoked
+                ),
+            ));
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "trust_store",
+            status: "fail",
+            detail: format!("cannot load trust store: {err}"),
+        }),
+    }
+
+    // UDP listen-port probe + firewall guidance. We cannot read the OS
+    // firewall rule set portably without elevation, so report UNKNOWN
+    // with the exact rule the user/admin must allow.
+    match std::net::UdpSocket::bind(("0.0.0.0", listen_port)) {
+        Ok(socket) => {
+            drop(socket);
+            checks.push(check(
+                "listen_port",
+                true,
+                format!("UDP {listen_port} is free to bind"),
+            ));
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "listen_port",
+            status: "warn",
+            detail: format!(
+                "UDP {listen_port} not bindable ({err}); Driftpad may already be running, or another app holds it"
+            ),
+        }),
+    }
+    checks.push(DoctorCheck {
+        name: "firewall",
+        status: "unknown",
+        detail: format!(
+            "allow inbound UDP {listen_port} (QUIC) and UDP 24801 (LAN discovery) in the OS firewall; doctor cannot verify firewall rules without elevation"
+        ),
+    });
+
+    checks.push(check(
+        "privilege",
+        true,
+        format!(
+            "elevated={} session={} console_session={} uac_lock_screen={} service={}",
+            svc.is_elevated,
+            svc.current_session_id,
+            svc.active_console_session_id,
+            svc.can_access_uac_and_lock_screen,
+            svc.service_name
+        ),
+    ));
+    if !svc.can_access_uac_and_lock_screen {
+        checks.push(DoctorCheck {
+            name: "privilege_note",
+            status: "unknown",
+            detail: "lock screen / elevated windows (Windows UAC) need the optional service + session helper (see service-status)".to_owned(),
+        });
+    }
+
+    let policy = load_effective_policy(&dir);
+    checks.push(check(
+        "policy",
+        true,
+        format!(
+            "source={} locked_settings={}",
+            policy.source,
+            policy.locked_setting_keys().len()
+        ),
+    ));
+    checks.push(DoctorCheck {
+        name: "log_file",
+        status: "unknown",
+        detail: format!(
+            "{} (level via DRIFTPAD_LOG, size-rotated)",
+            dir.join("logs").join("driftpad.log").display()
+        ),
+    });
+    checks
+}
+
+fn cmd_doctor(json: bool) -> ExitCode {
+    let checks = doctor_checks();
+    let failed = checks.iter().filter(|c| c.status == "fail").count();
+    let warned = checks.iter().filter(|c| c.status == "warn").count();
+    if json {
+        let payload = serde_json::json!({
+            "ok": failed == 0,
+            "failures": failed,
+            "warnings": warned,
+            "checks": checks.iter().map(|c| serde_json::json!({
+                "name": c.name, "status": c.status, "detail": c.detail
+            })).collect::<Vec<_>>(),
+        });
+        println!("{payload}");
+    } else {
+        for c in &checks {
+            println!("[{}] {}: {}", c.status.to_uppercase(), c.name, c.detail);
+        }
+        println!(
+            "doctor: {} check(s), {failed} failure(s), {warned} warning(s)",
+            checks.len()
+        );
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_peers() -> ExitCode {
@@ -457,6 +706,16 @@ mod tests {
             parse_args(&["bench-link".to_owned()]),
             Ok(CliCommand::BenchLink)
         );
+        assert_eq!(
+            parse_args(&["doctor".to_owned()]),
+            Ok(CliCommand::Doctor { json: false })
+        );
+        assert_eq!(
+            parse_args(&["doctor".to_owned(), "--json".to_owned()]),
+            Ok(CliCommand::Doctor { json: true })
+        );
+        assert!(parse_args(&["doctor".to_owned(), "--bogus".to_owned()]).is_err());
+        assert!(parse_args(&["revoke".to_owned()]).is_err());
         assert!(parse_args(&["bogus".to_owned()]).is_err());
     }
 }

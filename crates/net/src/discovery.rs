@@ -1,10 +1,16 @@
 //! Optional mDNS LAN peer discovery (`_driftpad._udp.local.`) and local LAN IP detection.
+//!
+//! Discovery broadcasts carry **no secret material**: only the public
+//! 9-digit Connection Number (an identifier for lookup, never a password),
+//! display name, protocol version, capabilities, and port. Pairing an
+//! unknown peer requires host consent or a one-time code — see
+//! `driftpad_protocol::pairing`.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use driftpad_protocol::PROTOCOL_VERSION;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -18,12 +24,52 @@ pub const MDNS_SERVICE_TYPE: &str = "_driftpad._udp.local.";
 /// UDP port used for the lightweight LAN broadcast discovery beacon (fallback when mDNS is blocked).
 pub const LAN_BEACON_UDP_PORT: u16 = 24801;
 
+/// Capability advertised by hosts that require consent (or a one-time
+/// code) for pairing. Absent on old clients that paired with the broadcast
+/// number as a password; those are rejected by new hosts and must upgrade.
+pub const CAP_PAIR_CONSENT_V1: &str = "pair-consent-v1";
+
 #[derive(Debug, Serialize, Deserialize)]
 struct LanBeaconPacket {
     ver: u16,
+    /// Public 9-digit identifier only — never a pairing secret.
     cid: String,
     name: String,
     port: u16,
+    /// Comma-separated capabilities; empty/absent on old clients.
+    #[serde(default)]
+    caps: String,
+}
+
+/// Builds the UDP beacon payload. Pure and secret-free by construction:
+/// identifier, name, version, capabilities, port — nothing else.
+fn beacon_payload(connection_digits: &str, display_name: &str, port: u16) -> Vec<u8> {
+    serde_json::to_vec(&LanBeaconPacket {
+        ver: PROTOCOL_VERSION,
+        cid: connection_digits.to_owned(),
+        name: display_name.to_owned(),
+        port,
+        caps: CAP_PAIR_CONSENT_V1.to_owned(),
+    })
+    .unwrap_or_default()
+}
+
+/// mDNS TXT properties: identifier, name, version, capabilities. No secret.
+fn mdns_txt_props<'a>(
+    version: &'a str,
+    connection_digits: &'a str,
+    display_name: &'a str,
+) -> [(&'static str, &'a str); 4] {
+    [
+        ("ver", version),
+        ("cid", connection_digits),
+        ("name", display_name),
+        ("caps", CAP_PAIR_CONSENT_V1),
+    ]
+}
+
+fn supports_consent(caps: &str) -> bool {
+    caps.split(',').any(|c| c.trim() == CAP_PAIR_CONSENT_V1)
 }
 
 /// Nearby Driftpad computer discovered automatically on the local network via mDNS.
@@ -37,6 +83,11 @@ pub struct DiscoveredLanPeer {
     pub display_name: String,
     /// Resolved LAN socket address (`"192.168.x.x:24800"`).
     pub lan_address: String,
+    /// `true` if the peer advertises consent pairing; `false` for old
+    /// clients that expected the broadcast number to work as a password
+    /// (new hosts reject those — they must upgrade).
+    #[serde(default)]
+    pub supports_consent_pairing: bool,
 }
 
 /// Detects the machine's primary local LAN IPv4 address using the OS routing table
@@ -139,11 +190,7 @@ impl LanDiscovery {
         };
         let host_label = format!("{safe_instance}.local.");
         let version_str = PROTOCOL_VERSION.to_string();
-        let props = [
-            ("ver", version_str.as_str()),
-            ("cid", digits.as_str()),
-            ("name", instance_name),
-        ];
+        let props = mdns_txt_props(&version_str, &digits, instance_name);
         let info = if let Some(primary_ip) = detect_local_lan_ipv4() {
             ServiceInfo::new(
                 MDNS_SERVICE_TYPE,
@@ -205,6 +252,9 @@ impl LanDiscovery {
                                 connection_digits: cid.clone(),
                                 display_name: name,
                                 lan_address: format!("{ip}:{}", resolved.get_port()),
+                                supports_consent_pairing: supports_consent(
+                                    resolved.get_property_val_str("caps").unwrap_or_default(),
+                                ),
                             };
                             if let Ok(mut guard) = peers_bg.write() {
                                 guard.insert(cid, peer);
@@ -269,27 +319,20 @@ fn start_udp_lan_beacon(
     display_name: String,
     quic_port: u16,
 ) {
-    let payload = serde_json::to_vec(&LanBeaconPacket {
-        ver: PROTOCOL_VERSION,
-        cid: local_digits.clone(),
-        name: display_name,
-        port: quic_port,
-    })
-    .unwrap_or_default();
+    let payload = beacon_payload(&local_digits, &display_name, quic_port);
     if payload.is_empty() {
         return;
     }
 
-    let targets: Vec<SocketAddr> = {
-        let mut list = vec![SocketAddr::from((Ipv4Addr::BROADCAST, LAN_BEACON_UDP_PORT))];
-        if let Some(ip) = detect_local_lan_ipv4() {
+    // ONE broadcast target only. Sending to both global and subnet broadcast
+    // doubled every packet and, coupled with receive-driven timing below,
+    // could self-trigger a broadcast storm that saturates the LAN.
+    let target: SocketAddr = match detect_local_lan_ipv4() {
+        Some(ip) => {
             let [a, b, c, _] = ip.octets();
-            list.push(SocketAddr::from((
-                Ipv4Addr::new(a, b, c, 255),
-                LAN_BEACON_UDP_PORT,
-            )));
+            SocketAddr::from((Ipv4Addr::new(a, b, c, 255), LAN_BEACON_UDP_PORT))
         }
-        list
+        None => SocketAddr::from((Ipv4Addr::BROADCAST, LAN_BEACON_UDP_PORT)),
     };
 
     // Receiver + periodic broadcaster on UDP 24801 (falls back to ephemeral sender if port busy).
@@ -300,17 +343,18 @@ fn start_udp_lan_beacon(
             return;
         };
         let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
 
         let mut buf = [0u8; 512];
-        let mut ticks: u32 = 0;
+        // Send on a wall-clock deadline, NEVER on receive count: a wildcard
+        // socket receives its own broadcasts, so receive-driven sending
+        // accelerates itself into a storm (both machines, mutually).
+        let mut next_send = Instant::now();
         while !stop.load(Ordering::Acquire) {
-            if ticks.is_multiple_of(3) {
-                for target in &targets {
-                    let _ = sock.send_to(&payload, target);
-                }
+            if Instant::now() >= next_send {
+                let _ = sock.send_to(&payload, target);
+                next_send = Instant::now() + Duration::from_millis(1_200);
             }
-            ticks = ticks.wrapping_add(1);
 
             if let Ok((n, src)) = sock.recv_from(&mut buf)
                 && let IpAddr::V4(v4) = src.ip()
@@ -325,6 +369,7 @@ fn start_udp_lan_beacon(
                         connection_digits: cid.clone(),
                         display_name: pkt.name,
                         lan_address: format!("{v4}:{}", pkt.port),
+                        supports_consent_pairing: supports_consent(&pkt.caps),
                     };
                     if let Ok(mut guard) = peers.write() {
                         guard.insert(cid, peer);
@@ -333,4 +378,44 @@ fn start_udp_lan_beacon(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beacon_payload_contains_no_secret_material() {
+        let payload = beacon_payload("482194703", "Desk-PC", 24800);
+        let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let obj = value.as_object().unwrap();
+        // Exact key set: identifier/name/version/caps/port, nothing secret.
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["caps", "cid", "name", "port", "ver"]);
+        for forbidden in ["code", "password", "secret", "token", "key", "pairing_code"] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "beacon must not carry {forbidden}"
+            );
+        }
+        assert_eq!(obj["cid"], "482194703", "9-digit number is identifier only");
+        assert!(supports_consent(obj["caps"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn mdns_txt_contains_no_secret_material() {
+        let props = mdns_txt_props("1", "482194703", "Desk-PC");
+        let keys: Vec<&str> = props.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["ver", "cid", "name", "caps"]);
+    }
+
+    #[test]
+    fn old_beacon_without_caps_still_parses_but_lacks_consent() {
+        // Old clients broadcast no caps; they are listed (identifier lookup
+        // still works) but flagged as not supporting consent pairing.
+        let old = br#"{"ver":1,"cid":"482194703","name":"Old-PC","port":24800}"#;
+        let pkt: LanBeaconPacket = serde_json::from_slice(old).unwrap();
+        assert!(!supports_consent(&pkt.caps));
+    }
 }

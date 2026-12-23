@@ -8,7 +8,13 @@ use driftpad_net::{DeviceIdentity, PairingGate, TrustStore, TrustedPeer};
 
 #[test]
 fn managed_policy_locks_settings_enforces_allowlist_and_exports_verified_audit_log() {
-    let dir = std::env::temp_dir().join(format!("dp-policy-audit-{}", std::process::id()));
+    // Unique per invocation: pid alone risks reusing a leftover dir
+    // (stale audit chain) after a crashed run plus pid reuse.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("dp-policy-audit-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

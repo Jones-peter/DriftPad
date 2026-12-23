@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
+import { DeskIllustration } from "../components/ui/Illustrations";
 import {
   computeDipDimensions,
   findSharedSeams,
@@ -171,8 +172,11 @@ export function DeskPage({ monitors, onMonitorsChange, onIdentify }: DeskPagePro
       </section>
 
       <div className="dp-desk-toolbar">
-        <span>
-          {t("desk.hint")} · <strong>{seams.length}</strong> {t("desk.seamCount")}
+        <span className="dp-desk-toolbar-label">
+          <DeskIllustration size={34} />
+          <span>
+            <strong>{seams.length}</strong> {t("desk.seamCount")}
+          </span>
         </span>
         <div className="dp-row-right">
           <ActionButton size="sm" onClick={onIdentify}>

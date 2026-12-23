@@ -1,7 +1,6 @@
-//! OS-specific capture, injection, clipboard, drag, monitor, and local IPC backend traits.
+//! OS-specific capture, injection, clipboard, monitor, and local IPC backend traits.
 
 pub mod clipboard;
-pub mod drag;
 pub mod fake;
 pub mod ipc;
 pub mod linux_keymap;
@@ -9,6 +8,7 @@ pub mod linux_wayland;
 pub mod linux_x11;
 pub mod macos;
 pub mod macos_keymap;
+pub mod motion;
 pub mod policy;
 pub mod support_matrix;
 #[cfg(target_os = "windows")]
@@ -23,15 +23,16 @@ use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
 pub use clipboard::{
     ClipboardBackend, FakeClipboardBackend, NativeClipboardBackend, hash_clipboard_payload,
 };
-pub use drag::{
-    DragFileDescriptor, DragSessionHandle, FakeDragBackend, MacOsFilePromiseDragBackend,
-    NativeDragBackend, NativeDragStage, ShelfFallbackDragBackend, WindowsOleDragBackend,
-    X11XdndDragBackend, native_drag_backend,
-};
 pub use fake::{FakePlatform, InjectedRecord};
 pub use ipc::{
     IpcEndpointConfig, LocalIpcListener, LocalIpcStream, MAX_IPC_LINE_BYTES, connect_local_ipc,
     default_data_dir, read_ipc_line, write_ipc_line,
+};
+pub use motion::{
+    DEFAULT_MOTION_MIN_INTERVAL_MS, DEFAULT_POINTER_GAIN_PERCENT, EnterDecision, EnterTracker,
+    MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT, MotionCoalescer, MotionSource,
+    MotionSourceArbiter, PointerGain, clamp_pointer_gain_percent, classify_enter,
+    is_log_worthy_count,
 };
 pub use policy::{
     ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,
@@ -43,12 +44,16 @@ pub use windows_service::{ServicePrivilegeReport, probe_service_privilege};
 /// Fixed-size, zero-heap local input event emitted by OS capture hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawInputEvent {
-    /// Relative mouse motion delta in physical counts.
+    /// Relative mouse motion delta.
     MouseMoveDelta {
         /// Horizontal delta.
         dx: i32,
         /// Vertical delta.
         dy: i32,
+        /// `true` if `dx`/`dy` are unaccelerated device counts (Raw Input)
+        /// that still need pointer gain; `false` if they are already
+        /// OS-accelerated pixels (LL-hook touchpad fallback).
+        raw_counts: bool,
     },
     /// Mouse scroll wheel delta.
     MouseWheel {
@@ -396,6 +401,23 @@ pub fn register_input_wake(callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = callback;
+    }
+}
+
+/// Cumulative native injection failures `(send_input, set_cursor_pos)` on
+/// this machine, for diagnostics. Zero on platforms without a wired injector.
+#[must_use]
+pub fn native_injection_failure_counts() -> (u64, u64) {
+    #[cfg(target_os = "windows")]
+    {
+        (
+            windows::sendinput_failure_count(),
+            windows::set_cursor_pos_failure_count(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (0, 0)
     }
 }
 

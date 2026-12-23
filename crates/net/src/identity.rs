@@ -30,6 +30,10 @@ impl CertFingerprint {
 
     /// Derives a permanent, human-readable 9-digit Connection Number (`"XXX XXX XXX"`)
     /// from this device's cryptographic certificate fingerprint.
+    ///
+    /// This is a public **identifier only** (broadcast in LAN discovery for
+    /// lookup). It must never be used as a pairing password/secret; pairing
+    /// requires host consent or a one-time code.
     #[must_use]
     pub fn connection_number(&self) -> String {
         let mut prefix = [0u8; 8];

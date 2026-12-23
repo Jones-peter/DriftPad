@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod codec;
 pub mod messages;
+pub mod pairing;
 
 pub use clipboard::{
     CLIPBOARD_MAGIC, ClipboardPayload, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
@@ -18,6 +19,10 @@ pub use messages::{
     FAST_CONTROL_BUF_LEN, FastControlMsg, MAX_CONTROL_FRAME_BYTES, MAX_MONITOR_DIM_PX,
     MAX_MONITORS_PER_PEER, MAX_MOUSE_BUTTONS, MAX_PEER_NAME_BYTES, MAX_SCALE_PERCENT,
     MIN_SCALE_PERCENT, MonitorId, MonitorSpec, MotionDatagram, PeerId, ProtocolError, ScreenEdge,
+};
+pub use pairing::{
+    MAX_PAIRING_MESSAGE_BYTES, PAIRING_CONSENT_TIMEOUT_SECS, PAIRING_STREAM_PREFACE,
+    PairingMessage, PairingRejectReason,
 };
 
 /// Current Driftpad wire protocol major version.

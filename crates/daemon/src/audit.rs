@@ -49,6 +49,11 @@ pub enum AuditEventKind {
         /// Active role (`"server"` or `"client"`).
         role: String,
     },
+    /// A paired peer was disconnected by the user (trust/pairing kept).
+    PeerDisconnected {
+        /// 32-char hex peer ID.
+        peer_id_hex: String,
+    },
     /// A paired peer was explicitly revoked.
     PeerRevoked {
         /// 32-char hex peer ID.

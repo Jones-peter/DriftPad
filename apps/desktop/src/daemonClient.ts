@@ -3,12 +3,8 @@ import type { DeskMonitorEntry } from "./deskLayout";
 
 export interface AppSettings {
   corner_dead_zone_dip: number;
-  switch_delay_ms: number;
-  double_tap_edge: boolean;
-  lock_cursor_to_screen: boolean;
-  fullscreen_protection: boolean;
-  translate_ctrl_cmd: boolean;
   natural_scroll: boolean;
+  pointer_gain_percent: number;
   clipboard_direction: string;
   clipboard_max_mb: number;
   file_transfer_direction: string;
@@ -18,14 +14,10 @@ export interface AppSettings {
   lan_discovery_enabled: boolean;
   auto_reconnect: boolean;
   panic_hotkey: string;
-  theme: "dark" | "light";
-  autostart: boolean;
-  cursor_ripple: boolean;
 }
 
 export interface DaemonPersistentConfig {
   role: "server" | "client";
-  onboarding_completed: boolean;
   machine_name: string;
   desk_monitors: DeskMonitorEntry[];
   settings: AppSettings;
@@ -55,6 +47,35 @@ export interface DiscoveredLanPeer {
   connection_digits: string;
   display_name: string;
   lan_address: string;
+  /** False for old clients that expected the broadcast number as a password. */
+  supports_consent_pairing?: boolean;
+  /**
+   * Advertised platform (e.g. "Windows"), when discovery provides it.
+   * Current beacons do not send it, so the UI must treat it as optional
+   * and never guess a peer's platform.
+   */
+  platform?: string;
+}
+
+/** A pairing request waiting for this user's approval (auto-rejects in 30s). */
+export interface PendingPairingRequest {
+  id: number;
+  peer_name: string;
+  fingerprint_hex: string;
+  remote_address: string;
+  confirmation_code: string;
+  expires_at_unix_s: number;
+}
+
+export interface HealthStatus {
+  uptime_secs: number;
+  paired_peers: number;
+  revoked_peers: number;
+  quic_listening: boolean;
+  input_motion_datagrams: number;
+  input_key_events: number;
+  input_button_events: number;
+  input_control_messages: number;
 }
 
 export interface UiSnapshotData {
@@ -72,6 +93,7 @@ export interface UiSnapshotData {
   local_lan_address: string;
   quic_listening: boolean;
   quic_error: string | null;
+  health: HealthStatus;
 }
 
 export function createFallbackSnapshot(): UiSnapshotData {
@@ -83,7 +105,6 @@ export function createFallbackSnapshot(): UiSnapshotData {
     active_pairing_code: null,
     config: {
       role: "server",
-      onboarding_completed: true,
       machine_name: "This computer",
       desk_monitors: [
         {
@@ -115,12 +136,8 @@ export function createFallbackSnapshot(): UiSnapshotData {
       ],
       settings: {
         corner_dead_zone_dip: 8,
-        switch_delay_ms: 0,
-        double_tap_edge: false,
-        lock_cursor_to_screen: false,
-        fullscreen_protection: true,
-        translate_ctrl_cmd: true,
         natural_scroll: false,
+        pointer_gain_percent: 175,
         clipboard_direction: "bidirectional",
         clipboard_max_mb: 32,
         file_transfer_direction: "bidirectional",
@@ -130,9 +147,6 @@ export function createFallbackSnapshot(): UiSnapshotData {
         lan_discovery_enabled: true,
         auto_reconnect: true,
         panic_hotkey: "Ctrl+Alt+Shift+Esc",
-        theme: "light",
-        autostart: false,
-        cursor_ripple: true,
       },
     },
     platform_report: {
@@ -142,7 +156,7 @@ export function createFallbackSnapshot(): UiSnapshotData {
       can_capture_input: true,
       can_inject_input: true,
       can_sync_clipboard: true,
-      can_native_drag: true,
+      can_native_drag: false,
       required_permissions: [],
       notes: [],
     },
@@ -153,6 +167,16 @@ export function createFallbackSnapshot(): UiSnapshotData {
     local_lan_address: "192.168.1.10:24800",
     quic_listening: true,
     quic_error: null,
+    health: {
+      uptime_secs: 0,
+      paired_peers: 0,
+      revoked_peers: 0,
+      quic_listening: true,
+      input_motion_datagrams: 0,
+      input_key_events: 0,
+      input_button_events: 0,
+      input_control_messages: 0,
+    },
   };
 }
 
@@ -181,6 +205,7 @@ export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
       local_lan_address: reply.local_lan_address ?? "127.0.0.1:24800",
       quic_listening: Boolean(reply.quic_listening),
       quic_error: reply.quic_error ?? null,
+      health: reply.health ?? createFallbackSnapshot().health,
     };
   }
   return createFallbackSnapshot();
@@ -250,9 +275,35 @@ export async function connectToPeer(address: string, code: string): Promise<stri
   throw new Error(reply.message ?? "Pairing failed");
 }
 
+export async function fetchPendingPairingRequest(): Promise<PendingPairingRequest | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<PendingPairingRequest | null>("get_pending_pairing_request");
+  } catch {
+    return null;
+  }
+}
+
+export async function respondToPairingRequest(
+  requestId: number,
+  accept: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("respond_to_pairing_request", { requestId, accept });
+  } catch {
+    return false;
+  }
+}
+
 export async function revokePeer(peerIdHex: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("revoke_paired_peer", { peerIdHex });
+}
+
+export async function disconnectPeer(peerIdHex: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("disconnect_peer", { peerIdHex });
 }
 
 export async function deletePeer(peerIdHex: string): Promise<void> {
@@ -354,6 +405,9 @@ export interface LivePeerMetric {
   screen_number: number;
   connected: boolean;
   rtt_ms: number;
+  motion_coalesced: number;
+  enter_acked: boolean;
+  injection_failures: number;
 }
 
 export interface TransferProgressEvent {

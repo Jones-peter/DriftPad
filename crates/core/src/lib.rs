@@ -1,19 +1,41 @@
-//! Pure, OS-independent layout geometry, switching state machine, and fail-safe input tracking.
+//! Shared types: roles, switch state, held-input tracking, DPI conversion.
+//!
+//! The live switching engine is in the desktop session bridge; a second
+//! pure engine here was removed because production never used it.
 
-pub mod layout;
-pub mod session;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use driftpad_protocol::HidUsage;
 
-pub use layout::{
-    CursorStep, DEFAULT_CORNER_DEAD_ZONE_DIP, DEFAULT_SEAM_SNAP_TOLERANCE_DIP, DipRect,
-    EdgeCrossing, LayoutError, PlacedMonitor, VirtualDesk, phys_to_dip,
-};
-pub use session::{
-    ACTION_BATCH_CAPACITY, ActionBatch, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SILENCE_TIMEOUT_MS,
-    EngineAction, HID_ESCAPE, HID_LEFT_ALT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HID_RIGHT_ALT,
-    HID_RIGHT_CTRL, HID_RIGHT_SHIFT, PanicHotkey, PeerSessionEngine,
-};
+/// USB HID usage for Escape.
+pub const HID_ESCAPE: HidUsage = HidUsage(0x29);
+/// USB HID usage for Left Control.
+pub const HID_LEFT_CTRL: HidUsage = HidUsage(0xE0);
+/// USB HID usage for Left Shift.
+pub const HID_LEFT_SHIFT: HidUsage = HidUsage(0xE1);
+/// USB HID usage for Left Alt.
+pub const HID_LEFT_ALT: HidUsage = HidUsage(0xE2);
+
+/// Converts a physical pixel length to device-independent pixels at `scale_percent`.
+#[must_use]
+pub const fn phys_to_dip(phys_len: u32, scale_percent: u16) -> i32 {
+    let scale = if scale_percent == 0 {
+        100u64
+    } else {
+        scale_percent as u64
+    };
+    let dip = ((phys_len as u64)
+        .saturating_mul(100)
+        .saturating_add(scale / 2))
+        / scale;
+    if dip == 0 {
+        1
+    } else if dip > i32::MAX as u64 {
+        i32::MAX
+    } else {
+        dip as i32
+    }
+}
 
 /// Operating role of a Driftpad machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -159,9 +181,84 @@ impl HeldInputSet {
     }
 }
 
+/// Cumulative input-event counters for health/status reporting.
+///
+/// Cheap relaxed atomics, safe to increment from the capture hot path
+/// (no allocation, no locking). The desktop session bridge is the intended
+/// producer; until it increments these, status surfaces report zeroes —
+/// see ARCHITECTURE.md. Counters never decrease and wrap only after
+/// 2^64 events.
+#[derive(Debug, Default)]
+pub struct InputCounters {
+    motion_datagrams: AtomicU64,
+    key_events: AtomicU64,
+    button_events: AtomicU64,
+    control_messages: AtomicU64,
+}
+
+/// Point-in-time copy of [`InputCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputCountersSnapshot {
+    /// Cumulative motion datagrams sent/received.
+    pub motion_datagrams: u64,
+    /// Cumulative key press/release events forwarded.
+    pub key_events: u64,
+    /// Cumulative mouse button events forwarded.
+    pub button_events: u64,
+    /// Cumulative ordered control messages (Enter/Leave/heartbeat/...).
+    pub control_messages: u64,
+}
+
+impl InputCounters {
+    /// Creates zeroed counters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            motion_datagrams: AtomicU64::new(0),
+            key_events: AtomicU64::new(0),
+            button_events: AtomicU64::new(0),
+            control_messages: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one motion datagram.
+    pub fn record_motion(&self) {
+        self.motion_datagrams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one key event.
+    pub fn record_key(&self) {
+        self.key_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one mouse button event.
+    pub fn record_button(&self) {
+        self.button_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one ordered control message.
+    pub fn record_control(&self) {
+        self.control_messages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a point-in-time copy of all counters.
+    #[must_use]
+    pub fn snapshot(&self) -> InputCountersSnapshot {
+        InputCountersSnapshot {
+            motion_datagrams: self.motion_datagrams.load(Ordering::Relaxed),
+            key_events: self.key_events.load(Ordering::Relaxed),
+            button_events: self.button_events.load(Ordering::Relaxed),
+            control_messages: self.control_messages.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceRole, HID_LEFT_CTRL, HID_LEFT_SHIFT, HeldInputSet, SwitchState};
+    use super::{
+        DeviceRole, HID_ESCAPE, HID_LEFT_ALT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HeldInputSet,
+        InputCounters, SwitchState, phys_to_dip,
+    };
     use driftpad_protocol::HidUsage;
 
     #[test]
@@ -194,5 +291,74 @@ mod tests {
     fn default_roles_and_states_are_distinct() {
         assert_ne!(DeviceRole::Server, DeviceRole::Client);
         assert_ne!(SwitchState::Local, SwitchState::Remote);
+    }
+    #[test]
+    fn phys_to_dip_scales_rounds_and_clamps() {
+        assert_eq!(phys_to_dip(1920, 100), 1920);
+        assert_eq!(phys_to_dip(1920, 200), 960);
+        assert_eq!(phys_to_dip(1920, 150), 1280);
+        assert_eq!(phys_to_dip(100, 0), 100, "zero scale means 100%");
+        assert_eq!(phys_to_dip(0, 100), 1, "never collapses to zero width");
+        assert_eq!(phys_to_dip(1, 400), 1);
+        assert_eq!(phys_to_dip(u32::MAX, 1), i32::MAX, "saturates, no overflow");
+    }
+
+    #[test]
+    fn held_input_rejects_untracked_usages_and_buttons() {
+        let mut held = HeldInputSet::new();
+        assert!(!held.press_key(HidUsage(256)));
+        assert!(!held.is_key_held(HidUsage(256)));
+        assert!(!held.release_key(HidUsage(256)));
+        assert!(held.press_key(HidUsage(255)), "top tracked usage works");
+        assert!(held.is_key_held(HidUsage(255)));
+        assert!(!held.press_button(8));
+        assert!(!held.release_button(8));
+        assert!(held.press_button(7));
+        assert!(!held.press_button(7), "repeat press is not new");
+        assert!(held.release_button(7));
+        assert!(!held.release_button(7), "repeat release is not held");
+    }
+
+    #[test]
+    fn modifier_mask_covers_all_eight_modifiers() {
+        let mut held = HeldInputSet::new();
+        for usage in 0xE0..=0xE7u16 {
+            assert!(held.press_key(HidUsage(usage)));
+        }
+        assert_eq!(held.modifier_mask(), 0xFF);
+        assert!(held.release_key(HID_LEFT_ALT));
+        assert_eq!(held.modifier_mask(), 0b1111_1011);
+        held.clear();
+        assert!(held.is_empty());
+        assert_eq!(held.modifier_mask(), 0);
+    }
+
+    #[test]
+    fn panic_combo_keys_are_trackable_together() {
+        // Ctrl+Alt+Shift+Esc fail-safe depends on all four being held at once.
+        let mut held = HeldInputSet::new();
+        for key in [HID_LEFT_CTRL, HID_LEFT_ALT, HID_LEFT_SHIFT, HID_ESCAPE] {
+            assert!(held.press_key(key));
+        }
+        assert!(held.is_key_held(HID_ESCAPE));
+        assert_eq!(held.modifier_mask(), 0b0000_0111);
+    }
+
+    #[test]
+    fn input_counters_accumulate_independently() {
+        let counters = InputCounters::new();
+        assert_eq!(counters.snapshot().motion_datagrams, 0);
+        counters.record_motion();
+        counters.record_motion();
+        counters.record_key();
+        counters.record_button();
+        counters.record_control();
+        counters.record_control();
+        counters.record_control();
+        let snap = counters.snapshot();
+        assert_eq!(snap.motion_datagrams, 2);
+        assert_eq!(snap.key_events, 1);
+        assert_eq!(snap.button_events, 1);
+        assert_eq!(snap.control_messages, 3);
     }
 }
