@@ -96,6 +96,13 @@ function MainApp() {
     });
 
     const pollId = window.setInterval(() => {
+      // Refresh the snapshot too, so inbound pairings/connections show up on
+      // the home radar (trusted-peer names, own status) without a manual action.
+      void fetchUiSnapshot().then((loaded) => {
+        // Keep the local config: it is edited optimistically in Settings/Desk
+        // and persisted async, so a poll must not revert an in-flight edit.
+        if (active) setSnapshot((prev) => ({ ...loaded, config: prev.config }));
+      });
       void fetchDiscoveredLanPeers().then((nearby) => {
         if (active) setDiscoveredPeers(nearby);
       });

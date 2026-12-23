@@ -132,7 +132,10 @@ impl RotatingFileSink {
         if self.current_bytes > 0 && self.current_bytes + needed > self.max_bytes {
             self.rotate()?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         self.current_bytes += needed;
@@ -242,7 +245,10 @@ mod tests {
         assert!(dir.join("driftpad.log.2").exists());
         assert!(!dir.join("driftpad.log.3").exists(), "keep=2 caps backups");
         let active = std::fs::read_to_string(&path).unwrap();
-        assert!(active.len() <= 40, "active file stays within cap: {active:?}");
+        assert!(
+            active.len() <= 40,
+            "active file stays within cap: {active:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -135,7 +135,10 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
-        let end = self.pos.checked_add(n).ok_or(ProtocolError::BufferTooShort)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(ProtocolError::BufferTooShort)?;
         let slice = self
             .buf
             .get(self.pos..end)
@@ -222,7 +225,9 @@ impl PairingMessage {
         let msg = match cur.u8()? {
             TAG_REQUEST => {
                 let version = ProtocolVersion(u16::from_le_bytes(
-                    cur.take(2)?.try_into().map_err(|_| ProtocolError::BufferTooShort)?,
+                    cur.take(2)?
+                        .try_into()
+                        .map_err(|_| ProtocolError::BufferTooShort)?,
                 ));
                 if !version.is_compatible_with(ProtocolVersion::current()) {
                     return Err(ProtocolError::UnsupportedVersion {

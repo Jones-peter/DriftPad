@@ -62,11 +62,7 @@ impl PairingRateLimiter {
     /// # Errors
     /// Returns the remaining wait when the key is locked out or has used up
     /// its attempts in the current window. The attempt is not recorded then.
-    pub fn check_and_record_attempt(
-        &mut self,
-        key: &str,
-        now: Instant,
-    ) -> Result<(), Duration> {
+    pub fn check_and_record_attempt(&mut self, key: &str, now: Instant) -> Result<(), Duration> {
         if !self.keys.contains_key(key) && self.keys.len() >= MAX_TRACKED_KEYS {
             // Evict the least-recently-seen key to bound memory.
             if let Some(oldest) = self

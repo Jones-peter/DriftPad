@@ -9,8 +9,7 @@ pub mod transport;
 pub mod trust;
 
 pub use discovery::{
-    CAP_PAIR_CONSENT_V1, DiscoveredLanPeer, LanDiscovery, MDNS_SERVICE_TYPE,
-    detect_local_lan_ipv4,
+    CAP_PAIR_CONSENT_V1, DiscoveredLanPeer, LanDiscovery, MDNS_SERVICE_TYPE, detect_local_lan_ipv4,
 };
 pub use error::NetError;
 pub use identity::{CertFingerprint, DeviceIdentity, decode_hex, encode_hex};

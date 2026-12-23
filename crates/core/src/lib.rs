@@ -19,9 +19,22 @@ pub const HID_LEFT_ALT: HidUsage = HidUsage(0xE2);
 /// Converts a physical pixel length to device-independent pixels at `scale_percent`.
 #[must_use]
 pub const fn phys_to_dip(phys_len: u32, scale_percent: u16) -> i32 {
-    let scale = if scale_percent == 0 { 100u64 } else { scale_percent as u64 };
-    let dip = ((phys_len as u64).saturating_mul(100).saturating_add(scale / 2)) / scale;
-    if dip == 0 { 1 } else if dip > i32::MAX as u64 { i32::MAX } else { dip as i32 }
+    let scale = if scale_percent == 0 {
+        100u64
+    } else {
+        scale_percent as u64
+    };
+    let dip = ((phys_len as u64)
+        .saturating_mul(100)
+        .saturating_add(scale / 2))
+        / scale;
+    if dip == 0 {
+        1
+    } else if dip > i32::MAX as u64 {
+        i32::MAX
+    } else {
+        dip as i32
+    }
 }
 
 /// Operating role of a Driftpad machine.

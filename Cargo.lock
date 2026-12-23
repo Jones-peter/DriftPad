@@ -948,7 +948,6 @@ version = "1.0.0"
 dependencies = [
  "blake3",
  "bytes",
- "driftpad-core",
  "driftpad-protocol",
  "driftpad-transfer",
  "mdns-sd",
@@ -992,7 +991,6 @@ name = "driftpad-transfer"
 version = "1.0.0"
 dependencies = [
  "blake3",
- "driftpad-protocol",
  "serde",
  "serde_json",
  "tokio",

@@ -69,14 +69,22 @@ async fn run_daemon() -> ExitCode {
     let token = match config.load_or_create_token() {
         Ok(tok) => tok,
         Err(err) => {
-            log_line(LogLevel::Error, "driftpadd", &format!("failed to initialize local IPC token: {err}"));
+            log_line(
+                LogLevel::Error,
+                "driftpadd",
+                &format!("failed to initialize local IPC token: {err}"),
+            );
             return ExitCode::FAILURE;
         }
     };
     let trust_store = match TrustStore::load_from_dir(&data_dir) {
         Ok(store) => store,
         Err(err) => {
-            log_line(LogLevel::Error, "driftpadd", &format!("failed to load trust store: {err}"));
+            log_line(
+                LogLevel::Error,
+                "driftpadd",
+                &format!("failed to load trust store: {err}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -84,12 +92,20 @@ async fn run_daemon() -> ExitCode {
     let mut listener = match LocalIpcListener::bind(&config) {
         Ok(l) => l,
         Err(err) => {
-            log_line(LogLevel::Error, "driftpadd", &format!("failed to bind local IPC listener: {err}"));
+            log_line(
+                LogLevel::Error,
+                "driftpadd",
+                &format!("failed to bind local IPC listener: {err}"),
+            );
             return ExitCode::FAILURE;
         }
     };
 
-    log_line(LogLevel::Info, "driftpadd", &format!("listening on local IPC ({})", config.address));
+    log_line(
+        LogLevel::Info,
+        "driftpadd",
+        &format!("listening on local IPC ({})", config.address),
+    );
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {

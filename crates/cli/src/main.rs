@@ -45,7 +45,9 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         Some("doctor") => match args.get(1).map(String::as_str) {
             None => Ok(CliCommand::Doctor { json: false }),
             Some("--json") => Ok(CliCommand::Doctor { json: true }),
-            Some(other) => Err(format!("unknown doctor option: {other} (usage: driftpad doctor [--json])")),
+            Some(other) => Err(format!(
+                "unknown doctor option: {other} (usage: driftpad doctor [--json])"
+            )),
         },
         Some("peers") => Ok(CliCommand::Peers),
         Some("revoke") => match args.get(1) {
@@ -187,7 +189,6 @@ fn cmd_monitors() -> ExitCode {
         }
     }
 }
-
 
 /// One doctor check line: `pass` / `warn` / `fail` / `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,7 +426,10 @@ fn cmd_doctor(json: bool) -> ExitCode {
         for c in &checks {
             println!("[{}] {}: {}", c.status.to_uppercase(), c.name, c.detail);
         }
-        println!("doctor: {} check(s), {failed} failure(s), {warned} warning(s)", checks.len());
+        println!(
+            "doctor: {} check(s), {failed} failure(s), {warned} warning(s)",
+            checks.len()
+        );
     }
     if failed == 0 {
         ExitCode::SUCCESS

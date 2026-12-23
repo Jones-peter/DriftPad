@@ -308,8 +308,7 @@ pub fn check_config_file(dir: &Path) -> ConfigCheck {
             return ConfigCheck::Invalid(format!("settings.{name} has unknown value {value:?}"));
         }
     }
-    if !(driftpad_platform::MIN_POINTER_GAIN_PERCENT
-        ..=driftpad_platform::MAX_POINTER_GAIN_PERCENT)
+    if !(driftpad_platform::MIN_POINTER_GAIN_PERCENT..=driftpad_platform::MAX_POINTER_GAIN_PERCENT)
         .contains(&s.pointer_gain_percent)
     {
         return ConfigCheck::Invalid(format!(
@@ -356,7 +355,8 @@ mod tests {
     use super::{AppSettings, ConfigCheck, DaemonPersistentConfig, check_config_file};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("driftpad-config-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("driftpad-config-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -464,8 +464,10 @@ mod pointer_gain_tests {
         }"#;
         let parsed: AppSettings = serde_json::from_str(old).expect("old config parses");
         assert_eq!(parsed.pointer_gain_percent, 175);
-        let mut custom = AppSettings::default();
-        custom.pointer_gain_percent = 250;
+        let custom = AppSettings {
+            pointer_gain_percent: 250,
+            ..AppSettings::default()
+        };
         let round_trip: AppSettings =
             serde_json::from_str(&serde_json::to_string(&custom).expect("serialize"))
                 .expect("round trip parses");

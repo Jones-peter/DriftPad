@@ -55,8 +55,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use crate::windows_keymap::{hid_to_scancode, scancode_to_hid};
 use crate::motion::{MotionSourceArbiter, is_log_worthy_count};
+use crate::windows_keymap::{hid_to_scancode, scancode_to_hid};
 use crate::{
     InputCaptureBackend, InputInjectionBackend, MonitorBackend, PlatformCapabilities,
     PlatformError, RawInputEvent,
@@ -392,7 +392,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 WM_KEYUP | WM_SYSKEYUP => false,
                 _ => (kb.flags & LLKHF_UP) == 0,
             };
-            if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended).or_else(|| crate::windows_keymap::vk_to_hid(kb.vkCode)) {
+            if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended)
+                .or_else(|| crate::windows_keymap::vk_to_hid(kb.vkCode))
+            {
                 let _ = HOOK_RING.push(RawInputEvent::Key { usage, pressed });
             }
             if SUPPRESS_LOCAL.load(Ordering::Acquire) {
@@ -473,12 +475,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                             // The arbiter decides whether hook deltas are the
                             // authoritative source (touchpad) or a duplicate of
                             // Raw Input (mouse) — never both.
-                            arbiter_on_hook(dx, dy)
-                                .map(|(dx, dy)| RawInputEvent::MouseMoveDelta {
-                                    dx,
-                                    dy,
-                                    raw_counts: false,
-                                })
+                            arbiter_on_hook(dx, dy).map(|(dx, dy)| RawInputEvent::MouseMoveDelta {
+                                dx,
+                                dy,
+                                raw_counts: false,
+                            })
                         } else {
                             None
                         }
@@ -534,14 +535,15 @@ unsafe extern "system" fn raw_input_wnd_proc(
                 // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE` selects the `mouse` union arm.
                 let mouse = unsafe { raw.data.mouse };
                 // Only emit relative Raw Input deltas (bit 0 = MOUSE_MOVE_ABSOLUTE).
-                if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-                    if let Some((dx, dy)) = arbiter_on_raw(mouse.lLastX, mouse.lLastY) {
-                        let _ = HOOK_RING.push(RawInputEvent::MouseMoveDelta {
-                            dx,
-                            dy,
-                            raw_counts: true,
-                        });
-                    }
+                if (mouse.usFlags & 1) == 0
+                    && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                    && let Some((dx, dy)) = arbiter_on_raw(mouse.lLastX, mouse.lLastY)
+                {
+                    let _ = HOOK_RING.push(RawInputEvent::MouseMoveDelta {
+                        dx,
+                        dy,
+                        raw_counts: true,
+                    });
                 }
             }
             0

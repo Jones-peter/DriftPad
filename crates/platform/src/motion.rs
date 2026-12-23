@@ -486,7 +486,7 @@ pub const fn classify_enter(
 /// without flooding the log from a hot path.
 #[must_use]
 pub const fn is_log_worthy_count(count: u64) -> bool {
-    count == 1 || (count > 0 && count % 100 == 0)
+    count == 1 || (count > 0 && count.is_multiple_of(100))
 }
 
 #[cfg(test)]

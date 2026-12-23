@@ -82,7 +82,6 @@ pub enum DaemonCommand {
     },
 }
 
-
 /// Health/status snapshot surfaced over IPC, CLI `status`, and the UI.
 ///
 /// RTT is per-peer and lives in the desktop bridge's live metrics; this
@@ -510,7 +509,6 @@ impl DaemonIpcState {
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
-
 
     /// Seconds since this state was created (process uptime proxy).
     #[must_use]

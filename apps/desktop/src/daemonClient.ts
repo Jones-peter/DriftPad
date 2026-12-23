@@ -49,6 +49,12 @@ export interface DiscoveredLanPeer {
   lan_address: string;
   /** False for old clients that expected the broadcast number as a password. */
   supports_consent_pairing?: boolean;
+  /**
+   * Advertised platform (e.g. "Windows"), when discovery provides it.
+   * Current beacons do not send it, so the UI must treat it as optional
+   * and never guess a peer's platform.
+   */
+  platform?: string;
 }
 
 /** A pairing request waiting for this user's approval (auto-rejects in 30s). */

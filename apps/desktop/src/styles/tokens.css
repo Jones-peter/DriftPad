@@ -1348,11 +1348,353 @@ body,
   user-select: none;
 }
 
+/* Nearby-devices radar (ShareIt-style): solid surfaces, hairline rings,
+   one quiet sweep. No gradients, no glow. */
+.dp-radar-card {
+  background-color: var(--dp-surface);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: var(--dp-radius-group);
+  box-shadow: var(--dp-shadow-card);
+  padding: 1.1rem 1.1rem 1rem;
+}
+
+.dp-radar-stage {
+  position: relative;
+  width: min(540px, 100%);
+  aspect-ratio: 1;
+  margin: 0 auto;
+}
+
+.dp-radar-rings {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.dp-radar-rings circle {
+  fill: none;
+  stroke: #dde1e8;
+  stroke-width: 0.35;
+}
+
+.dp-radar-rings .dp-radar-ring-outer {
+  stroke: #cfd5df;
+}
+
+.dp-radar-rings line {
+  stroke: #c3cad6;
+  stroke-width: 0.45;
+  stroke-linecap: round;
+}
+
+/* Expanding sonar pulse from the centre device. */
+.dp-radar-pulse {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 17%;
+  aspect-ratio: 1;
+  border: 1px solid rgba(0, 102, 204, 0.35);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  animation: dp-radar-pulse 3.6s ease-out infinite;
+  pointer-events: none;
+}
+
+@keyframes dp-radar-pulse {
+  0% {
+    width: 17%;
+    opacity: 0.55;
+  }
+  70% {
+    opacity: 0.12;
+  }
+  100% {
+    width: 86%;
+    opacity: 0;
+  }
+}
+
+/* Solid low-opacity sector + leading hairline, rotating slowly. */
+.dp-radar-sweep {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  animation: dp-radar-sweep 7s linear infinite;
+  pointer-events: none;
+}
+
+.dp-radar-sweep path {
+  fill: rgba(0, 102, 204, 0.055);
+}
+
+.dp-radar-sweep line {
+  stroke: rgba(0, 102, 204, 0.4);
+  stroke-width: 0.4;
+}
+
+@keyframes dp-radar-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.dp-radar-self,
+.dp-radar-peer {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 118px;
+  appearance: none;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  color: var(--dp-ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.14rem;
+  padding: 0.3rem 0.2rem;
+  border-radius: 12px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.dp-radar-self {
+  left: 50%;
+  top: 50%;
+  width: 168px;
+  z-index: 2;
+}
+
+.dp-radar-peer {
+  z-index: 1;
+}
+
+.dp-radar-peer:hover:not(:disabled) .dp-radar-avatar,
+.dp-radar-self:hover .dp-radar-avatar {
+  transform: scale(1.05);
+}
+
+.dp-radar-peer:disabled {
+  cursor: wait;
+  opacity: 0.75;
+}
+
+.dp-radar-peer:focus-visible,
+.dp-radar-self:focus-visible {
+  outline: 2px solid var(--dp-accent);
+  outline-offset: 2px;
+}
+
+.dp-radar-avatar {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 2px solid var(--dp-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  transition: transform 120ms ease;
+  flex-shrink: 0;
+}
+
+/* Muted solid tones, assigned deterministically per device. */
+.dp-radar-avatar--0 { background-color: #36536e; }
+.dp-radar-avatar--1 { background-color: #3d5c48; }
+.dp-radar-avatar--2 { background-color: #5c4763; }
+.dp-radar-avatar--3 { background-color: #6e5136; }
+.dp-radar-avatar--4 { background-color: #3c4a63; }
+.dp-radar-avatar--5 { background-color: #54604f; }
+
+.dp-radar-avatar--self {
+  width: 68px;
+  height: 68px;
+  font-size: 1.2rem;
+  background-color: var(--dp-ink);
+  box-shadow: 0 0 0 2px var(--dp-surface), 0 0 0 3.5px var(--dp-accent);
+}
+
+.dp-radar-peer--connected .dp-radar-avatar {
+  box-shadow: 0 0 0 2px var(--dp-surface), 0 0 0 3.5px var(--dp-green);
+}
+
+.dp-radar-peer--selected .dp-radar-name {
+  color: var(--dp-accent);
+}
+
+.dp-radar-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--dp-surface);
+  background-color: #aeaeb2;
+  flex-shrink: 0;
+}
+
+.dp-radar-dot--connected { background-color: var(--dp-green-switch); }
+.dp-radar-dot--online { background-color: var(--dp-accent); }
+.dp-radar-dot--offline { background-color: #aeaeb2; }
+
+.dp-radar-dot--busy {
+  background-color: #e6a23c;
+  animation: dp-radar-blink 1.1s ease-in-out infinite;
+}
+
+@keyframes dp-radar-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.dp-radar-name {
+  max-width: 100%;
+  font-size: 0.82rem;
+  font-weight: 650;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dp-radar-self .dp-radar-name {
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.dp-radar-sub {
+  max-width: 100%;
+  font-size: 0.71rem;
+  line-height: 1.2;
+  color: var(--dp-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dp-radar-footer {
+  max-width: 540px;
+  margin: 0.65rem auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.dp-radar-empty {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.2rem 0.5rem 0.1rem;
+}
+
+.dp-radar-empty-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 650;
+  color: var(--dp-ink);
+}
+
+.dp-radar-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--dp-hairline);
+  border-radius: 10px;
+  background-color: var(--dp-bg);
+}
+
+.dp-radar-selected-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+}
+
+.dp-radar-hint {
+  text-align: center;
+}
+
+.dp-radar-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  justify-content: center;
+  gap: 1.1rem;
+  font-size: 0.74rem;
+  color: var(--dp-muted);
+}
+
+.dp-radar-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.dp-radar-legend .dp-radar-dot {
+  position: static;
+  width: 9px;
+  height: 9px;
+  border: none;
+}
+
+@media (max-width: 560px) {
+  .dp-radar-peer {
+    width: 92px;
+  }
+
+  .dp-radar-avatar {
+    width: 44px;
+    height: 44px;
+    font-size: 0.85rem;
+  }
+
+  .dp-radar-avatar--self {
+    width: 58px;
+    height: 58px;
+  }
+
+  .dp-radar-name {
+    font-size: 0.76rem;
+  }
+
+  .dp-radar-selected {
+    flex-direction: column;
+    align-items: stretch;
+    text-align: center;
+  }
+
+  .dp-radar-selected-actions {
+    justify-content: center;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation: none !important;
     transition: none !important;
+  }
+
+  /* The sweep/pulse are decoration only; drop them entirely. */
+  .dp-radar-sweep,
+  .dp-radar-pulse {
+    display: none;
   }
 }

@@ -343,7 +343,10 @@ impl PairingGate {
     /// Returns `true` if consent prompts are enabled on this gate.
     #[must_use]
     pub fn consent_enabled(&self) -> bool {
-        self.inner.lock().map(|g| g.consent_enabled).unwrap_or(false)
+        self.inner
+            .lock()
+            .map(|g| g.consent_enabled)
+            .unwrap_or(false)
     }
 
     /// Overrides the consent prompt timeout (default 30 s; tests use less).
@@ -359,7 +362,9 @@ impl PairingGate {
         self.inner
             .lock()
             .map(|g| g.consent_timeout)
-            .unwrap_or_else(|_| Duration::from_secs(driftpad_protocol::PAIRING_CONSENT_TIMEOUT_SECS))
+            .unwrap_or_else(|_| {
+                Duration::from_secs(driftpad_protocol::PAIRING_CONSENT_TIMEOUT_SECS)
+            })
     }
 
     /// Returns `true` if an unpinned peer may complete the TLS handshake in
@@ -424,7 +429,9 @@ impl PairingGate {
             .as_ref()
             .is_some_and(|p| Instant::now() < p.expires_at)
         {
-            return Err(NetError::PairingFailed("another pairing request is pending"));
+            return Err(NetError::PairingFailed(
+                "another pairing request is pending",
+            ));
         }
         let id = guard.next_request_id;
         guard.next_request_id = guard.next_request_id.wrapping_add(1).max(1);
@@ -578,17 +585,32 @@ mod pairing_gate_tests {
         let gate = PairingGate::new();
         // Disabled by default: no prompt can be registered.
         assert!(
-            gate.begin_consent_request("a".into(), "ff".into(), "1.2.3.4:1".into(), "123456".into())
-                .is_err()
+            gate.begin_consent_request(
+                "a".into(),
+                "ff".into(),
+                "1.2.3.4:1".into(),
+                "123456".into()
+            )
+            .is_err()
         );
         gate.set_consent_enabled(true);
         let (id, mut rx) = gate
-            .begin_consent_request("Laptop".into(), "ab".into(), "1.2.3.4:1".into(), "123456".into())
+            .begin_consent_request(
+                "Laptop".into(),
+                "ab".into(),
+                "1.2.3.4:1".into(),
+                "123456".into(),
+            )
             .unwrap();
         // Only one pending prompt at a time.
         assert!(
-            gate.begin_consent_request("b".into(), "cd".into(), "1.2.3.5:1".into(), "654321".into())
-                .is_err()
+            gate.begin_consent_request(
+                "b".into(),
+                "cd".into(),
+                "1.2.3.5:1".into(),
+                "654321".into()
+            )
+            .is_err()
         );
         let pending = gate.pending_request().unwrap();
         assert_eq!(pending.id, id);
@@ -607,11 +629,22 @@ mod pairing_gate_tests {
         gate.set_consent_enabled(true);
         gate.set_consent_timeout(Duration::from_millis(1));
         let (id, _rx) = gate
-            .begin_consent_request("Laptop".into(), "ab".into(), "1.2.3.4:1".into(), "123456".into())
+            .begin_consent_request(
+                "Laptop".into(),
+                "ab".into(),
+                "1.2.3.4:1".into(),
+                "123456".into(),
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(10));
-        assert!(gate.pending_request().is_none(), "expired prompt must vanish");
-        assert!(!gate.resolve_consent(id, true), "expired prompt cannot be accepted");
+        assert!(
+            gate.pending_request().is_none(),
+            "expired prompt must vanish"
+        );
+        assert!(
+            !gate.resolve_consent(id, true),
+            "expired prompt cannot be accepted"
+        );
     }
 
     #[test]

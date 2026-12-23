@@ -681,4 +681,3 @@ pub fn run() -> Result<(), tauri::Error> {
         ])
         .run(tauri::generate_context!())
 }
-

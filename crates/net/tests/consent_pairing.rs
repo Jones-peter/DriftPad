@@ -5,9 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use driftpad_net::{
-    DeviceIdentity, IncomingQuicEvent, PairingGate, QuicEndpoint, TrustStore,
-};
+use driftpad_net::{DeviceIdentity, IncomingQuicEvent, PairingGate, QuicEndpoint, TrustStore};
 
 fn loopback_addr() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -170,7 +168,8 @@ async fn legacy_broadcast_number_password_flow_is_rejected() {
     let pair = make_pair(true);
     let (srv, cli) = tokio::join!(
         pair.server_ep.accept_incoming_event(),
-        pair.client_ep.connect_and_pair(pair.server_addr, "482194703"),
+        pair.client_ep
+            .connect_and_pair(pair.server_addr, "482194703"),
     );
     assert!(srv.is_err());
     let err = cli.unwrap_err().to_string();

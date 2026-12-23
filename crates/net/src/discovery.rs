@@ -394,7 +394,10 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["caps", "cid", "name", "port", "ver"]);
         for forbidden in ["code", "password", "secret", "token", "key", "pairing_code"] {
-            assert!(!obj.contains_key(forbidden), "beacon must not carry {forbidden}");
+            assert!(
+                !obj.contains_key(forbidden),
+                "beacon must not carry {forbidden}"
+            );
         }
         assert_eq!(obj["cid"], "482194703", "9-digit number is identifier only");
         assert!(supports_consent(obj["caps"].as_str().unwrap()));

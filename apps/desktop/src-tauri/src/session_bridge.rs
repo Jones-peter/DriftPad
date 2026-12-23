@@ -190,10 +190,11 @@ fn send_enter_screen(hub: &ServerHub, pending: &PendingEnter, baseline: MotionDa
 
 /// Session generation of a registered peer, if present.
 fn peer_session_gen(hub: &ServerHub, peer_id: &str) -> Option<u64> {
-    hub.peers
-        .read()
-        .ok()
-        .and_then(|guard| guard.get(peer_id).map(|p| p.session_gen.load(Ordering::Acquire)))
+    hub.peers.read().ok().and_then(|guard| {
+        guard
+            .get(peer_id)
+            .map(|p| p.session_gen.load(Ordering::Acquire))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -346,8 +347,7 @@ impl ServerHub {
                             motion_coalesced: p.motion_coalesced.load(Ordering::Acquire),
                             enter_acked: pending != 0
                                 && p.enter_acked_seq.load(Ordering::Acquire) >= pending,
-                            injection_failures: sendinput_failures
-                                .saturating_add(cursor_failures),
+                            injection_failures: sendinput_failures.saturating_add(cursor_failures),
                         }
                     })
                     .collect()
@@ -557,9 +557,9 @@ impl ServerHub {
                         .ok()
                         .and_then(|g| {
                             g.get(pid).map(|p| {
-                                now_unix_ms().saturating_sub(
-                                    p.last_heartbeat_rx_ms.load(Ordering::Acquire),
-                                ) > SILENCE_FAILSAFE_MS
+                                now_unix_ms()
+                                    .saturating_sub(p.last_heartbeat_rx_ms.load(Ordering::Acquire))
+                                    > SILENCE_FAILSAFE_MS
                             })
                         })
                         .unwrap_or(true);
@@ -595,9 +595,7 @@ impl ServerHub {
                         })
                     });
                     if let Some((session_generation, acked_seq)) = entry_state {
-                        if acked_seq >= pending.tracker.entry_seq()
-                            && !pending.tracker.is_acked()
-                        {
+                        if acked_seq >= pending.tracker.entry_seq() && !pending.tracker.is_acked() {
                             pending.tracker.on_ack(pending.tracker.entry_seq());
                             log_line(
                                 LogLevel::Info,
@@ -627,8 +625,7 @@ impl ServerHub {
                         } else if pending.tracker.due_retry(now_ms) {
                             pending.tracker.mark_retried(now_ms);
                             resend = true;
-                            if pending.tracker.retries() == 1
-                                || pending.tracker.retries() % 20 == 0
+                            if pending.tracker.retries() == 1 || pending.tracker.retries() % 20 == 0
                             {
                                 log_line(
                                     LogLevel::Warn,
@@ -864,17 +861,16 @@ impl ServerHub {
                         // this newer one, never queued and replayed stale.
                         let (gained_raw_dx, gained_raw_dy) =
                             pointer_gain.apply(batch_raw_dx, batch_raw_dy);
-                        let gained_dx = gained_raw_dx
-                            .saturating_add(batch_dx.saturating_sub(batch_raw_dx));
-                        let gained_dy = gained_raw_dy
-                            .saturating_add(batch_dy.saturating_sub(batch_raw_dy));
+                        let gained_dx =
+                            gained_raw_dx.saturating_add(batch_dx.saturating_sub(batch_raw_dx));
+                        let gained_dy =
+                            gained_raw_dy.saturating_add(batch_dy.saturating_sub(batch_raw_dy));
                         motion_seq = motion_seq.wrapping_add(1);
                         acc_x = acc_x.saturating_add(i64::from(gained_dx));
                         acc_y = acc_y.saturating_add(i64::from(gained_dy));
                         acc_sx = acc_sx.wrapping_add(batch_sx);
                         acc_sy = acc_sy.wrapping_add(batch_sy);
-                        let datagram =
-                            cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
+                        let datagram = cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
                         if !publish_motion(&hub, pid, datagram) {
                             active_remote_peer = None;
                             pending_enter = None;
@@ -959,8 +955,7 @@ impl ServerHub {
                                 cs.insert(peer_id.clone(), (monitor_id, entry_x, entry_y));
                             }
                             let _ = capture.set_suppression(true);
-                            active_session_gen =
-                                peer_session_gen(&hub, &peer_id).unwrap_or(0);
+                            active_session_gen = peer_session_gen(&hub, &peer_id).unwrap_or(0);
                             pointer_gain.reset_remainder();
                             motion_seq = motion_seq.wrapping_add(1);
                             let pending = PendingEnter {
@@ -1260,11 +1255,9 @@ impl ServerHub {
                 let mut shutdown_requested = false;
 
                 loop {
-                    let flush_wait = motion_coalescer
-                        .next_flush_ms()
-                        .map(|deadline| {
-                            Duration::from_millis(deadline.saturating_sub(now_unix_ms()))
-                        });
+                    let flush_wait = motion_coalescer.next_flush_ms().map(|deadline| {
+                        Duration::from_millis(deadline.saturating_sub(now_unix_ms()))
+                    });
                     // Biased: ordered control and inbound acks are never stuck
                     // behind motion; motion itself is latest-only, so serving
                     // it last loses nothing.

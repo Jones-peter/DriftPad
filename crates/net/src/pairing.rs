@@ -220,7 +220,9 @@ pub async fn pair_as_server_with_prefix(
     let client_fp = peer_cert_fingerprint(conn)?;
     let rate_key = format!("{}@{}", client_fp.to_hex(), conn.remote_address().ip());
     if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
-        return Err(NetError::PairingFailed("pairing rate limit exceeded; try again later"));
+        return Err(NetError::PairingFailed(
+            "pairing rate limit exceeded; try again later",
+        ));
     }
     let tls_binding = export_tls_binding(conn)?;
     let (id_a, id_b) =
@@ -293,7 +295,9 @@ pub async fn pair_as_server(
     let client_fp = peer_cert_fingerprint(conn)?;
     let rate_key = format!("{}@{}", client_fp.to_hex(), conn.remote_address().ip());
     if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
-        return Err(NetError::PairingFailed("pairing rate limit exceeded; try again later"));
+        return Err(NetError::PairingFailed(
+            "pairing rate limit exceeded; try again later",
+        ));
     }
     let tls_binding = export_tls_binding(conn)?;
     let (id_a, id_b) =
@@ -562,8 +566,12 @@ pub async fn handle_pairing_request_as_server(
     }
 
     let tls_binding = export_tls_binding(conn)?;
-    let confirmation_code =
-        pairing_confirmation_code(&client_fp, &local_identity.fingerprint(), &tls_binding, &nonce);
+    let confirmation_code = pairing_confirmation_code(
+        &client_fp,
+        &local_identity.fingerprint(),
+        &tls_binding,
+        &nonce,
+    );
     let (request_id, decision_rx) = match pairing_gate.begin_consent_request(
         display_name.clone(),
         client_fp.to_hex(),

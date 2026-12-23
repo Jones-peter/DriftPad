@@ -13,12 +13,11 @@ pub use config::{
     AppSettings, DaemonPersistentConfig, DeskMonitorEntry, RedactedDiagnostics,
     apply_managed_policy, check_config_file,
 };
-pub use logging::{LogLevel, init_logging, init_logging_for_data_dir, log_line};
 pub use ipc::{
     DaemonCommand, DaemonIpcState, HealthStatus, IpcEnvelope, IpcResponse, MonitorSummary,
-    send_ipc_command,
-    serve_one_ipc_request,
+    send_ipc_command, serve_one_ipc_request,
 };
+pub use logging::{LogLevel, init_logging, init_logging_for_data_dir, log_line};
 
 /// Lightweight status snapshot reported by the headless daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

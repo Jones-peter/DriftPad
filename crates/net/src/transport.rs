@@ -211,8 +211,7 @@ impl QuicEndpoint {
         let conn = connecting
             .await
             .map_err(|e| NetError::Quic(format!("QUIC pairing handshake failed: {e}")))?;
-        let result =
-            request_pairing_as_client(&conn, &self.identity, &self.trust_store).await;
+        let result = request_pairing_as_client(&conn, &self.identity, &self.trust_store).await;
         conn.close(0u32.into(), b"pairing_done");
         match result {
             Ok((peer, _)) if !self.trust_store.is_allowed_by_policy(&peer.fingerprint) => {
