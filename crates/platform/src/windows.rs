@@ -55,15 +55,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use crate::motion::{MotionSourceArbiter, is_log_worthy_count};
+use crate::motion::{HookWatchdog, MotionSourceArbiter, is_log_worthy_count};
 use crate::windows_keymap::{hid_to_scancode, scancode_to_hid};
 use crate::{
-    InputCaptureBackend, InputInjectionBackend, MonitorBackend, PlatformCapabilities,
-    PlatformError, RawInputEvent,
+    InputCaptureBackend, InputInjectionBackend, KeyboardDiagnostics, MonitorBackend,
+    PlatformCapabilities, PlatformError, RawInputEvent,
 };
 
 /// Tag stamped onto `dwExtraInfo` of Driftpad-injected inputs so local hooks ignore self-injection.
 const DRIFTPAD_INJECTED_TAG: usize = 0x4452_4946_5450; // "DRIFTP"
+/// Tag for watchdog probe keys: injected by the capture thread itself and
+/// swallowed by the keyboard hook, proving the hook is still installed.
+/// Windows silently removes low-level hooks that exceed
+/// `LowLevelHooksTimeout`; without this probe a removed `WH_KEYBOARD_LL`
+/// looks exactly like a dead remote keyboard while Raw Input mouse motion
+/// keeps working. See `motion::HookWatchdog`.
+const DRIFTPAD_PROBE_TAG: usize = 0x4452_4946_5451; // "DRIFTQ"
+/// `VK_F24`: a real but effectively unbound key, safe if a probe ever
+/// reaches the foreground app because the hook is already gone.
+const VK_F24: u16 = 0x87;
+/// Timer id for the hook watchdog on the raw-input message window.
+const HOOK_WATCHDOG_TIMER_ID: usize = 0xD21F;
+/// Watchdog probe interval. With `HOOK_PROBE_MISS_LIMIT` misses required,
+/// a dead hook is reinstalled within roughly 6-8 seconds.
+const HOOK_WATCHDOG_INTERVAL_MS: u32 = 2_000;
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const RING_CAPACITY: usize = 4096;
 const RING_MASK: usize = RING_CAPACITY - 1;
@@ -245,6 +260,133 @@ static SENDINPUT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static SET_CURSOR_POS_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Keys/buttons dropped because they have no scancode/button mapping.
 static UNMAPPED_INPUT_DROPS: AtomicU64 = AtomicU64::new(0);
+/// Physical keys the keyboard hook mapped to a HID usage.
+static KEYS_CAPTURED_BY_HOOK: AtomicU64 = AtomicU64::new(0);
+/// Physical keys the keyboard hook could not map to any HID usage.
+static KEYS_UNMAPPED_AT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+/// Mapped keys dropped because the capture ring buffer was full.
+static KEYS_DROPPED_RING_FULL: AtomicU64 = AtomicU64::new(0);
+/// Watchdog probe keys injected / observed by the hook.
+static HOOK_PROBES_SENT: AtomicU64 = AtomicU64::new(0);
+static HOOK_PROBES_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Times the watchdog reinstalled the low-level hooks.
+static HOOK_REINSTALLS: AtomicU64 = AtomicU64::new(0);
+/// Remote keys successfully injected via `SendInput`.
+static KEYS_INJECTED: AtomicU64 = AtomicU64::new(0);
+/// Currently installed hook handles (owned by the hook thread; atomics so
+/// the watchdog timer handler on that same thread can reinstall them).
+static KEYBOARD_HOOK: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Watchdog state, only touched on the hook thread's timer handler.
+static HOOK_WATCHDOG: Mutex<HookWatchdog> = Mutex::new(HookWatchdog::new());
+
+/// Cumulative keyboard-path diagnostics for this machine.
+#[must_use]
+pub fn keyboard_diagnostics() -> KeyboardDiagnostics {
+    KeyboardDiagnostics {
+        keys_captured_by_hook: KEYS_CAPTURED_BY_HOOK.load(Ordering::Acquire),
+        keys_unmapped_at_capture: KEYS_UNMAPPED_AT_CAPTURE.load(Ordering::Acquire),
+        keys_dropped_ring_full: KEYS_DROPPED_RING_FULL.load(Ordering::Acquire),
+        hook_probes_sent: HOOK_PROBES_SENT.load(Ordering::Acquire),
+        hook_probes_seen: HOOK_PROBES_SEEN.load(Ordering::Acquire),
+        hook_reinstalls: HOOK_REINSTALLS.load(Ordering::Acquire),
+        keys_injected: KEYS_INJECTED.load(Ordering::Acquire),
+        keys_unmapped_at_injection: UNMAPPED_INPUT_DROPS.load(Ordering::Acquire),
+    }
+}
+
+/// Installs (or reinstalls) both low-level hooks, replacing any previous
+/// handles. Must be called on the hook thread, which pumps the messages
+/// that invoke the hook procedures. Returns `true` if both hooks are live.
+///
+/// `hMod` must be the module containing the hook procedures: passing NULL
+/// with `dwThreadId = 0` is outside the documented contract for
+/// `SetWindowsHookExW` and is a known cause of hooks that install
+/// unreliably across Windows builds.
+#[allow(unsafe_code)]
+fn install_hooks() -> bool {
+    // SAFETY: Called only on the hook thread; previous handles (if any)
+    // were installed by this same thread and are unhooked before being
+    // replaced, so no handle is leaked or double-freed.
+    unsafe {
+        let old_kb = KEYBOARD_HOOK.swap(0, Ordering::AcqRel);
+        if old_kb != 0 {
+            let _ = UnhookWindowsHookEx(old_kb as HHOOK);
+        }
+        let old_ms = MOUSE_HOOK.swap(0, Ordering::AcqRel);
+        if old_ms != 0 {
+            let _ = UnhookWindowsHookEx(old_ms as HHOOK);
+        }
+        let hmod = GetModuleHandleW(null());
+        let kb_hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
+        let ms_hook: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
+        KEYBOARD_HOOK.store(kb_hook as isize, Ordering::Release);
+        MOUSE_HOOK.store(ms_hook as isize, Ordering::Release);
+        !kb_hook.is_null() && !ms_hook.is_null()
+    }
+}
+
+/// Removes both low-level hooks if installed. Hook thread only.
+#[allow(unsafe_code)]
+fn uninstall_hooks() {
+    // SAFETY: Same ownership argument as `install_hooks`.
+    unsafe {
+        let kb = KEYBOARD_HOOK.swap(0, Ordering::AcqRel);
+        if kb != 0 {
+            let _ = UnhookWindowsHookEx(kb as HHOOK);
+        }
+        let ms = MOUSE_HOOK.swap(0, Ordering::AcqRel);
+        if ms != 0 {
+            let _ = UnhookWindowsHookEx(ms as HHOOK);
+        }
+    }
+}
+
+/// Injects one tagged F24 probe key (down+up). Returns `true` if the OS
+/// accepted both inputs; a blocked `SendInput` (elevated foreground app)
+/// returns `false` and must not count as a missed probe.
+fn send_hook_probe() -> bool {
+    let make = |flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_F24,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: DRIFTPAD_PROBE_TAG,
+            },
+        },
+    };
+    let inputs = [make(0), make(KEYEVENTF_KEYUP)];
+    #[allow(unsafe_code)]
+    // SAFETY: `inputs` is a valid array of two initialized `INPUT` structs.
+    let sent = unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    sent == 2
+}
+
+/// One watchdog tick on the hook thread: reinstall the hooks if probes
+/// stopped being observed, then inject the next probe.
+fn hook_watchdog_tick() {
+    let seen = HOOK_PROBES_SEEN.load(Ordering::Acquire);
+    let reinstall = match HOOK_WATCHDOG.lock() {
+        Ok(mut watchdog) => watchdog.tick(seen),
+        Err(_) => false,
+    };
+    if reinstall {
+        let count = HOOK_REINSTALLS.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!(
+            "driftpad: low-level input hooks stopped responding to probes              (Windows removes hooks that exceed LowLevelHooksTimeout);              reinstalling (count={count})"
+        );
+        let _ = install_hooks();
+    }
+    if send_hook_probe() {
+        HOOK_PROBES_SENT.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut watchdog) = HOOK_WATCHDOG.lock() {
+            watchdog.probe_injected();
+        }
+    }
+}
 
 /// Total `SendInput` failures since process start (diagnostics).
 #[must_use]
@@ -385,6 +527,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if code >= 0 && lparam != 0 {
         // SAFETY: Windows guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if kb.dwExtraInfo == DRIFTPAD_PROBE_TAG {
+            // Watchdog probe: proof this hook is still installed. Count
+            // key-down only (one per probe) and never let it reach apps.
+            if matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                HOOK_PROBES_SEEN.fetch_add(1, Ordering::AcqRel);
+            }
+            return 1;
+        }
         if kb.dwExtraInfo != DRIFTPAD_INJECTED_TAG {
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
             let pressed = match wparam as u32 {
@@ -395,7 +545,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             if let Some(usage) = scancode_to_hid(kb.scanCode as u16, extended)
                 .or_else(|| crate::windows_keymap::vk_to_hid(kb.vkCode))
             {
-                let _ = HOOK_RING.push(RawInputEvent::Key { usage, pressed });
+                KEYS_CAPTURED_BY_HOOK.fetch_add(1, Ordering::AcqRel);
+                if !HOOK_RING.push(RawInputEvent::Key { usage, pressed }) {
+                    KEYS_DROPPED_RING_FULL.fetch_add(1, Ordering::AcqRel);
+                }
+            } else {
+                KEYS_UNMAPPED_AT_CAPTURE.fetch_add(1, Ordering::AcqRel);
             }
             if SUPPRESS_LOCAL.load(Ordering::Acquire) {
                 return 1;
@@ -548,6 +703,12 @@ unsafe extern "system" fn raw_input_wnd_proc(
             }
             0
         }
+        WM_TIMER => {
+            if wparam == HOOK_WATCHDOG_TIMER_ID {
+                hook_watchdog_tick();
+            }
+            0
+        }
         WM_WTSSESSION_CHANGE => {
             let reason = wparam as u32;
             if reason == WTS_SESSION_LOCK || reason == WTS_CONSOLE_DISCONNECT {
@@ -653,22 +814,24 @@ fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformErr
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         }
 
-        let kb_hook: HHOOK =
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), null_mut(), 0);
-        let ms_hook: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), null_mut(), 0);
-        if kb_hook.is_null() || ms_hook.is_null() {
-            if !kb_hook.is_null() {
-                let _ = UnhookWindowsHookEx(kb_hook);
-            }
-            if !ms_hook.is_null() {
-                let _ = UnhookWindowsHookEx(ms_hook);
-            }
+        if !install_hooks() {
+            uninstall_hooks();
             if !hwnd.is_null() {
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
             }
             let _ = ready_tx.send(Err(PlatformError::HookFailure));
             return;
+        }
+        if !hwnd.is_null() {
+            // Watchdog: probe the hooks periodically and reinstall them
+            // if Windows silently removed them (see `HookWatchdog`).
+            let _ = SetTimer(
+                hwnd,
+                HOOK_WATCHDOG_TIMER_ID,
+                HOOK_WATCHDOG_INTERVAL_MS,
+                None,
+            );
         }
 
         let _ = ready_tx.send(Ok(tid));
@@ -679,8 +842,10 @@ fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformErr
         }
 
         SUPPRESS_LOCAL.store(false, Ordering::Release);
-        let _ = UnhookWindowsHookEx(kb_hook);
-        let _ = UnhookWindowsHookEx(ms_hook);
+        if !hwnd.is_null() {
+            let _ = KillTimer(hwnd, HOOK_WATCHDOG_TIMER_ID);
+        }
+        uninstall_hooks();
         if !hwnd.is_null() {
             let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = DestroyWindow(hwnd);
@@ -1029,7 +1194,11 @@ impl InputInjectionBackend for WindowsInjectionBackend {
                 },
             },
         };
-        Self::send_single_input(input, "SendInput(key)")
+        let result = Self::send_single_input(input, "SendInput(key)");
+        if result.is_ok() {
+            KEYS_INJECTED.fetch_add(1, Ordering::AcqRel);
+        }
+        result
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {

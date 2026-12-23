@@ -5,7 +5,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use driftpad_net::{DeviceIdentity, IncomingQuicEvent, PairingGate, QuicEndpoint, TrustStore};
+use driftpad_net::{
+    DeviceIdentity, IncomingQuicEvent, PairingGate, QuicEndpoint, TrustStore, TrustedPeer,
+};
 
 fn loopback_addr() -> SocketAddr {
     // Ephemeral port: parallel tests must never collide on a fixed port.
@@ -216,4 +218,79 @@ async fn legacy_broadcast_number_password_flow_is_rejected() {
     let err = cli.unwrap_err().to_string();
     assert!(err.contains("identifier"), "unexpected error: {err}");
     assert!(!pair.server_trust.is_trusted(&pair.client_fp));
+}
+
+#[tokio::test]
+async fn pairing_request_from_already_pinned_peer_still_prompts() {
+    // Host still has an old pin for the initiator, but the initiator lost
+    // its side (fresh install / deleted pairing) and explicitly requests
+    // pairing. That must surface the Accept/Reject prompt — auto-accepting
+    // made it connect with no popup. Pinned peers skip consent only by
+    // opening a pinned session directly.
+    let pair = make_pair(true);
+    pair.server_trust
+        .pin_peer(TrustedPeer::new(pair.client_fp, "laptop".to_owned()));
+    let gate = pair.server_gate.clone();
+    let decline_task = tokio::spawn(async move {
+        let req = wait_for_pending(&gate).await;
+        assert_eq!(req.peer_name, "laptop");
+        assert!(gate.resolve_consent(req.id, false));
+    });
+    let (srv, cli) = bounded("pinned-initiator pairing exchange", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_and_request_pairing(pair.server_addr),
+        )
+    })
+    .await;
+    bounded("host decline task", decline_task).await.unwrap();
+    assert!(srv.is_err(), "declined re-pairing must not pair");
+    assert!(cli.is_err(), "initiator must see the decline");
+    assert!(
+        !pair.client_trust.is_trusted(&pair.server_fp),
+        "decline pins nothing on the initiator"
+    );
+}
+
+#[tokio::test]
+async fn asymmetric_trust_pinned_attempt_fails_then_pairing_prompts() {
+    // Initiator trusts the host, host does not trust the initiator. The
+    // pinned attempt cannot succeed (host closes it as untrusted), so the
+    // connect flow must fall back to a pairing request that prompts.
+    let pair = make_pair(true);
+    pair.client_trust
+        .pin_peer(TrustedPeer::new(pair.server_fp, "host-pc".to_owned()));
+    let (srv, cli) = bounded("asymmetric pinned attempt", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "host must refuse the unpinned initiator");
+    if let Ok(mut conn) = cli {
+        // Stream open is local to QUIC; the host's refusal surfaces when
+        // the initiator tries to exchange Hello on the control stream.
+        let hello = bounded("hello on refused link", conn.recv_control()).await;
+        assert!(hello.is_err(), "refused link must not deliver Hello");
+    }
+
+    // Fallback: pairing request surfaces the host prompt and pins both.
+    let gate = pair.server_gate.clone();
+    let accept_task = tokio::spawn(async move {
+        let req = wait_for_pending(&gate).await;
+        assert!(gate.resolve_consent(req.id, true));
+    });
+    let (srv, cli) = bounded("fallback pairing exchange", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_and_request_pairing(pair.server_addr),
+        )
+    })
+    .await;
+    bounded("host accept task", accept_task).await.unwrap();
+    assert!(matches!(srv.unwrap(), IncomingQuicEvent::Paired(_)));
+    assert!(cli.is_ok());
+    assert!(pair.server_trust.is_trusted(&pair.client_fp));
+    assert!(pair.client_trust.is_trusted(&pair.server_fp));
 }

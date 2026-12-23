@@ -60,6 +60,11 @@ const KEYMAP: &[(u16, bool, u16)] = &[
     (0x34, false, 0x37), // Period
     (0x35, false, 0x38), // Slash
     (0x3A, false, 0x39), // CapsLock
+    (0x37, true, 0x46),  // PrintScreen
+    (0x46, false, 0x47), // ScrollLock
+    (0x45, true, 0x48),  // Pause (E1-prefixed; LL hook reports extended)
+    (0x56, false, 0x64), // IntlBackslash (ISO <> key)
+    (0x5D, true, 0x65),  // Menu / Application
     // Function keys F1..=F12 (HID 0x3A..=0x45)
     (0x3B, false, 0x3A),
     (0x3C, false, 0x3B),
@@ -73,6 +78,19 @@ const KEYMAP: &[(u16, bool, u16)] = &[
     (0x44, false, 0x43),
     (0x57, false, 0x44),
     (0x58, false, 0x45),
+    // Function keys F13..=F24 (HID 0x68..=0x73)
+    (0x64, false, 0x68),
+    (0x65, false, 0x69),
+    (0x66, false, 0x6A),
+    (0x67, false, 0x6B),
+    (0x68, false, 0x6C),
+    (0x69, false, 0x6D),
+    (0x6A, false, 0x6E),
+    (0x6B, false, 0x6F),
+    (0x6C, false, 0x70),
+    (0x6D, false, 0x71),
+    (0x6E, false, 0x72),
+    (0x76, false, 0x73),
     // Navigation & Arrows (extended scan codes)
     (0x52, true, 0x49), // Insert
     (0x47, true, 0x4A), // Home
@@ -195,6 +213,12 @@ pub const fn vk_to_hid(vk: u32) -> Option<HidUsage> {
         0xBF => 0x38,
         0x14 => 0x39,
         0x70..=0x7B => 0x3A + (vk as u16 - 0x70), // F1-F12
+        0x7C..=0x87 => 0x68 + (vk as u16 - 0x7C), // F13-F24
+        0x2C => 0x46,                             // PrintScreen
+        0x91 => 0x47,                             // ScrollLock
+        0x13 => 0x48,                             // Pause
+        0x5D => 0x65,                             // Menu / Application
+        0xE2 => 0x64,                             // IntlBackslash (VK_OEM_102)
         0x2D => 0x49,
         0x24 => 0x4A,
         0x21 => 0x4B,
@@ -230,7 +254,7 @@ pub const fn vk_to_hid(vk: u32) -> Option<HidUsage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEYMAP, hid_to_scancode, scancode_to_hid};
+    use super::{KEYMAP, hid_to_scancode, scancode_to_hid, vk_to_hid};
     use driftpad_protocol::HidUsage;
 
     #[test]
@@ -241,5 +265,31 @@ mod tests {
         }
         assert_eq!(scancode_to_hid(0xFF, false), None);
         assert_eq!(hid_to_scancode(HidUsage(0xFF)), None);
+    }
+
+    #[test]
+    fn vk_fallback_covers_letters_modifiers_and_system_keys() {
+        // The fallback exists for keyboards reporting scanCode=0; if it
+        // missed ordinary letters the remote keyboard would be fully dead
+        // on such hardware while the mouse kept working.
+        assert_eq!(vk_to_hid(0x41), Some(HidUsage(0x04))); // A
+        assert_eq!(vk_to_hid(0x5A), Some(HidUsage(0x1D))); // Z
+        assert_eq!(vk_to_hid(0x20), Some(HidUsage(0x2C))); // Space
+        assert_eq!(vk_to_hid(0x0D), Some(HidUsage(0x28))); // Enter
+        assert_eq!(vk_to_hid(0xA0), Some(HidUsage(0xE1))); // LeftShift
+        assert_eq!(vk_to_hid(0xA2), Some(HidUsage(0xE0))); // LeftCtrl
+        assert_eq!(vk_to_hid(0x2C), Some(HidUsage(0x46))); // PrintScreen
+        assert_eq!(vk_to_hid(0x87), Some(HidUsage(0x73))); // F24
+        assert_eq!(vk_to_hid(0xFF), None);
+        // Every VK-mapped usage must be injectable on the peer.
+        for vk in 0..=0xFFu32 {
+            if let Some(usage) = vk_to_hid(vk) {
+                assert!(
+                    hid_to_scancode(usage).is_some(),
+                    "vk {vk:#04x} maps to HID {:#04x} with no scancode",
+                    usage.0
+                );
+            }
+        }
     }
 }

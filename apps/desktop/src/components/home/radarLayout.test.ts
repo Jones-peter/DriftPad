@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { peerIdHexToConnectionNumber } from "../../daemonClient";
-import { buildRadarPeers, monogramFor, placeRadarPeers } from "./radarLayout";
+import { buildRadarPeers, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
 
 const TRUSTED_HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
@@ -143,5 +143,24 @@ describe("monogramFor", () => {
     expect(monogramFor("Priya's MacBook")).toBe("PM");
     expect(monogramFor("DESKTOP-7F3K")).toBe("D7");
     expect(monogramFor("")).toBe("?");
+  });
+});
+
+describe("placeRadarTiles", () => {
+  it("puts up to six peers in corner slots clear of the centre device", () => {
+    const keys = ["a", "b", "c", "d", "e"];
+    const placements = placeRadarTiles(keys);
+    expect(placements?.size).toBe(5);
+    for (const placement of placements?.values() ?? []) {
+      const dist = Math.hypot(placement.xPercent - 50, placement.yPercent - 50);
+      expect(dist).toBeGreaterThan(24);
+    }
+    // First (highest-status) peer claims the top-left corner.
+    expect(placements?.get("a")).toEqual({ xPercent: 21, yPercent: 26 });
+  });
+
+  it("returns null beyond six peers so the caller uses compact ring tiles", () => {
+    expect(placeRadarTiles(["1", "2", "3", "4", "5", "6", "7"])).toBeNull();
+    expect(placeRadarTiles([])).toBeNull();
   });
 });

@@ -414,7 +414,7 @@ export function SettingsPage({
 
         <div className="dp-ios-profile">
           <span className="dp-ios-avatar">
-            <DeviceIllustration tone="self" size={34} variant="monitor" />
+            <DeviceIllustration tone="self" size={52} variant="monitor" />
           </span>
           <div className="dp-ios-profile-meta">
             <span className="dp-ios-profile-name">{snapshot.config.machine_name}</span>
@@ -446,6 +446,7 @@ export function SettingsPage({
 
       <section className="dp-ios-detail" aria-label={activeHeading}>
         <h2 className="dp-page-heading">{activeHeading}</h2>
+        <p className="dp-page-subtitle dp-settings-subtitle">{t("settings.subtitle")}</p>
 
         {snapshot.locked_settings.length > 0 && (
           <div style={{ marginBottom: "1.1rem" }}>

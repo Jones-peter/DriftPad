@@ -236,3 +236,62 @@ export function placeRadarPeers(keys: string[]): Map<string, RadarPlacement> {
 
   return placements;
 }
+
+export interface RadarTilePlacement {
+  xPercent: number;
+  yPercent: number;
+}
+
+/**
+ * Concept-2 tile slots: large device cards sit in the radar corners
+ * (plus top/bottom centre for 5-6 peers) so they never cover the own
+ * device in the middle. Peers arrive pre-sorted by status, so the
+ * connected/online devices claim the prominent corner slots first and
+ * the layout is stable across discovery polls. Beyond six peers the
+ * caller falls back to the ring placement with compact tiles.
+ */
+const TILE_SLOTS: Record<number, RadarTilePlacement[]> = {
+  1: [{ xPercent: 74, yPercent: 32 }],
+  2: [
+    { xPercent: 23, yPercent: 29 },
+    { xPercent: 77, yPercent: 72 },
+  ],
+  3: [
+    { xPercent: 23, yPercent: 28 },
+    { xPercent: 77, yPercent: 28 },
+    { xPercent: 50, yPercent: 79 },
+  ],
+  4: [
+    { xPercent: 22, yPercent: 27 },
+    { xPercent: 78, yPercent: 27 },
+    { xPercent: 22, yPercent: 74 },
+    { xPercent: 78, yPercent: 74 },
+  ],
+  5: [
+    { xPercent: 21, yPercent: 26 },
+    { xPercent: 79, yPercent: 26 },
+    { xPercent: 21, yPercent: 72 },
+    { xPercent: 79, yPercent: 72 },
+    { xPercent: 50, yPercent: 83 },
+  ],
+  6: [
+    { xPercent: 21, yPercent: 27 },
+    { xPercent: 79, yPercent: 27 },
+    { xPercent: 21, yPercent: 73 },
+    { xPercent: 79, yPercent: 73 },
+    { xPercent: 50, yPercent: 17 },
+    { xPercent: 50, yPercent: 84 },
+  ],
+};
+
+/** Slot per peer key, or null when there are too many peers for tiles. */
+export function placeRadarTiles(keys: string[]): Map<string, RadarTilePlacement> | null {
+  const slots = TILE_SLOTS[keys.length];
+  if (!slots) return null;
+  const placements = new Map<string, RadarTilePlacement>();
+  keys.forEach((key, index) => {
+    const slot = slots[index];
+    if (slot) placements.set(key, slot);
+  });
+  return placements;
+}

@@ -1,4 +1,9 @@
-export function DriftpadLogo({ size = 28 }: { size?: number }) {
+import { useId } from "react";
+
+/** DriftPad mark: blue gradient tile with a white "D" whose counter is a screen. */
+export function DriftpadLogo({ size = 32 }: { size?: number }) {
+  const rawId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const gid = `dp-logo-${rawId}`;
   return (
     <svg
       width={size}
@@ -8,18 +13,22 @@ export function DriftpadLogo({ size = 28 }: { size?: number }) {
       aria-hidden="true"
       style={{ flexShrink: 0, display: "block" }}
     >
-      <rect x="4" y="4" width="56" height="56" rx="16" fill="#141821" />
-      <rect x="13" y="18" width="17" height="24" rx="4" stroke="#F7F8FA" strokeWidth="2.75" />
-      <rect x="34" y="22" width="17" height="20" rx="4" stroke="#3B6CFF" strokeWidth="2.75" />
-      <path d="M22 30H42" stroke="#3B6CFF" strokeWidth="2.75" strokeLinecap="round" />
+      <defs>
+        <linearGradient id={gid} x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#3d8bff" />
+          <stop offset="55%" stopColor="#0066ff" />
+          <stop offset="100%" stopColor="#0043c4" />
+        </linearGradient>
+      </defs>
+      <rect x="3" y="3" width="58" height="58" rx="15" fill={`url(#${gid})`} />
+      <rect x="3" y="3" width="58" height="58" rx="15" stroke="#ffffff" strokeOpacity="0.35" />
       <path
-        d="M37.5 25.5L42.5 30L37.5 34.5"
-        stroke="#3B6CFF"
-        strokeWidth="2.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+        d="M20 15h13.5c10.6 0 17.5 7.3 17.5 17s-6.9 17-17.5 17H20V15Zm8.5 8v18h4.6c5.8 0 9.4-3.6 9.4-9s-3.6-9-9.4-9h-4.6Z"
+        fill="#ffffff"
+        fillRule="evenodd"
       />
-      <circle cx="22" cy="30" r="2.25" fill="#F7F8FA" />
+      {/* cursor dot travelling through the D */}
+      <circle cx="47.5" cy="32" r="3" fill="#bcd9ff" />
     </svg>
   );
 }

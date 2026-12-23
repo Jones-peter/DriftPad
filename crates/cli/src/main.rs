@@ -154,6 +154,18 @@ async fn cmd_status() -> ExitCode {
             health.input_button_events,
             health.input_control_messages
         );
+        // Keyboard path stages: captured/forwarded on the controlling
+        // machine, received/injected on the controlled machine. Whichever
+        // stage stops counting is where a dead remote keyboard broke.
+        println!(
+            "keyboard captured={} forwarded={} dropped_link={} received={} injected={} inject_failures={}",
+            health.keys_captured,
+            health.keys_forwarded,
+            health.keys_dropped_link,
+            health.keys_received,
+            health.keys_injected,
+            health.key_inject_failures
+        );
         return ExitCode::SUCCESS;
     }
 

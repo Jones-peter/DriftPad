@@ -114,11 +114,28 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    write_json_frame_capped(writer, value, MAX_OFFER_HEADER_BYTES).await
+}
+
+/// Writes a length-prefixed JSON message capped at `max_bytes` (share lists
+/// need a larger, still bounded, cap than single-file offers).
+///
+/// # Errors
+/// Returns [`TransferError`] on serialization overflow or stream write error.
+pub async fn write_json_frame_capped<W, T>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> Result<(), TransferError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
     let bytes = serde_json::to_vec(value)
         .map_err(|e| TransferError::Protocol(format!("json encode failed: {e}")))?;
-    if bytes.len() > MAX_OFFER_HEADER_BYTES {
+    if bytes.len() > max_bytes {
         return Err(TransferError::Protocol(
-            "offer header exceeds maximum size".to_owned(),
+            "json frame exceeds maximum size".to_owned(),
         ));
     }
     writer
@@ -138,12 +155,28 @@ where
     R: AsyncRead + Unpin,
     T: for<'de> Deserialize<'de>,
 {
+    read_json_frame_capped(reader, MAX_OFFER_HEADER_BYTES).await
+}
+
+/// Reads a bounded length-prefixed JSON message capped at `max_bytes`.
+/// The length prefix is validated before any allocation sized by it.
+///
+/// # Errors
+/// Returns [`TransferError`] if the frame is oversized, truncated, or malformed JSON.
+pub async fn read_json_frame_capped<R, T>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<T, TransferError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_OFFER_HEADER_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(TransferError::Protocol(format!(
-            "header length {len} outside 1..={MAX_OFFER_HEADER_BYTES}"
+            "header length {len} outside 1..={max_bytes}"
         )));
     }
     let mut buf = vec![0u8; len];

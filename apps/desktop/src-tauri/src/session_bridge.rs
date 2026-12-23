@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use driftpad_core::phys_to_dip;
+use driftpad_core::{
+    CrossingCandidate, CrossingResolution, DeskRect, InputCounters, KeyRoute, modifier_bit,
+    modifier_usage, phys_to_dip, resolve_crossing, route_key,
+};
 use driftpad_daemon::{AppSettings, DaemonIpcState, LogLevel, log_line};
 use driftpad_net::{
     DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerDataEvent, PeerHotEvent,
@@ -26,7 +29,8 @@ use driftpad_platform::{
     ClipboardBackend, EnterDecision, EnterTracker, MotionCoalescer, NativeClipboardBackend,
     PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload, is_log_worthy_count,
     native_cursor_position, native_injection_failure_counts, native_input_capture,
-    native_input_injection, native_monitor_backend, register_input_wake,
+    native_input_injection, native_keyboard_diagnostics, native_monitor_backend,
+    register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, MonitorId, MonitorSpec, MotionDatagram,
@@ -38,6 +42,8 @@ use driftpad_transfer::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
+
+use crate::share_bridge::ShareHub;
 use tokio::sync::{Notify, mpsc};
 
 const HID_LCTRL: u16 = 0xE0;
@@ -65,6 +71,12 @@ pub(crate) struct TransferProgressPayload {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct LivePeerMetric {
     pub peer_id_hex: String,
+    /// `"outbound"` (this machine controls the peer) or `"inbound"` (the
+    /// peer controls this machine). Inbound sessions were previously
+    /// invisible to the UI, so the controlled machine showed no live link.
+    pub direction: String,
+    /// Peer's display name from its `Hello` (or trust store fallback).
+    pub display_name: String,
     pub screen_number: u8,
     pub connected: bool,
     pub rtt_ms: u32,
@@ -76,6 +88,24 @@ pub(crate) struct LivePeerMetric {
     /// `SetCursorPos`); nonzero while controlling a peer means Windows is
     /// blocking synthetic input (e.g. elevated target window).
     pub injection_failures: u64,
+    /// Keyboard-path diagnostics (machine-global, repeated per peer so the
+    /// UI can show them next to the live link): keys captured by the local
+    /// hook / forwarded / dropped on a dead link (server side), and keys
+    /// received / injected / failed injection (client side). A dead remote
+    /// keyboard localizes to whichever stage stops counting.
+    pub keys_captured: u64,
+    pub keys_forwarded: u64,
+    pub keys_dropped_link: u64,
+    pub keys_received: u64,
+    pub keys_injected: u64,
+    pub key_inject_failures: u64,
+    /// Low-level hook watchdog: probes sent/seen and hook reinstalls.
+    /// `sent` growing without `seen` means Windows removed the keyboard
+    /// hook (mouse motion via Raw Input keeps working in that state).
+    pub hook_probes_sent: u64,
+    pub hook_probes_seen: u64,
+    pub hook_reinstalls: u64,
+    pub keys_unmapped_at_capture: u64,
 }
 
 /// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
@@ -128,6 +158,9 @@ struct PendingEnter {
     monitor_id: MonitorId,
     entry_x: i32,
     entry_y: i32,
+    /// Modifiers physically held at crossing time, so e.g. holding Shift
+    /// while pushing through the edge keeps Shift down on the peer.
+    held_modifiers: u8,
     tracker: EnterTracker,
 }
 
@@ -180,7 +213,7 @@ fn send_enter_screen(hub: &ServerHub, pending: &PendingEnter, baseline: MotionDa
                         monitor_id: pending.monitor_id,
                         abs_x_px: pending.entry_x,
                         abs_y_px: pending.entry_y,
-                        held_modifiers: 0,
+                        held_modifiers: pending.held_modifiers,
                     }));
                 peer.motion.publish(baseline);
             })
@@ -200,6 +233,7 @@ fn peer_session_gen(hub: &ServerHub, peer_id: &str) -> Option<u64> {
 #[derive(Debug, Clone)]
 struct ConnectedPeerEntry {
     peer_id_hex: String,
+    display_name: String,
     screen_number: u8,
     monitors: Vec<MonitorSpec>,
     tx: mpsc::UnboundedSender<PeerOutbound>,
@@ -217,6 +251,14 @@ struct ConnectedPeerEntry {
     enter_acked_seq: Arc<AtomicU64>,
     /// Motion datagrams coalesced away by the rate cap (diagnostics).
     motion_coalesced: Arc<AtomicU64>,
+}
+
+/// One inbound session: a peer controlling this machine.
+#[derive(Debug)]
+struct InboundClientEntry {
+    stop_tx: mpsc::UnboundedSender<()>,
+    /// Controlling peer's display name, filled in from its `Hello`.
+    display_name: String,
 }
 
 type EdgeHitEvent = (String, MonitorId, ScreenEdge, u16);
@@ -237,7 +279,7 @@ fn parse_policy_direction(dir: &str) -> TransferPolicyDirection {
     }
 }
 
-fn transfer_policy_from_settings(settings: &AppSettings) -> TransferPolicy {
+pub(crate) fn transfer_policy_from_settings(settings: &AppSettings) -> TransferPolicy {
     TransferPolicy {
         direction: parse_policy_direction(&settings.file_transfer_direction),
         max_file_bytes: (settings.max_file_mb != 0)
@@ -276,7 +318,7 @@ type CursorStateMap = Arc<RwLock<BTreeMap<String, (MonitorId, i32, i32)>>>;
 #[derive(Debug, Clone)]
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
-    inbound_clients: Arc<RwLock<BTreeMap<String, mpsc::UnboundedSender<()>>>>,
+    inbound_clients: Arc<RwLock<BTreeMap<String, InboundClientEntry>>>,
     last_cursor_state: CursorStateMap,
     capture_started: Arc<AtomicBool>,
     clipboard_started: Arc<AtomicBool>,
@@ -286,6 +328,8 @@ pub(crate) struct ServerHub {
     edge_hit_rx: EdgeHitRxSlot,
     force_local: Arc<AtomicBool>,
     pacer: Arc<TransferPacer>,
+    /// Network file sharing state (share into the network, download on demand).
+    shares: Arc<ShareHub>,
 }
 
 impl ServerHub {
@@ -304,6 +348,7 @@ impl ServerHub {
             edge_hit_rx: Arc::new(Mutex::new(Some(edge_hit_rx))),
             force_local: Arc::new(AtomicBool::new(false)),
             pacer: Arc::new(TransferPacer::new()),
+            shares: Arc::new(ShareHub::new()),
         }
     }
 
@@ -319,37 +364,94 @@ impl ServerHub {
         }
     }
 
+    /// Network file sharing hub (shared by server and client sessions).
+    #[must_use]
+    pub(crate) fn shares(&self) -> Arc<ShareHub> {
+        Arc::clone(&self.shares)
+    }
+
+    /// Shared RTT-aware transfer pacer.
+    #[must_use]
+    pub(crate) fn pacer(&self) -> Arc<TransferPacer> {
+        Arc::clone(&self.pacer)
+    }
+
     /// Pauses or resumes all active QUIC file transfers via the shared RTT-aware `TransferPacer`.
     pub(crate) fn set_transfers_paused(&self, paused: bool) {
         self.pacer.set_paused(paused);
     }
 
-    /// Returns live link status and measured RTT (ms) for all managed peers.
+    /// Returns live link status and measured RTT (ms) for all managed
+    /// peers, in both directions: outbound peers this machine controls
+    /// and inbound sessions controlling this machine.
     #[must_use]
-    pub(crate) fn live_metrics(&self) -> Vec<LivePeerMetric> {
-        self.peers
+    pub(crate) fn live_metrics(&self, counters: &InputCounters) -> Vec<LivePeerMetric> {
+        let snap = counters.snapshot();
+        let kb = native_keyboard_diagnostics();
+        let (sendinput_failures, cursor_failures) = native_injection_failure_counts();
+        let injection_failures = sendinput_failures.saturating_add(cursor_failures);
+        let mut metrics: Vec<LivePeerMetric> = self
+            .peers
             .read()
             .map(|guard| {
                 guard
                     .values()
                     .map(|p| {
-                        let (sendinput_failures, cursor_failures) =
-                            native_injection_failure_counts();
                         let pending = p.enter_pending_seq.load(Ordering::Acquire);
                         LivePeerMetric {
                             peer_id_hex: p.peer_id_hex.clone(),
+                            direction: "outbound".to_owned(),
+                            display_name: p.display_name.clone(),
                             screen_number: p.screen_number,
                             connected: p.connected.load(Ordering::Acquire),
                             rtt_ms: (p.rtt_us.load(Ordering::Acquire) / 1000) as u32,
                             motion_coalesced: p.motion_coalesced.load(Ordering::Acquire),
                             enter_acked: pending != 0
                                 && p.enter_acked_seq.load(Ordering::Acquire) >= pending,
-                            injection_failures: sendinput_failures.saturating_add(cursor_failures),
+                            injection_failures,
+                            keys_captured: snap.keys_captured,
+                            keys_forwarded: snap.keys_forwarded,
+                            keys_dropped_link: snap.keys_dropped_link,
+                            keys_received: snap.keys_received,
+                            keys_injected: snap.keys_injected,
+                            key_inject_failures: snap.key_inject_failures,
+                            hook_probes_sent: kb.hook_probes_sent,
+                            hook_probes_seen: kb.hook_probes_seen,
+                            hook_reinstalls: kb.hook_reinstalls,
+                            keys_unmapped_at_capture: kb.keys_unmapped_at_capture,
                         }
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(guard) = self.inbound_clients.read() {
+            for (peer_id_hex, entry) in guard.iter() {
+                metrics.push(LivePeerMetric {
+                    peer_id_hex: peer_id_hex.clone(),
+                    direction: "inbound".to_owned(),
+                    display_name: entry.display_name.clone(),
+                    // Screen 1 is this machine; the controller is not one
+                    // of the numbered remote screens.
+                    screen_number: 0,
+                    connected: true,
+                    rtt_ms: 0,
+                    motion_coalesced: 0,
+                    enter_acked: false,
+                    injection_failures,
+                    keys_captured: snap.keys_captured,
+                    keys_forwarded: snap.keys_forwarded,
+                    keys_dropped_link: snap.keys_dropped_link,
+                    keys_received: snap.keys_received,
+                    keys_injected: snap.keys_injected,
+                    key_inject_failures: snap.key_inject_failures,
+                    hook_probes_sent: kb.hook_probes_sent,
+                    hook_probes_seen: kb.hook_probes_seen,
+                    hook_reinstalls: kb.hook_reinstalls,
+                    keys_unmapped_at_capture: kb.keys_unmapped_at_capture,
+                });
+            }
+        }
+        metrics
     }
 
     /// Registers a shutdown handle for an inbound client session so Revoke/Delete on the client
@@ -357,11 +459,27 @@ impl ServerHub {
     pub(crate) fn register_inbound_client(&self, peer_id_hex: &str) -> mpsc::UnboundedReceiver<()> {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Ok(mut guard) = self.inbound_clients.write()
-            && let Some(old) = guard.insert(peer_id_hex.to_owned(), tx)
+            && let Some(old) = guard.insert(
+                peer_id_hex.to_owned(),
+                InboundClientEntry {
+                    stop_tx: tx,
+                    display_name: String::new(),
+                },
+            )
         {
-            let _ = old.send(());
+            let _ = old.stop_tx.send(());
         }
         rx
+    }
+
+    /// Records the controlling peer's display name (from its `Hello`) so
+    /// live metrics can label the inbound session.
+    pub(crate) fn set_inbound_display_name(&self, peer_id_hex: &str, display_name: &str) {
+        if let Ok(mut guard) = self.inbound_clients.write()
+            && let Some(entry) = guard.get_mut(peer_id_hex)
+        {
+            entry.display_name = display_name.to_owned();
+        }
     }
 
     /// Removes a finished inbound client session handle.
@@ -375,6 +493,8 @@ impl ServerHub {
     /// and stops its auto-reconnect supervisor immediately.
     pub(crate) fn disconnect_peer(&self, peer_id_hex: &str) {
         self.force_return_local();
+        // Its shares (and any relayed through it) disappear immediately.
+        self.shares.clear_peer(peer_id_hex);
         if let Ok(mut guard) = self.peers.write()
             && let Some(removed) = guard.remove(peer_id_hex)
         {
@@ -382,9 +502,9 @@ impl ServerHub {
             let _ = removed.tx.send(PeerOutbound::Shutdown);
         }
         if let Ok(mut guard) = self.inbound_clients.write()
-            && let Some(stop_tx) = guard.remove(peer_id_hex)
+            && let Some(entry) = guard.remove(peer_id_hex)
         {
-            let _ = stop_tx.send(());
+            let _ = entry.stop_tx.send(());
         }
     }
 
@@ -523,6 +643,9 @@ impl ServerHub {
             let mut active_session_gen: u64 = 0;
             let mut dropped_keys: u64 = 0;
             let mut dropped_buttons: u64 = 0;
+            // Held-modifier mask (HID 0xE0..=0xE7 bits) for EnterScreen.
+            let mut held_modifiers_mask: u8 = 0;
+            let counters = state.input_counters();
 
             loop {
                 // Fail-safe #1: Explicit panic/force-local trigger
@@ -687,6 +810,7 @@ impl ServerHub {
                                         monitor_id,
                                         entry_x,
                                         entry_y,
+                                        held_modifiers: held_modifiers_mask,
                                         tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
                                     };
                                     let baseline = cumulative_motion(
@@ -696,6 +820,14 @@ impl ServerHub {
                                     pending_enter = Some(pending);
                                 }
                                 Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
+                                    log_line(
+                                        LogLevel::Info,
+                                        "session",
+                                        &format!(
+                                            "crossing peer {from_pid} {hit_edge:?} edge -> local monitor {} entry=({entry_x},{entry_y})",
+                                            monitor_id.0
+                                        ),
+                                    );
                                     if let Ok(guard) = hub.peers.read()
                                         && let Some(old_p) = guard.get(&from_pid)
                                     {
@@ -741,6 +873,14 @@ impl ServerHub {
                                 }
                             }
                             RawInputEvent::Key { usage, pressed } => {
+                                counters.record_key_captured();
+                                if let Some(bit) = modifier_bit(usage) {
+                                    if pressed {
+                                        held_modifiers_mask |= 1 << bit;
+                                    } else {
+                                        held_modifiers_mask &= !(1 << bit);
+                                    }
+                                }
                                 match usage.0 {
                                     HID_LCTRL | HID_RCTRL => ctrl_down = pressed,
                                     HID_LALT | HID_RALT => alt_down = pressed,
@@ -761,7 +901,14 @@ impl ServerHub {
                                     }
                                     _ => {}
                                 }
-                                if let Some(ref pid) = active_remote_peer {
+                                // Same active-remote gate as mouse motion,
+                                // made explicit: local keys stay local,
+                                // remote keys forward, and a remote key on
+                                // a dead link is a counted/logged drop.
+                                if route_key(active_remote_peer.is_some(), true)
+                                    == KeyRoute::Forward
+                                    && let Some(ref pid) = active_remote_peer
+                                {
                                     let sent = hub
                                         .peers
                                         .read()
@@ -775,7 +922,10 @@ impl ServerHub {
                                             })
                                         })
                                         .unwrap_or(false);
-                                    if !sent {
+                                    if sent {
+                                        counters.record_key_forwarded();
+                                    } else {
+                                        counters.record_key_dropped_link();
                                         dropped_keys = dropped_keys.saturating_add(1);
                                         if is_log_worthy_count(dropped_keys) {
                                             log_line(
@@ -810,7 +960,9 @@ impl ServerHub {
                                             })
                                         })
                                         .unwrap_or(false);
-                                    if !sent {
+                                    if sent {
+                                        counters.record_button();
+                                    } else {
                                         dropped_buttons = dropped_buttons.saturating_add(1);
                                         if is_log_worthy_count(dropped_buttons) {
                                             log_line(
@@ -865,7 +1017,9 @@ impl ServerHub {
                         acc_sx = acc_sx.wrapping_add(batch_sx);
                         acc_sy = acc_sy.wrapping_add(batch_sy);
                         let datagram = cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
-                        if !publish_motion(&hub, pid, datagram) {
+                        if publish_motion(&hub, pid, datagram) {
+                            counters.record_motion();
+                        } else {
                             active_remote_peer = None;
                             pending_enter = None;
                             let _ = capture.set_suppression(false);
@@ -942,6 +1096,14 @@ impl ServerHub {
                                 &state, &hub, "local", cur_mon.id, edge, norm_q16,
                             )
                         {
+                            log_line(
+                                LogLevel::Info,
+                                "session",
+                                &format!(
+                                    "crossing local {edge:?} edge -> peer {peer_id} monitor {} entry=({entry_x},{entry_y})",
+                                    monitor_id.0
+                                ),
+                            );
                             active_remote_peer = Some(peer_id.clone());
                             active_remote_mon = monitor_id;
                             entry_seq = entry_seq.saturating_add(1);
@@ -957,6 +1119,7 @@ impl ServerHub {
                                 monitor_id,
                                 entry_x,
                                 entry_y,
+                                held_modifiers: held_modifiers_mask,
                                 tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
                             };
                             let baseline =
@@ -986,6 +1149,10 @@ impl ServerHub {
         state: DaemonIpcState,
         app: AppHandle,
     ) -> Result<(String, Vec<MonitorSpec>), String> {
+        self.shares.set_identity(
+            &identity.fingerprint().to_hex()[..32],
+            identity.display_name(),
+        );
         let local_monitors = local_monitors_or_fallback();
         let my_hello = ControlFrame::Hello {
             version: ProtocolVersion::current(),
@@ -1051,6 +1218,7 @@ impl ServerHub {
                 peer_id_hex.clone(),
                 ConnectedPeerEntry {
                     peer_id_hex: peer_id_hex.clone(),
+                    display_name: remote_name.clone(),
                     screen_number: num,
                     monitors: effective_remote.clone(),
                     tx,
@@ -1162,6 +1330,16 @@ impl ServerHub {
                 last_hb_ms.store(now_unix_ms(), Ordering::Release);
 
                 let data_chan = c.data_channel();
+                // Network sharing: announce our list to this client (and
+                // relay other clients' lists to it) on the fresh link.
+                let share_link_gen = hub_bg.shares.register_link(
+                    &pid_bg,
+                    &remote_label,
+                    data_chan.clone(),
+                    Arc::clone(&connected_flag),
+                    false,
+                    &app,
+                );
                 let data_task = {
                     let dc = data_chan.clone();
                     let hub_data = hub_bg.clone();
@@ -1189,6 +1367,19 @@ impl ServerHub {
                                     if clipboard_allows_send(&dir) {
                                         hub_data.broadcast_clipboard(&payload, Some(&pid_data));
                                     }
+                                }
+                                PeerDataEvent::ShareStream(stream) => {
+                                    let shares = hub_data.shares();
+                                    let pacer = hub_data.pacer();
+                                    tauri::async_runtime::spawn(shares.handle_share_stream(
+                                        stream,
+                                        pid_data.clone(),
+                                        from_lbl_base.clone(),
+                                        false,
+                                        app_data.clone(),
+                                        state_data.clone(),
+                                        pacer,
+                                    ));
                                 }
                                 PeerDataEvent::FileStream(mut stream) => {
                                     let dst = dirs::download_dir()
@@ -1453,6 +1644,9 @@ impl ServerHub {
                 }
 
                 data_task.abort();
+                // Link down: this client's shares vanish here and (via
+                // tombstones) on our other clients until it reconnects.
+                hub_bg.shares.unregister_link(&pid_bg, share_link_gen);
 
                 // Tear down dead QUIC connection; if not explicitly shut down, loop will auto-reconnect!
                 active_conn = None;
@@ -1497,8 +1691,19 @@ enum CrossingTarget {
     },
 }
 
-/// Resolves a screen-edge crossing across ANY arranged screens (`1 <-> 2 <-> 3 <-> 4`),
-/// including multi-monitor extended desktops on Computer A or remote peers.
+/// Resolves a screen-edge crossing across ANY arranged screens
+/// (`1 <-> 2 <-> 3 <-> 4`), including multi-monitor extended desktops on
+/// Computer A or remote peers.
+///
+/// The arranged desk position decides the crossing: a peer arranged on
+/// the left is entered through the left edge and left through its right
+/// edge (and likewise top/bottom). The pure decision lives in
+/// `driftpad_core::layout::resolve_crossing` (unit-tested for all four
+/// sides and return crossings); this adapter only supplies the arranged
+/// rectangles, filters out peers that are not currently connected, and
+/// maps the result back to a live target. A same-computer monitor
+/// sharing the edge segment blocks the crossing (the OS moves the cursor
+/// across that seam natively).
 fn resolve_graph_crossing(
     state: &DaemonIpcState,
     hub: &ServerHub,
@@ -1512,91 +1717,70 @@ fn resolve_graph_crossing(
         .iter()
         .find(|m| m.peer_id_hex == from_peer_id && m.monitor_id == from_monitor_id.0)
         .or_else(|| desk.iter().find(|m| m.peer_id_hex == from_peer_id))?;
-    let sw_dip = phys_to_dip(src.phys_width, src.scale_percent);
-    let sh_dip = phys_to_dip(src.phys_height, src.scale_percent);
-    let sx = src.desk_x_dip;
-    let sy = src.desk_y_dip;
-
-    // If another monitor belonging to the SAME computer touches this edge (e.g. Computer A's
-    // Laptop <-> Extended External Monitor seam), let the OS move the cursor natively!
-    let has_same_host_neighbor = desk.iter().any(|cand| {
-        if cand.peer_id_hex != from_peer_id || cand.monitor_id == src.monitor_id {
-            return false;
-        }
-        let cw_dip = phys_to_dip(cand.phys_width, cand.scale_percent);
-        let ch_dip = phys_to_dip(cand.phys_height, cand.scale_percent);
-        match edge {
-            ScreenEdge::Right => (cand.desk_x_dip - (sx + sw_dip)).abs() <= 48,
-            ScreenEdge::Left => ((cand.desk_x_dip + cw_dip) - sx).abs() <= 48,
-            ScreenEdge::Bottom => (cand.desk_y_dip - (sy + sh_dip)).abs() <= 48,
-            ScreenEdge::Top => ((cand.desk_y_dip + ch_dip) - sy).abs() <= 48,
-        }
-    });
-    if has_same_host_neighbor {
-        return None;
-    }
+    let rect_of = |m: &driftpad_daemon::DeskMonitorEntry| DeskRect {
+        x_dip: m.desk_x_dip,
+        y_dip: m.desk_y_dip,
+        width_dip: phys_to_dip(m.phys_width, m.scale_percent),
+        height_dip: phys_to_dip(m.phys_height, m.scale_percent),
+        phys_width: m.phys_width,
+        phys_height: m.phys_height,
+    };
+    let source = rect_of(src);
 
     let peers_guard = hub.peers.read().ok()?;
+    let mut candidate_entries: Vec<&driftpad_daemon::DeskMonitorEntry> = Vec::new();
+    let mut candidates: Vec<CrossingCandidate> = Vec::new();
     for cand in &desk {
-        if cand.peer_id_hex == from_peer_id {
+        if cand.peer_id_hex == from_peer_id && cand.monitor_id == src.monitor_id {
             continue;
         }
-        let cw_dip = phys_to_dip(cand.phys_width, cand.scale_percent);
-        let ch_dip = phys_to_dip(cand.phys_height, cand.scale_percent);
-        let cx = cand.desk_x_dip;
-        let cy = cand.desk_y_dip;
-
-        let touches = match edge {
-            ScreenEdge::Right => (cx - (sx + sw_dip)).abs() <= 48,
-            ScreenEdge::Left => ((cx + cw_dip) - sx).abs() <= 48,
-            ScreenEdge::Bottom => (cy - (sy + sh_dip)).abs() <= 48,
-            ScreenEdge::Top => ((cy + ch_dip) - sy).abs() <= 48,
-        };
-        if !touches {
-            continue;
+        let same_host = cand.peer_id_hex == from_peer_id;
+        if !same_host && !cand.is_local {
+            // Only offer peers with a live link; an offline arranged peer
+            // must not shadow a connected one sharing the same edge.
+            let live = peers_guard
+                .get(&cand.peer_id_hex)
+                .is_some_and(|p| p.connected.load(Ordering::Acquire));
+            if !live {
+                continue;
+            }
         }
-
-        let tw = (cand.phys_width as i32).max(1);
-        let th = (cand.phys_height as i32).max(1);
-        let (ex, ey) = match edge {
-            ScreenEdge::Right => (4, ((u64::from(norm_q16) * (th as u64)) / 65535) as i32),
-            ScreenEdge::Left => (
-                tw.saturating_sub(6).max(4),
-                ((u64::from(norm_q16) * (th as u64)) / 65535) as i32,
-            ),
-            ScreenEdge::Bottom => (((u64::from(norm_q16) * (tw as u64)) / 65535) as i32, 4),
-            ScreenEdge::Top => (
-                ((u64::from(norm_q16) * (tw as u64)) / 65535) as i32,
-                th.saturating_sub(6).max(4),
-            ),
-        };
-
-        if cand.is_local {
-            return Some(CrossingTarget::Local {
-                monitor_id: MonitorId(cand.monitor_id),
-                entry_x: ex.clamp(6, tw - 6),
-                entry_y: ey.clamp(6, th - 6),
-            });
-        }
-
-        if let Some(live_peer) = peers_guard.get(&cand.peer_id_hex)
-            && live_peer.connected.load(Ordering::Acquire)
-        {
-            let target_mon = live_peer
-                .monitors
-                .iter()
-                .find(|m| m.id.0 == cand.monitor_id)
-                .or_else(|| live_peer.monitors.first())
-                .map_or(MonitorId(1), |m| m.id);
-            return Some(CrossingTarget::Remote {
-                peer_id: live_peer.peer_id_hex.clone(),
-                monitor_id: target_mon,
-                entry_x: ex.clamp(4, tw - 4),
-                entry_y: ey.clamp(4, th - 4),
-            });
-        }
+        candidate_entries.push(cand);
+        candidates.push(CrossingCandidate {
+            rect: rect_of(cand),
+            same_host,
+        });
     }
-    None
+
+    let CrossingResolution::Cross {
+        index,
+        entry_x_px,
+        entry_y_px,
+    } = resolve_crossing(source, edge, norm_q16, &candidates)
+    else {
+        return None;
+    };
+    let cand = candidate_entries[index];
+    if cand.is_local {
+        return Some(CrossingTarget::Local {
+            monitor_id: MonitorId(cand.monitor_id),
+            entry_x: entry_x_px,
+            entry_y: entry_y_px,
+        });
+    }
+    let live_peer = peers_guard.get(&cand.peer_id_hex)?;
+    let target_mon = live_peer
+        .monitors
+        .iter()
+        .find(|m| m.id.0 == cand.monitor_id)
+        .or_else(|| live_peer.monitors.first())
+        .map_or(MonitorId(1), |m| m.id);
+    Some(CrossingTarget::Remote {
+        peer_id: live_peer.peer_id_hex.clone(),
+        monitor_id: target_mon,
+        entry_x: entry_x_px,
+        entry_y: entry_y_px,
+    })
 }
 
 fn local_monitors_or_fallback() -> Vec<MonitorSpec> {
@@ -1639,7 +1823,34 @@ pub(crate) async fn run_client_session(
     if conn.send_control(&hello).await.is_err() {
         return;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.recv_control()).await;
+    hub.shares().set_identity(
+        &identity.fingerprint().to_hex()[..32],
+        identity.display_name(),
+    );
+    let server_name = match tokio::time::timeout(Duration::from_secs(5), conn.recv_control()).await
+    {
+        Ok(Ok(ControlFrame::Hello { display_name, .. })) if !display_name.is_empty() => {
+            display_name
+        }
+        _ => state
+            .trust_store()
+            .list_peers()
+            .into_iter()
+            .find(|peer| peer.peer_id_hex == peer_id_hex)
+            .map_or_else(|| "Server".to_owned(), |peer| peer.display_name),
+    };
+
+    // This machine is being controlled: surface it in live metrics
+    // (direction=inbound + controller name) and flip the persisted role
+    // to client so the UI lights up as the controlled side.
+    hub.set_inbound_display_name(&peer_id_hex, &server_name);
+    state.set_role_client();
+    let counters = state.input_counters();
+    log_line(
+        LogLevel::Info,
+        "session",
+        &format!("inbound control session from {server_name} ({peer_id_hex}); role=client"),
+    );
 
     let Ok(mut injector) = native_input_injection() else {
         return;
@@ -1660,6 +1871,17 @@ pub(crate) async fn run_client_session(
     let clip_backend = Arc::new(Mutex::new(NativeClipboardBackend::new().ok()));
     let last_clip_hash: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
     let data_chan = conn.data_channel();
+    // Network sharing as a client: announce our list to the server (which
+    // relays it to fellow clients) and receive theirs grouped by system.
+    let share_connected = Arc::new(AtomicBool::new(true));
+    let share_link_gen = hub.shares().register_link(
+        &peer_id_hex,
+        &server_name,
+        data_chan.clone(),
+        Arc::clone(&share_connected),
+        true,
+        &app,
+    );
 
     // Dedicated background data task so incoming clipboard/files never stall mouse/keyboard injection!
     let client_data_task = {
@@ -1669,6 +1891,9 @@ pub(crate) async fn run_client_session(
         let dst_dir = downloads_dir;
         let app_rx_base = app.clone();
         let state_rx = state.clone();
+        let hub_rx = hub.clone();
+        let server_peer_id = peer_id_hex.clone();
+        let server_label = server_name.clone();
         tauri::async_runtime::spawn(async move {
             while let Ok(ev) = dc.accept_next_data().await {
                 match ev {
@@ -1686,6 +1911,19 @@ pub(crate) async fn run_client_session(
                                 let _ = clip.apply_remote(&payload);
                             }
                         }
+                    }
+                    PeerDataEvent::ShareStream(stream) => {
+                        let shares = hub_rx.shares();
+                        let pacer = hub_rx.pacer();
+                        tauri::async_runtime::spawn(shares.handle_share_stream(
+                            stream,
+                            server_peer_id.clone(),
+                            server_label.clone(),
+                            true,
+                            app_rx_base.clone(),
+                            state_rx.clone(),
+                            pacer,
+                        ));
                     }
                     PeerDataEvent::FileStream(mut stream) => {
                         let dst = dst_dir.clone();
@@ -1874,7 +2112,7 @@ pub(crate) async fn run_client_session(
                             monitor_id,
                             abs_x_px,
                             abs_y_px,
-                            ..
+                            held_modifiers,
                         } => {
                             match classify_enter(active_remote, active_entry_seq, entry_seq) {
                                 EnterDecision::EnterAndWarp => {
@@ -1887,6 +2125,20 @@ pub(crate) async fn run_client_session(
                                         } else {
                                             primary.id
                                         };
+                                    // Sync modifiers held on the server at
+                                    // crossing time (e.g. Shift held while
+                                    // pushing through the edge). Released by
+                                    // Leave/ReleaseAll via release_all, or by
+                                    // the forwarded key-up.
+                                    for bit in 0..8u8 {
+                                        if held_modifiers & (1 << bit) != 0
+                                            && let Some(usage) = modifier_usage(bit)
+                                            && injector.inject_key(usage, true).is_err()
+                                        {
+                                            inject_failures =
+                                                inject_failures.saturating_add(1);
+                                        }
+                                    }
                                     if let Err(err) =
                                         injector.warp_cursor(target_mon, abs_x_px, abs_y_px)
                                     {
@@ -1931,6 +2183,7 @@ pub(crate) async fn run_client_session(
                             let _ = injector.release_all();
                         }
                         ControlFrame::KeyEvent { usage, pressed } => {
+                            counters.record_key_received();
                             if !active_remote {
                                 // Self-heal: keys only arrive on the ordered
                                 // control stream when the server believes this
@@ -1949,7 +2202,10 @@ pub(crate) async fn run_client_session(
                                     ),
                                 );
                             }
-                            if let Err(err) = injector.inject_key(usage, pressed) {
+                            match injector.inject_key(usage, pressed) {
+                                Ok(()) => counters.record_key_injected(),
+                                Err(err) => {
+                                counters.record_key_inject_failure();
                                 inject_failures = inject_failures.saturating_add(1);
                                 if is_log_worthy_count(inject_failures) {
                                     log_line(
@@ -1959,6 +2215,7 @@ pub(crate) async fn run_client_session(
                                             "key injection failed: {err} (total={inject_failures})"
                                         ),
                                     );
+                                }
                                 }
                             }
                         }
@@ -2035,6 +2292,8 @@ pub(crate) async fn run_client_session(
     }
 
     client_data_task.abort();
+    share_connected.store(false, Ordering::Release);
+    hub.shares().unregister_link(&peer_id_hex, share_link_gen);
 
     let _ = injector.release_all();
     hub.unregister_inbound_client(&peer_id_hex);

@@ -275,12 +275,19 @@ export async function connectToPeer(address: string, code: string): Promise<stri
   throw new Error(reply.message ?? "Pairing failed");
 }
 
-export async function fetchPendingPairingRequest(): Promise<PendingPairingRequest | null> {
+/**
+ * Polls the consent gate. Returns `undefined` on a transient invoke
+ * failure so the caller keeps the modal it is already showing instead of
+ * flickering it away; `null` means definitively no pending request.
+ */
+export async function fetchPendingPairingRequest(): Promise<
+  PendingPairingRequest | null | undefined
+> {
   if (!isTauriRuntime()) return null;
   try {
     return await invoke<PendingPairingRequest | null>("get_pending_pairing_request");
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -288,7 +295,9 @@ export async function respondToPairingRequest(
   requestId: number,
   accept: boolean,
 ): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+  // Browser preview has no consent gate; report success so the dev
+  // consent-dialog preview behaves like an accepted/rejected request.
+  if (!isTauriRuntime()) return true;
   try {
     return await invoke<boolean>("respond_to_pairing_request", { requestId, accept });
   } catch {
@@ -405,6 +414,17 @@ export interface LivePeerMetric {
   screen_number: number;
   connected: boolean;
   rtt_ms: number;
+  /**
+   * Link direction when the backend reports it: "outbound" = we dialled
+   * this peer and control it; "inbound" = it dialled us and controls
+   * this computer. Not sent by the current backend (metrics only cover
+   * outbound peers); see sessionRole.ts for the derivation fallback.
+   */
+  direction?: string;
+  /** Alias some backends use for `direction`. */
+  role?: string;
+  /** Peer display name when the backend includes it in metrics. */
+  display_name?: string;
   motion_coalesced: number;
   enter_acked: boolean;
   injection_failures: number;
@@ -546,4 +566,77 @@ export async function exportAuditLogJson(fallback: UiSnapshotData): Promise<stri
     );
   }
   return invoke<string>("export_audit_log_json");
+}
+
+/** One file/folder shared into the network (name/size only, never a path). */
+export interface SharedItemInfo {
+  id: string;
+  name: string;
+  size_bytes: number;
+  is_dir: boolean;
+  file_count: number;
+  blake3_hex?: string | null;
+}
+
+/** Another connected system's shares, grouped under its name. */
+export interface ShareGroup {
+  owner_peer_id_hex: string;
+  owner_name: string;
+  via_relay: boolean;
+  items: SharedItemInfo[];
+}
+
+/** Network file sharing state for the Transfers page. */
+export interface ShareState {
+  local_name: string;
+  connected_systems: number;
+  mine: SharedItemInfo[];
+  groups: ShareGroup[];
+}
+
+export async function fetchShareState(): Promise<ShareState> {
+  if (!isTauriRuntime()) {
+    return { local_name: "This computer", connected_systems: 0, mine: [], groups: [] };
+  }
+  return invoke<ShareState>("get_share_state");
+}
+
+/** Shares files/folders into the network for connected systems to download. */
+export async function sharePaths(paths: string[]): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Preview mode: would share ${paths.length} item(s) into the network`;
+  }
+  return invoke<string>("share_paths", { paths });
+}
+
+export async function unshareItem(itemId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("unshare_item", { itemId });
+}
+
+/** Downloads a shared item from its owner into Downloads/Driftpad. */
+export async function downloadSharedItem(
+  ownerPeerIdHex: string,
+  itemId: string,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Preview mode: download would start";
+  }
+  return invoke<string>("download_shared_item", { ownerPeerIdHex, itemId });
+}
+
+export async function pickFolderForShare(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("pick_folder_for_share");
+}
+
+/** Fires whenever local or remote share lists change. */
+export async function subscribeSharesChanged(
+  onChanged: () => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("driftpad://shares-changed", () => onChanged());
 }

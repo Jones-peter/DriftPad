@@ -32,6 +32,12 @@ use crate::trust::{
 const ALPN_DRIFTPAD: &[u8] = b"driftpad/1";
 const CONTROL_STREAM_PREFACE: &[u8; 2] = b"D1";
 const FILE_STREAM_PREFACE: &[u8; 2] = b"F1";
+/// Network file-sharing stream preface (`S1`): share announce/list and
+/// download request/response JSON, followed (for downloads) by the regular
+/// file-transfer offers on the same stream. Old peers do not know this
+/// preface and simply drop the stream in their accept loop, so announcing
+/// shares to an old peer never disturbs its input session.
+pub const SHARE_STREAM_PREFACE: &[u8; 2] = b"S1";
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
 const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
@@ -111,7 +117,11 @@ fn build_client_config(
 }
 
 /// QUIC endpoint capable of both one-time SPAKE2 pairing and pinned mTLS KVM sessions.
-#[derive(Debug)]
+///
+/// Cloning shares the underlying UDP endpoint, identity, trust store, and
+/// pairing gate, so a caller can attempt a pinned session and still fall
+/// back to a pairing request on the same endpoint.
+#[derive(Debug, Clone)]
 pub struct QuicEndpoint {
     endpoint: Endpoint,
     identity: DeviceIdentity,
@@ -429,6 +439,8 @@ pub enum PeerInboundEvent {
     Clipboard(ClipboardPayload),
     /// Incoming resumable file transfer bidirectional stream (`b"F1"`).
     FileStream(QuicBiStream),
+    /// Incoming network file-sharing stream (`b"S1"`).
+    ShareStream(QuicBiStream),
 }
 
 /// Hot-path-only event yielded by [`PeerConnection::recv_next_hot_input`] (never blocked by clipboard/files).
@@ -447,6 +459,8 @@ pub enum PeerDataEvent {
     Clipboard(ClipboardPayload),
     /// Incoming resumable file transfer bidirectional stream (`b"F1"`).
     FileStream(QuicBiStream),
+    /// Incoming network file-sharing stream (`b"S1"`).
+    ShareStream(QuicBiStream),
 }
 
 /// Cloneable handle to the QUIC connection's background data lanes (clipboard + file streams),
@@ -493,6 +507,25 @@ impl PeerDataChannel {
         Ok(QuicBiStream { send, recv })
     }
 
+    /// Opens a lowest-priority bidirectional QUIC stream for network file
+    /// sharing (announce/list/download, `b"S1"` preface). Old peers drop
+    /// the unknown preface harmlessly.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if opening or writing the stream preface fails.
+    pub async fn open_share_stream(&self) -> Result<QuicBiStream, NetError> {
+        let (mut send, recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open share stream failed: {e}")))?;
+        let _ = send.set_priority(FILE_STREAM_PRIORITY);
+        send.write_all(SHARE_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("share stream preface write failed: {e}")))?;
+        Ok(QuicBiStream { send, recv })
+    }
+
     /// Accepts the next inbound clipboard uni-stream or file transfer bi-stream concurrently.
     ///
     /// # Errors
@@ -512,9 +545,16 @@ impl PeerDataChannel {
                     let (send, mut recv) = bi.map_err(|e| NetError::Quic(format!("accept file stream failed: {e}")))?;
                     let _ = send.set_priority(FILE_STREAM_PRIORITY);
                     let mut preface = [0u8; 2];
-                    if recv.read_exact(&mut preface).await.is_ok() && &preface == FILE_STREAM_PREFACE {
-                        return Ok(PeerDataEvent::FileStream(QuicBiStream { send, recv }));
+                    if recv.read_exact(&mut preface).await.is_ok() {
+                        if &preface == FILE_STREAM_PREFACE {
+                            return Ok(PeerDataEvent::FileStream(QuicBiStream { send, recv }));
+                        }
+                        if &preface == SHARE_STREAM_PREFACE {
+                            return Ok(PeerDataEvent::ShareStream(QuicBiStream { send, recv }));
+                        }
                     }
+                    // Unknown preface (newer peer feature): drop just this
+                    // stream and keep accepting; never break the session.
                 }
             }
         }
@@ -716,9 +756,15 @@ impl PeerConnection {
                     let (send, mut recv) = bi.map_err(|e| NetError::Quic(format!("accept file stream failed: {e}")))?;
                     let _ = send.set_priority(FILE_STREAM_PRIORITY);
                     let mut preface = [0u8; 2];
-                    if recv.read_exact(&mut preface).await.is_ok() && &preface == FILE_STREAM_PREFACE {
-                        return Ok(PeerInboundEvent::FileStream(QuicBiStream { send, recv }));
+                    if recv.read_exact(&mut preface).await.is_ok() {
+                        if &preface == FILE_STREAM_PREFACE {
+                            return Ok(PeerInboundEvent::FileStream(QuicBiStream { send, recv }));
+                        }
+                        if &preface == SHARE_STREAM_PREFACE {
+                            return Ok(PeerInboundEvent::ShareStream(QuicBiStream { send, recv }));
+                        }
                     }
+                    // Unknown preface: drop the stream, keep the session.
                 }
             }
         }
@@ -775,6 +821,15 @@ impl PeerConnection {
             .await
             .map_err(|e| NetError::Quic(format!("file stream preface write failed: {e}")))?;
         Ok(QuicBiStream { send, recv })
+    }
+
+    /// Opens a network file-sharing stream (`b"S1"`); see
+    /// [`PeerDataChannel::open_share_stream`].
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if opening or writing the stream preface fails.
+    pub async fn open_share_stream(&self) -> Result<QuicBiStream, NetError> {
+        self.data_channel().open_share_stream().await
     }
 
     /// Accepts an incoming lowest-priority bidirectional QUIC file transfer stream.

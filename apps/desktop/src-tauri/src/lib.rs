@@ -1,6 +1,7 @@
 //! Driftpad Tauri v2 desktop shell (talks to `driftpadd` over IPC; never on the input hot path).
 
 mod session_bridge;
+mod share_bridge;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -13,13 +14,13 @@ use driftpad_daemon::{
 };
 use driftpad_net::{
     DeviceIdentity, DiscoveredLanPeer, IncomingQuicEvent, LanDiscovery, PairingGate,
-    PendingPairingRequest, QuicEndpoint, TrustStore,
+    PeerConnection, PendingPairingRequest, QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug)]
 struct DesktopBridgeState {
@@ -176,67 +177,90 @@ async fn connect_by_connection_number(
     let trust = bridge.embedded_state.trust_store().clone();
     let ep = QuicEndpoint::bind(bind_addr, identity, trust.clone(), PairingGate::new())
         .map_err(|e| e.to_string())?;
-    // If already paired with this computer, connect_pinned succeeds directly; otherwise pair first.
-    let (pinned_conn, peer_id_hex) = match ep.connect_pinned(remote_addr).await {
-        Ok(c) => {
-            let pid = c.peer_fingerprint().to_hex()[..32].to_owned();
-            bridge.embedded_state.set_role_server();
-            (c, pid)
-        }
-        Err(_) => match ep.connect_and_request_pairing(remote_addr).await {
-            // The confirmation code is shown on the host prompt; see pairing docs.
-            Ok((peer, _confirmation_code)) => {
-                let _ = trust.save_to_dir(data_dir);
-                bridge.embedded_state.set_role_server();
-                let _ = bridge
-                    .dispatch(DaemonCommand::RecordAuditEvent {
-                        event: AuditEventKind::PeerPaired {
-                            peer_id_hex: peer.peer_id_hex.clone(),
-                            display_name: peer.display_name.clone(),
-                        },
-                    })
-                    .await;
-                match ep.connect_pinned(remote_addr).await {
-                    Ok(c) => (c, peer.peer_id_hex),
-                    Err(err) => {
-                        ep.close();
-                        return Ok(IpcResponse::Error {
-                            message: format!("Paired, but opening live input link failed: {err}"),
-                        });
-                    }
+
+    // Already pinned on both sides: connect directly, no pairing prompt.
+    // This is the ONLY path that skips host consent.
+    match ep.connect_pinned(remote_addr).await {
+        Ok(conn) => {
+            let peer_id_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
+            driftpad_daemon::log_line(
+                driftpad_daemon::LogLevel::Info,
+                "desktop.connect",
+                &format!(
+                    "peer {peer_id_hex} already pinned; connecting directly without pairing prompt"
+                ),
+            );
+            match attach_and_report(
+                &bridge,
+                app.clone(),
+                ep,
+                conn,
+                peer_id_hex,
+                digits.clone(),
+                remote_addr,
+                trust,
+                &resolved_addr_str,
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    // Asymmetric trust: we pin the host, but the host no
+                    // longer pins us (fresh install / deleted pairing on
+                    // their side). `connect_pinned` still returns Ok
+                    // locally — QUIC stream open is local — and the host
+                    // then closes the link as untrusted, so the failure
+                    // only surfaces at Hello exchange inside attach.
+                    // Fall back to a pairing request so the host gets
+                    // the Accept/Reject prompt instead of a dead connect.
+                    driftpad_daemon::log_line(
+                        driftpad_daemon::LogLevel::Warn,
+                        "desktop.connect",
+                        &format!(
+                            "pinned link failed at Hello ({err}); falling back to pairing request so the host can approve"
+                        ),
+                    );
                 }
             }
-            Err(err) => {
-                ep.close();
-                let msg = err.to_string();
-                let friendly = if msg.contains("declined") || msg.contains("approval") {
-                    format!(
-                        "Pairing was not approved on the other computer. Ask its user to accept the Driftpad pairing prompt, then try again. ({msg})"
-                    )
-                } else if msg.contains("timed out") {
-                    format!(
-                        "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
-                        remote_addr.port()
-                    )
-                } else {
-                    msg
-                };
-                return Ok(IpcResponse::Error { message: friendly });
-            }
-        },
-    };
+        }
+        Err(err) => {
+            driftpad_daemon::log_line(
+                driftpad_daemon::LogLevel::Info,
+                "desktop.connect",
+                &format!("peer not pinned yet ({err}); requesting pairing approval on host"),
+            );
+        }
+    }
 
-    trust.update_last_lan_address(&peer_id_hex, &resolved_addr_str);
+    pair_then_attach(&bridge, app, digits, remote_addr, &resolved_addr_str).await
+}
+
+/// Attaches a pinned connection to the hub and reports the live link.
+/// `Err` means the Hello exchange failed (e.g. asymmetric trust), which
+/// the caller may repair by requesting pairing.
+#[allow(clippy::too_many_arguments)]
+async fn attach_and_report(
+    bridge: &DesktopBridgeState,
+    app: AppHandle,
+    ep: QuicEndpoint,
+    conn: PeerConnection,
+    peer_id_hex: String,
+    digits: String,
+    remote_addr: SocketAddr,
+    trust: TrustStore,
+    resolved_addr_str: &str,
+) -> Result<IpcResponse, String> {
+    let data_dir = bridge.embedded_state.data_dir();
+    trust.update_last_lan_address(&peer_id_hex, resolved_addr_str);
     let _ = trust.save_to_dir(data_dir);
-
     let session_identity =
         DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
             .map_err(|e| e.to_string())?;
-    match bridge
+    let (remote_name, mons) = bridge
         .hub
         .attach_peer(
             ep,
-            pinned_conn,
+            conn,
             session_identity,
             peer_id_hex,
             digits,
@@ -246,15 +270,90 @@ async fn connect_by_connection_number(
             bridge.embedded_state.clone(),
             app,
         )
-        .await
-    {
-        Ok((remote_name, mons)) => Ok(IpcResponse::Ok {
-            message: format!(
-                "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are synced with auto-reconnect.",
-                mons.len()
-            ),
-        }),
-        Err(err) => Ok(IpcResponse::Error { message: err }),
+        .await?;
+    bridge.embedded_state.set_role_server();
+    Ok(IpcResponse::Ok {
+        message: format!(
+            "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are synced with auto-reconnect.",
+            mons.len()
+        ),
+    })
+}
+
+/// Requests pairing (host Accept/Reject prompt), then opens the pinned
+/// live link. Used for first-time pairing and asymmetric-trust repair.
+async fn pair_then_attach(
+    bridge: &DesktopBridgeState,
+    app: AppHandle,
+    digits: String,
+    remote_addr: SocketAddr,
+    resolved_addr_str: &str,
+) -> Result<IpcResponse, String> {
+    let bind_addr: SocketAddr = "0.0.0.0:0"
+        .parse()
+        .map_err(|_| "invalid local UDP bind address".to_owned())?;
+    let data_dir = bridge.embedded_state.data_dir();
+    let identity =
+        DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
+            .map_err(|e| e.to_string())?;
+    let trust = bridge.embedded_state.trust_store().clone();
+    let ep = QuicEndpoint::bind(bind_addr, identity, trust.clone(), PairingGate::new())
+        .map_err(|e| e.to_string())?;
+    // The confirmation code is shown on the host prompt; see pairing docs.
+    let (peer, _confirmation_code) = match ep.connect_and_request_pairing(remote_addr).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            ep.close();
+            let msg = err.to_string();
+            let friendly = if msg.contains("declined") || msg.contains("approval") {
+                format!(
+                    "Pairing was not approved on the other computer. Ask its user to accept the Driftpad pairing prompt, then try again. ({msg})"
+                )
+            } else if msg.contains("timed out") {
+                format!(
+                    "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
+                    remote_addr.port()
+                )
+            } else {
+                msg
+            };
+            return Ok(IpcResponse::Error { message: friendly });
+        }
+    };
+    let _ = trust.save_to_dir(data_dir);
+    let _ = bridge
+        .dispatch(DaemonCommand::RecordAuditEvent {
+            event: AuditEventKind::PeerPaired {
+                peer_id_hex: peer.peer_id_hex.clone(),
+                display_name: peer.display_name.clone(),
+            },
+        })
+        .await;
+    match ep.connect_pinned(remote_addr).await {
+        Ok(conn) => {
+            match attach_and_report(
+                bridge,
+                app,
+                ep,
+                conn,
+                peer.peer_id_hex,
+                digits,
+                remote_addr,
+                trust,
+                resolved_addr_str,
+            )
+            .await
+            {
+                Ok(response) => Ok(response),
+                Err(err) => Ok(IpcResponse::Error { message: err }),
+            }
+        }
+        Err(err) => {
+            ep.close();
+            Ok(IpcResponse::Error {
+                message: format!("Paired, but opening live input link failed: {err}"),
+            })
+        }
     }
 }
 
@@ -351,9 +450,81 @@ fn send_files_to_peer(
     ))
 }
 
+/// Network file sharing: my shared items plus every connected system's
+/// shares grouped by sharing system (Transfers page).
+#[tauri::command]
+async fn get_share_state(
+    bridge: State<'_, DesktopBridgeState>,
+) -> Result<share_bridge::ShareStatePayload, String> {
+    Ok(bridge.hub.shares().snapshot().await)
+}
+
+/// Shares local files/folders into the network: they appear under this
+/// system's name on every connected system, downloadable on demand.
+#[tauri::command]
+async fn share_paths(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    let data_dir = bridge.embedded_state.data_dir();
+    if let Ok(identity) =
+        DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
+    {
+        bridge.hub.shares().set_identity(
+            &identity.fingerprint().to_hex()[..32],
+            identity.display_name(),
+        );
+    }
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let shared = bridge.hub.shares().share_paths(path_bufs, &app).await?;
+    Ok(format!(
+        "Shared {} item(s) into the network. Connected systems can download them from Transfers.",
+        shared.len()
+    ))
+}
+
+/// Stops sharing one item; connected systems see it disappear.
+#[tauri::command]
+async fn unshare_item(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    item_id: String,
+) -> Result<bool, String> {
+    Ok(bridge.hub.shares().unshare(&item_id, &app).await)
+}
+
+/// Downloads a shared item from its owner system into Downloads/Driftpad.
+#[tauri::command]
+async fn download_shared_item(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+) -> Result<String, String> {
+    bridge
+        .hub
+        .shares()
+        .download(&owner_peer_id_hex, &item_id, &app, &bridge.embedded_state)
+        .await
+}
+
+#[tauri::command]
+async fn pick_folder_for_share() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        driftpad_platform::pick_local_folder()
+            .map(|path| path.map(|p| p.to_string_lossy().into_owned()))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("folder picker task failed: {e}"))?
+}
+
 #[tauri::command]
 fn list_live_peer_metrics(bridge: State<'_, DesktopBridgeState>) -> Vec<LivePeerMetric> {
-    bridge.hub.live_metrics()
+    bridge
+        .hub
+        .live_metrics(&bridge.embedded_state.input_counters())
 }
 
 #[tauri::command]
@@ -490,6 +661,7 @@ pub fn run() -> Result<(), tauri::Error> {
     );
     let bridge_state = DesktopBridgeState::initialize();
     let quic_state = bridge_state.embedded_state.clone();
+    let pairing_gate = quic_state.pairing_gate().clone();
     let shared_discovered = Arc::clone(&bridge_state.discovered_peers);
     let inbound_hub = bridge_state.hub.clone();
 
@@ -507,6 +679,45 @@ pub fn run() -> Result<(), tauri::Error> {
             }
         })
         .setup(move |app| {
+            // Pairing-consent event emission: the UI polls
+            // `get_pending_pairing_request` as a fallback, but the modal
+            // should appear the moment a request lands, not up to a poll
+            // interval later. Emit `driftpad://pairing-request` with the
+            // PendingPairingRequest payload when a new request appears and
+            // `driftpad://pairing-request-cleared` with its id when it
+            // resolves/expires. Decision still goes through the
+            // `respond_to_pairing_request` command.
+            {
+                let watcher_app = app.handle().clone();
+                let watcher_gate = pairing_gate.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut last_id: Option<u64> = None;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        match watcher_gate.pending_request() {
+                            Some(req) if last_id != Some(req.id) => {
+                                last_id = Some(req.id);
+                                driftpad_daemon::log_line(
+                                    driftpad_daemon::LogLevel::Info,
+                                    "desktop.pairing",
+                                    &format!(
+                                        "pairing request pending: {} ({}) from {}; awaiting host Accept/Reject",
+                                        req.peer_name, req.fingerprint_hex, req.remote_address
+                                    ),
+                                );
+                                let _ = watcher_app.emit("driftpad://pairing-request", req);
+                            }
+                            None => {
+                                if let Some(id) = last_id.take() {
+                                    let _ = watcher_app
+                                        .emit("driftpad://pairing-request-cleared", id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
             let listener_state = quic_state;
             let discovered_handle = shared_discovered;
             let client_app_handle = app.handle().clone();
@@ -534,6 +745,13 @@ pub fn run() -> Result<(), tauri::Error> {
                 let ep = match QuicEndpoint::bind(bind_addr, identity, trust.clone(), gate) {
                     Ok(ep) => ep,
                     Err(err) => {
+                        driftpad_daemon::log_line(
+                            driftpad_daemon::LogLevel::Error,
+                            "desktop.listener",
+                            &format!(
+                                "could not bind UDP port {port}: {err}; inbound pairing/control unavailable (another Driftpad instance may hold the port)"
+                            ),
+                        );
                         listener_state.set_quic_status(
                             false,
                             Some(format!("Could not bind UDP port {port}: {err}")),
@@ -567,6 +785,14 @@ pub fn run() -> Result<(), tauri::Error> {
                 loop {
                     match ep.accept_incoming_event().await {
                         Ok(IncomingQuicEvent::Paired(peer)) => {
+                            driftpad_daemon::log_line(
+                                driftpad_daemon::LogLevel::Info,
+                                "desktop.pairing",
+                                &format!(
+                                    "pairing accepted and pinned: {} ({})",
+                                    peer.display_name, peer.peer_id_hex
+                                ),
+                            );
                             let _ = trust.save_to_dir(&data_dir);
                             let _ =
                                 listener_state
@@ -578,6 +804,14 @@ pub fn run() -> Result<(), tauri::Error> {
                         }
                         Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
                             let peer_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
+                            driftpad_daemon::log_line(
+                                driftpad_daemon::LogLevel::Info,
+                                "desktop.listener",
+                                &format!(
+                                    "pinned peer {peer_hex} connected inbound (already trusted, no pairing prompt); role=client"
+                                ),
+                            );
+                            listener_state.set_role_client();
                             let _ = listener_state.audit_logger().append(
                                 AuditEventKind::PeerConnected {
                                     peer_id_hex: peer_hex.clone(),
@@ -603,8 +837,16 @@ pub fn run() -> Result<(), tauri::Error> {
                                 });
                             }
                         }
-                        Err(_) => {
-                            // Keep accepting subsequent pairing/pinned connections cleanly.
+                        Err(err) => {
+                            // Keep accepting subsequent pairing/pinned
+                            // connections cleanly. Logged so a missing
+                            // pairing popup is diagnosable (declined,
+                            // timed out, untrusted, rate-limited...).
+                            driftpad_daemon::log_line(
+                                driftpad_daemon::LogLevel::Info,
+                                "desktop.listener",
+                                &format!("inbound connection not accepted: {err}"),
+                            );
                         }
                     }
                 }
@@ -669,6 +911,11 @@ pub fn run() -> Result<(), tauri::Error> {
             delete_paired_peer,
             trigger_identify,
             send_files_to_peer,
+            get_share_state,
+            share_paths,
+            unshare_item,
+            download_shared_item,
+            pick_folder_for_share,
             pick_files_for_transfer,
             open_downloads_folder,
             open_external_url,
