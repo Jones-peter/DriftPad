@@ -397,6 +397,13 @@ async fn write_pairing_message(
         .await
         .map_err(|e| NetError::Quic(format!("pairing message write failed: {e}")))?;
     let _ = send.finish();
+    // Wait until the peer's transport has acknowledged the message + FIN
+    // before returning. Callers close/drop the connection as soon as the
+    // pairing exchange returns; without this wait that close races the
+    // in-flight response and the peer reads "connection lost" instead of
+    // the Accept/Reject (same pattern as the SPAKE2 server path). Bounded
+    // so a peer that never acks cannot stall pairing.
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
     Ok(())
 }
 
