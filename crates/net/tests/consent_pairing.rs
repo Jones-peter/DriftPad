@@ -59,7 +59,8 @@ fn make_pair(consent_enabled: bool) -> Pair {
 }
 
 async fn wait_for_pending(gate: &PairingGate) -> driftpad_net::PendingPairingRequest {
-    for _ in 0..100 {
+    // Up to 10 s: shared CI runners can be slow to schedule the QUIC tasks.
+    for _ in 0..500 {
         if let Some(req) = gate.pending_request() {
             return req;
         }

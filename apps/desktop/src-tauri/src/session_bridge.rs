@@ -1414,19 +1414,18 @@ impl ServerHub {
                             if let Some(datagram) = motion_slot.take()
                                 && let Some(to_send) =
                                     motion_coalescer.offer(now_unix_ms(), datagram)
+                                && c.send_motion_datagram(&to_send).is_err()
                             {
-                                if c.send_motion_datagram(&to_send).is_err() {
-                                    motion_send_failures =
-                                        motion_send_failures.saturating_add(1);
-                                    if is_log_worthy_count(motion_send_failures) {
-                                        log_line(
-                                            LogLevel::Warn,
-                                            "session",
-                                            &format!(
-                                                "motion datagram send to {pid_bg} failed (total={motion_send_failures})"
-                                            ),
-                                        );
-                                    }
+                                motion_send_failures =
+                                    motion_send_failures.saturating_add(1);
+                                if is_log_worthy_count(motion_send_failures) {
+                                    log_line(
+                                        LogLevel::Warn,
+                                        "session",
+                                        &format!(
+                                            "motion datagram send to {pid_bg} failed (total={motion_send_failures})"
+                                        ),
+                                    );
                                 }
                             }
                             motion_coalesced.store(

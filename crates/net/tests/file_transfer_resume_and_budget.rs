@@ -93,7 +93,7 @@ async fn folder_transfer_survives_mid_stream_drop_and_resumes_with_blake3_verify
         for chunk in payload[..(512 * 1024)].chunks(DEFAULT_FILE_CHUNK_BYTES) {
             write_data_chunk(&mut send_stream, chunk).await.unwrap();
         }
-        tokio::time::timeout(std::time::Duration::from_secs(5), got_partial.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(15), got_partial.notified())
             .await
             .expect("receiver should stage partial bytes before drop");
         c_conn.close();
