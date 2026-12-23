@@ -42,6 +42,105 @@ pub const SHARE_STREAM_PREFACE: &[u8; 2] = b"S1";
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
 const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
+/// QUIC application close codes. The peer reads these back via
+/// [`PeerConnection::peer_link_end_kind`] to tell an intentional
+/// disconnect / declined approval apart from a transient link loss,
+/// even if the `Goodbye` control frame itself was never read.
+pub(crate) const CLOSE_CODE_INTENTIONAL_DISCONNECT: u64 = 5;
+pub(crate) const CLOSE_CODE_APP_SHUTDOWN: u64 = 6;
+const CLOSE_CODE_UNTRUSTED: u64 = 2;
+const CLOSE_CODE_SESSION_BUSY: u64 = 3;
+const CLOSE_CODE_CONSENT_DECLINED: u64 = 4;
+
+/// How a peer link ended, as far as the surviving side can tell.
+///
+/// This is the input to the auto-reconnect decision: only
+/// [`LinkEndKind::TransientLoss`] may auto-reconnect (and that
+/// reconnect still needs host approval). Everything else means a
+/// human already decided, or the peer is gone, so retrying would
+/// only pop approval prompts nobody asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEndKind {
+    /// Peer sent `Goodbye{IntentionalDisconnect}` or closed with the
+    /// intentional-disconnect code: the user ended the session.
+    IntentionalDisconnect,
+    /// Peer sent `Goodbye{AppShutdown}` or closed with the shutdown
+    /// code: the app closed gracefully and is offline.
+    AppShutdown,
+    /// Host declined (or let time out) the approval prompt for a
+    /// reconnect attempt, or the attempt hit the post-decline /
+    /// intentional-disconnect prompt suppression.
+    ConsentDeclined,
+    /// Host is already in a session with another computer.
+    SessionBusy,
+    /// Peer certificate is unpinned/revoked.
+    Untrusted,
+    /// No goodbye and no explicit refusal: Wi-Fi blip, sleep/wake,
+    /// crash, or the peer going offline without warning. The only
+    /// kind eligible for bounded auto-reconnect.
+    TransientLoss,
+}
+
+impl LinkEndKind {
+    /// Classifies a QUIC application close code from the peer.
+    /// Unknown codes (including the generic `bye`/`shutdown` code 0
+    /// old peers use for everything) are transient: they carry no
+    /// intent signal, and the pairing-gate tombstone on the host
+    /// still suppresses the prompt if the disconnect was intentional.
+    #[must_use]
+    pub const fn from_close_code(code: u64) -> Self {
+        match code {
+            CLOSE_CODE_INTENTIONAL_DISCONNECT => Self::IntentionalDisconnect,
+            CLOSE_CODE_APP_SHUTDOWN => Self::AppShutdown,
+            CLOSE_CODE_CONSENT_DECLINED => Self::ConsentDeclined,
+            CLOSE_CODE_SESSION_BUSY => Self::SessionBusy,
+            CLOSE_CODE_UNTRUSTED => Self::Untrusted,
+            _ => Self::TransientLoss,
+        }
+    }
+}
+
+/// How long after a transient link loss the auto-reconnect
+/// supervisor keeps trying. A loss that does not heal inside this
+/// window is treated as the peer going offline / app closed /
+/// crashed: session intent is cleared instead of retrying (and
+/// eventually prompting) forever. A fresh connection is then
+/// user-initiated and prompts for approval as usual.
+pub const RECONNECT_WINDOW_SECS: u64 = 120;
+
+/// Whether the auto-reconnect supervisor may make another attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectDecision {
+    /// Try again after backoff (transient loss, inside the window).
+    Retry,
+    /// Stop: clear session intent, free the one-to-one slot, and do
+    /// not prompt again for this session.
+    Stop,
+}
+
+/// Pure auto-reconnect policy. `elapsed_since_loss` is measured
+/// from the moment the established link dropped; an attempt already
+/// in flight when the window expires is allowed to finish (the
+/// caller checks between attempts), so a host who is looking at the
+/// approval prompt is never cut off mid-decision.
+#[must_use]
+pub fn reconnect_decision(
+    kind: LinkEndKind,
+    auto_reconnect_enabled: bool,
+    elapsed_since_loss: Duration,
+) -> ReconnectDecision {
+    if !auto_reconnect_enabled {
+        return ReconnectDecision::Stop;
+    }
+    match kind {
+        LinkEndKind::TransientLoss
+            if elapsed_since_loss < Duration::from_secs(RECONNECT_WINDOW_SECS) =>
+        {
+            ReconnectDecision::Retry
+        }
+        _ => ReconnectDecision::Stop,
+    }
+}
 const CLIPBOARD_STREAM_PRIORITY: i32 = 10;
 const FILE_STREAM_PRIORITY: i32 = -50;
 
@@ -315,6 +414,19 @@ impl QuicEndpoint {
         peer_fp: &CertFingerprint,
     ) -> Result<(), NetError> {
         let fp_hex = peer_fp.to_hex();
+        // Intentional disconnect: the user ended this session on
+        // purpose, so a direct pinned attempt (the peer's
+        // auto-reconnect supervisor) is refused WITHOUT a prompt.
+        // Checked before the grant so a grant issued before the
+        // disconnect cannot resurrect the session. A fresh
+        // user-initiated connection comes through the pairing /
+        // consent-request flow instead, prompts as usual, and its
+        // accept clears the tombstone.
+        if pairing_gate.intentional_disconnect_active(&fp_hex) {
+            return Err(NetError::PairingFailed(
+                "session was intentionally disconnected on this computer",
+            ));
+        }
         if pairing_gate.consume_session_grant(&fp_hex) {
             return if pairing_gate.claim_inbound_session(&fp_hex) {
                 Ok(())
@@ -477,11 +589,12 @@ pub struct PendingIncoming {
 
 fn close_for_authorize_error(conn: &quinn::Connection, err: &NetError) {
     match err {
-        NetError::SessionBusy => {
-            conn.close(3u32.into(), b"busy: already connected to another computer")
-        }
+        NetError::SessionBusy => conn.close(
+            (CLOSE_CODE_SESSION_BUSY as u32).into(),
+            b"busy: already connected to another computer",
+        ),
         _ => conn.close(
-            4u32.into(),
+            (CLOSE_CODE_CONSENT_DECLINED as u32).into(),
             b"consent_declined: host did not approve this connection",
         ),
     }
@@ -1026,6 +1139,39 @@ impl PeerConnection {
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"bye");
     }
+
+    /// Closes after an intentional user disconnect. Callers send
+    /// `Goodbye{IntentionalDisconnect}` on the control stream first;
+    /// this close code is the backup signal if that frame is never
+    /// read. The peer must clear session intent and must not
+    /// auto-reconnect or prompt for this session.
+    pub fn close_intentional_disconnect(&self) {
+        self.conn.close(
+            (CLOSE_CODE_INTENTIONAL_DISCONNECT as u32).into(),
+            b"intentional_disconnect",
+        );
+    }
+
+    /// Closes because this app is shutting down gracefully; see
+    /// [`Self::close_intentional_disconnect`].
+    pub fn close_app_shutdown(&self) {
+        self.conn
+            .close((CLOSE_CODE_APP_SHUTDOWN as u32).into(), b"app_shutdown");
+    }
+
+    /// How the peer ended this connection, if it closed it with an
+    /// application close code. `None` while the connection is still
+    /// open or ended without a code (timeout, reset, crash) — the
+    /// caller treats that as [`LinkEndKind::TransientLoss`].
+    #[must_use]
+    pub fn peer_link_end_kind(&self) -> Option<LinkEndKind> {
+        match self.conn.close_reason() {
+            Some(quinn::ConnectionError::ApplicationClosed(closed)) => {
+                Some(LinkEndKind::from_close_code(closed.error_code.into_inner()))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Bidirectional QUIC stream adapter implementing `AsyncRead + AsyncWrite` for file transfers.
@@ -1139,4 +1285,63 @@ pub async fn benchmark_loopback_quic(samples: usize) -> Result<LatencySummary, N
         p99_us,
         max_us,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_codes_classify_link_end() {
+        assert_eq!(
+            LinkEndKind::from_close_code(CLOSE_CODE_INTENTIONAL_DISCONNECT),
+            LinkEndKind::IntentionalDisconnect
+        );
+        assert_eq!(
+            LinkEndKind::from_close_code(CLOSE_CODE_APP_SHUTDOWN),
+            LinkEndKind::AppShutdown
+        );
+        assert_eq!(
+            LinkEndKind::from_close_code(CLOSE_CODE_CONSENT_DECLINED),
+            LinkEndKind::ConsentDeclined
+        );
+        assert_eq!(
+            LinkEndKind::from_close_code(CLOSE_CODE_SESSION_BUSY),
+            LinkEndKind::SessionBusy
+        );
+        // Old peers close everything with code 0: no intent signal.
+        assert_eq!(LinkEndKind::from_close_code(0), LinkEndKind::TransientLoss);
+    }
+
+    #[test]
+    fn only_transient_loss_inside_window_reconnects() {
+        let inside = Duration::from_secs(RECONNECT_WINDOW_SECS - 1);
+        let outside = Duration::from_secs(RECONNECT_WINDOW_SECS);
+        assert_eq!(
+            reconnect_decision(LinkEndKind::TransientLoss, true, inside),
+            ReconnectDecision::Retry
+        );
+        assert_eq!(
+            reconnect_decision(LinkEndKind::TransientLoss, true, outside),
+            ReconnectDecision::Stop,
+            "peer offline/crashed: clear intent instead of prompting forever"
+        );
+        assert_eq!(
+            reconnect_decision(LinkEndKind::TransientLoss, false, inside),
+            ReconnectDecision::Stop
+        );
+        for kind in [
+            LinkEndKind::IntentionalDisconnect,
+            LinkEndKind::AppShutdown,
+            LinkEndKind::ConsentDeclined,
+            LinkEndKind::SessionBusy,
+            LinkEndKind::Untrusted,
+        ] {
+            assert_eq!(
+                reconnect_decision(kind, true, Duration::ZERO),
+                ReconnectDecision::Stop,
+                "{kind:?} must never auto-reconnect / re-prompt"
+            );
+        }
+    }
 }

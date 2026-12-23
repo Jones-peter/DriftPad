@@ -1,3 +1,5 @@
+<p align="center"><img src="site/public/logo.svg" alt="DriftPad logo" width="96" height="96" /></p>
+
 # Driftpad
 
 > **Your computers, one desk.**

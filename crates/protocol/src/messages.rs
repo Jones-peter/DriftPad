@@ -165,6 +165,48 @@ impl MotionDatagram {
     }
 }
 
+/// Why a peer is ending the session on purpose, sent in
+/// [`ControlFrame::Goodbye`] before the QUIC connection closes.
+///
+/// This is what distinguishes an intentional disconnect from a
+/// transient link loss (no goodbye: the peer may auto-reconnect,
+/// subject to host approval) and from a crash/offline peer (no
+/// goodbye and no answer: presence expires, reconnect is bounded).
+/// Receiving a goodbye clears all session intent: the receiver must
+/// not auto-reconnect and must not surface an approval prompt for
+/// the ended session. A later connection is a fresh, user-initiated
+/// one and prompts for approval as usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoodbyeReason {
+    /// The user clicked Disconnect (or Revoke/Delete) on that machine.
+    IntentionalDisconnect,
+    /// The app is closing gracefully; the peer is going offline.
+    AppShutdown,
+}
+
+impl GoodbyeReason {
+    /// Converts the reason to its wire tag byte.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::IntentionalDisconnect => 0,
+            Self::AppShutdown => 1,
+        }
+    }
+
+    /// Parses a wire tag byte into a [`GoodbyeReason`].
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidGoodbyeReason`] for unknown values.
+    pub const fn from_u8(value: u8) -> Result<Self, ProtocolError> {
+        match value {
+            0 => Ok(Self::IntentionalDisconnect),
+            1 => Ok(Self::AppShutdown),
+            other => Err(ProtocolError::InvalidGoodbyeReason(other)),
+        }
+    }
+}
+
 /// Stack-allocated (`Copy`) subset of [`ControlFrame`] used on the zero-alloc input hot path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastControlMsg {
@@ -236,6 +278,15 @@ pub enum FastControlMsg {
         /// 1-based screen number to display in the bottom-right overlay.
         screen_number: u8,
     },
+    /// This peer is ending the session on purpose; see [`GoodbyeReason`].
+    /// Sent (after `ReleaseAll`) immediately before closing QUIC, in
+    /// either direction. Old peers reject the unknown tag and simply
+    /// drop the link, which the intentional-disconnect tombstone in
+    /// the pairing gate still covers.
+    Goodbye {
+        /// Why the session is ending.
+        reason: GoodbyeReason,
+    },
 }
 
 impl From<FastControlMsg> for ControlFrame {
@@ -284,6 +335,7 @@ impl From<FastControlMsg> for ControlFrame {
             FastControlMsg::Heartbeat { sent_ms, echo_ms } => Self::Heartbeat { sent_ms, echo_ms },
             FastControlMsg::ReleaseAll => Self::ReleaseAll,
             FastControlMsg::Identify { screen_number } => Self::Identify { screen_number },
+            FastControlMsg::Goodbye { reason } => Self::Goodbye { reason },
         }
     }
 }
@@ -375,6 +427,13 @@ pub enum ControlFrame {
         /// 1-based screen number to display in the bottom-right overlay.
         screen_number: u8,
     },
+    /// Peer is ending the session on purpose; see [`GoodbyeReason`].
+    /// The receiver clears session intent: no auto-reconnect, no
+    /// approval prompt for this session.
+    Goodbye {
+        /// Why the session is ending.
+        reason: GoodbyeReason,
+    },
 }
 
 /// Errors produced when validating, encoding, or decoding untrusted wire messages.
@@ -408,6 +467,8 @@ pub enum ProtocolError {
     InvalidEdge(u8),
     /// Mouse button index exceeded `0..8`.
     InvalidButton(u8),
+    /// Goodbye reason wire field contained an unknown discriminant.
+    InvalidGoodbyeReason(u8),
     /// HID usage code exceeded the tracked 0..=255 range.
     InvalidHidUsage(u16),
     /// Peer display name was not valid UTF-8.
@@ -445,6 +506,9 @@ impl fmt::Display for ProtocolError {
             Self::InvalidBoolean(val) => write!(f, "invalid boolean wire value {val}"),
             Self::InvalidEdge(val) => write!(f, "invalid screen edge wire value {val}"),
             Self::InvalidButton(btn) => write!(f, "invalid mouse button index {btn}"),
+            Self::InvalidGoodbyeReason(val) => {
+                write!(f, "invalid goodbye reason wire value {val}")
+            }
             Self::InvalidHidUsage(code) => write!(f, "HID usage code {code} exceeds tracked range"),
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 in peer display name"),
             Self::PeerNameTooLong { len } => {

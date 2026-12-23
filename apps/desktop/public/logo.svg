@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="DriftPad logo">
+  <title>DriftPad</title>
+  <defs>
+    <linearGradient id="dp-screen" x1="7" y1="7" x2="27" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0b63f6"/>
+      <stop offset="1" stop-color="#004fc4"/>
+    </linearGradient>
+    <linearGradient id="dp-bowl" x1="32" y1="7" x2="57" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00a6ff"/>
+      <stop offset="1" stop-color="#0066cc"/>
+    </linearGradient>
+  </defs>
+  <!-- Left screen (first computer) with its base bar -->
+  <path d="M14 7h13v37H7V14q0-7 7-7Z" fill="url(#dp-screen)"/>
+  <path d="M7 48h20v7H12q-5 0-5-5v-2Z" fill="url(#dp-screen)"/>
+  <!-- Right screen: the bowl of the D (second computer) -->
+  <path fill-rule="evenodd" d="M32 7a25 24 0 0 1 0 48V7Zm0 13a13 11 0 0 1 0 22V20Z" fill="url(#dp-bowl)"/>
+  <!-- Cursor crossing the gap between the two screens -->
+  <path d="M27.5 23 45 33l-8 2 5.5 11-7 2.5L32 38.5 27.5 23Z" fill="#0066e0" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/>
+</svg>

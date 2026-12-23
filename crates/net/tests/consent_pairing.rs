@@ -428,3 +428,76 @@ async fn asymmetric_trust_pinned_attempt_fails_then_pairing_prompts() {
     assert!(pair.server_trust.is_trusted(&pair.client_fp));
     assert!(pair.client_trust.is_trusted(&pair.server_fp));
 }
+
+#[tokio::test]
+async fn intentional_disconnect_refuses_direct_reconnect_without_prompt() {
+    // The user disconnected this peer on purpose. Its auto-reconnect
+    // supervisor's direct pinned attempt must be refused WITHOUT an
+    // approval prompt, while a fresh user-initiated connection
+    // (pairing request) still prompts every time and, on accept,
+    // clears the tombstone for the granted session.
+    let pair = make_pair(true);
+    pair.server_trust
+        .pin_peer(TrustedPeer::new(pair.client_fp, "laptop".to_owned()));
+    pair.client_trust
+        .pin_peer(TrustedPeer::new(pair.server_fp, "host-pc".to_owned()));
+    pair.server_gate
+        .record_intentional_disconnect(&pair.client_fp.to_hex()[..32]);
+
+    let (srv, cli) = bounded("tombstoned direct attempt", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "tombstoned direct session must not connect");
+    if let Ok(mut conn) = cli {
+        assert!(
+            bounded("hello on tombstoned link", conn.recv_control())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            conn.peer_link_end_kind(),
+            Some(driftpad_net::LinkEndKind::ConsentDeclined),
+            "supervisor must learn this was a refusal, not a transient loss"
+        );
+    }
+    assert!(
+        pair.server_gate.pending_request().is_none(),
+        "intentional disconnect must not pop an approval prompt"
+    );
+
+    // Fresh explicit connect: pairing request prompts as usual.
+    let gate = pair.server_gate.clone();
+    let accept_task = tokio::spawn(async move {
+        let req = wait_for_pending(&gate).await;
+        assert!(gate.resolve_consent(req.id, true));
+    });
+    let (srv, cli) = bounded("fresh pairing after disconnect", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_and_request_pairing(pair.server_addr),
+        )
+    })
+    .await;
+    bounded("host accept task", accept_task).await.unwrap();
+    assert!(matches!(srv.unwrap(), IncomingQuicEvent::Paired(_)));
+    assert!(cli.is_ok());
+
+    // The granted session that follows connects with no second prompt.
+    let (srv_conn, cli_conn) = bounded("granted session after re-approval", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(matches!(
+        srv_conn.unwrap(),
+        IncomingQuicEvent::PinnedConnected(_)
+    ));
+    assert!(cli_conn.is_ok());
+    assert!(pair.server_gate.pending_request().is_none());
+}

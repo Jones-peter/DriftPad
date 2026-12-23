@@ -161,6 +161,19 @@ pub trait InputCaptureBackend {
     /// Returns [`PlatformError`] if the capture hook cannot toggle suppression.
     fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError>;
 
+    /// Warms the capture path so the keyboard is ready the moment a
+    /// session connects / the cursor crosses: on Windows this probes
+    /// the low-level hooks immediately instead of waiting for the
+    /// next watchdog interval, so a silently-removed hook is
+    /// detected (and reinstalled) before the first keypress.
+    /// Default: nothing to warm.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the capture hook failed.
+    fn warm(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     /// Polls the next queued [`RawInputEvent`] without blocking.
     ///
     /// # Errors
@@ -526,6 +539,14 @@ pub struct KeyboardDiagnostics {
     /// Physical mouse button/wheel events swallowed locally while the
     /// cursor was remote.
     pub mouse_suppressed_local: u64,
+    /// Whether the OS capture backend is currently started (hooks
+    /// pre-installed at app start, so this should be `true` before
+    /// any connection; `false` explains a dead keyboard outright).
+    pub capture_active: bool,
+    /// Whether both low-level hook handles are currently installed.
+    /// `capture_active && !hook_installed` means Windows removed the
+    /// hooks and the watchdog has not reinstalled them yet.
+    pub hook_installed: bool,
 }
 
 /// Returns [`KeyboardDiagnostics`] for this machine.

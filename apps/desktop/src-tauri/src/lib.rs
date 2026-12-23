@@ -17,6 +17,7 @@ use driftpad_net::{
     PeerConnection, PendingPairingRequest, QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
+use driftpad_protocol::GoodbyeReason;
 use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
@@ -656,6 +657,8 @@ pub fn run() -> Result<(), tauri::Error> {
     let pairing_gate = quic_state.pairing_gate().clone();
     let shared_discovered = Arc::clone(&bridge_state.discovered_peers);
     let inbound_hub = bridge_state.hub.clone();
+    let warm_hub = bridge_state.hub.clone();
+    let warm_state = bridge_state.embedded_state.clone();
 
     tauri::Builder::default()
         .manage(bridge_state)
@@ -667,10 +670,23 @@ pub fn run() -> Result<(), tauri::Error> {
                 )
             {
                 session_bridge::close_all_identify_overlays(window.app_handle());
+                // Say goodbye so the peer clears session intent
+                // instead of auto-reconnecting / prompting when
+                // this app reopens; brief grace for the flush.
+                window
+                    .app_handle()
+                    .state::<DesktopBridgeState>()
+                    .hub
+                    .disconnect_all_peers(GoodbyeReason::AppShutdown);
+                std::thread::sleep(std::time::Duration::from_millis(150));
                 window.app_handle().exit(0);
             }
         })
         .setup(move |app| {
+            // Pre-install input hooks now so the keyboard is ready
+            // the moment a session connects (no hook-install /
+            // watchdog-repair delay after connect).
+            warm_hub.warm_capture(warm_state);
             // Pairing-consent event emission: the UI polls
             // `get_pending_pairing_request` as a fallback, but the modal
             // should appear the moment a request lands, not up to a poll
@@ -760,11 +776,19 @@ pub fn run() -> Result<(), tauri::Error> {
                 );
                 if let Ok(ref disc) = discovery {
                     let src_map = disc.peers_handle();
+                    let busy_handle = disc.busy_handle();
                     let dst_map = Arc::clone(&discovered_handle);
+                    let busy_hub = inbound_hub.clone();
                     tauri::async_runtime::spawn(async move {
                         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                         loop {
                             interval.tick().await;
+                            // Advertise busy while in a one-to-one
+                            // session so nearby radars show it.
+                            busy_handle.store(
+                                busy_hub.active_session_peer().is_some(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                             if let Ok(src) = src_map.read()
                                 && let Ok(mut dst) = dst_map.write()
                             {
@@ -897,6 +921,11 @@ pub fn run() -> Result<(), tauri::Error> {
                         });
                     }
                     "quit" => {
+                        app_handle
+                            .state::<DesktopBridgeState>()
+                            .hub
+                            .disconnect_all_peers(GoodbyeReason::AppShutdown);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                         app_handle.exit(0);
                     }
                     _ => {}

@@ -2,9 +2,9 @@
 
 use crate::messages::{
     CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_MAGIC, DATAGRAM_WIRE_LEN,
-    FAST_CONTROL_BUF_LEN, FastControlMsg, MAX_CONTROL_FRAME_BYTES, MAX_MONITORS_PER_PEER,
-    MAX_MOUSE_BUTTONS, MAX_PEER_NAME_BYTES, MonitorId, MonitorSpec, MotionDatagram, PeerId,
-    ProtocolError, ScreenEdge,
+    FAST_CONTROL_BUF_LEN, FastControlMsg, GoodbyeReason, MAX_CONTROL_FRAME_BYTES,
+    MAX_MONITORS_PER_PEER, MAX_MOUSE_BUTTONS, MAX_PEER_NAME_BYTES, MonitorId, MonitorSpec,
+    MotionDatagram, PeerId, ProtocolError, ScreenEdge,
 };
 use crate::{HidUsage, PROTOCOL_VERSION, ProtocolVersion};
 
@@ -19,6 +19,7 @@ const TAG_MOUSE_BUTTON_EVENT: u8 = 0x08;
 const TAG_HEARTBEAT: u8 = 0x09;
 const TAG_RELEASE_ALL: u8 = 0x0A;
 const TAG_IDENTIFY: u8 = 0x0B;
+const TAG_GOODBYE: u8 = 0x0C;
 
 const MONITOR_WIRE_LEN: usize = 22;
 
@@ -173,6 +174,11 @@ pub fn encode_fast_msg(
             out[7] = screen_number;
             2
         }
+        FastControlMsg::Goodbye { reason } => {
+            out[6] = TAG_GOODBYE;
+            out[7] = reason.to_u8();
+            2
+        }
     };
 
     write_control_header(out, payload_len);
@@ -236,6 +242,7 @@ pub fn encode_fast_control(
         }
         ControlFrame::ReleaseAll => FastControlMsg::ReleaseAll,
         ControlFrame::Identify { screen_number } => FastControlMsg::Identify { screen_number },
+        ControlFrame::Goodbye { reason } => FastControlMsg::Goodbye { reason },
     };
     encode_fast_msg(fast, out).map(Some)
 }
@@ -521,6 +528,9 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlFrame, ProtocolEr
         TAG_IDENTIFY => ControlFrame::Identify {
             screen_number: cur.read_u8()?,
         },
+        TAG_GOODBYE => ControlFrame::Goodbye {
+            reason: GoodbyeReason::from_u8(cur.read_u8()?)?,
+        },
         other => return Err(ProtocolError::UnknownFrameTag(other)),
     };
 
@@ -624,8 +634,8 @@ mod tests {
     };
     use crate::messages::{
         CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_WIRE_LEN, FAST_CONTROL_BUF_LEN,
-        MAX_CONTROL_FRAME_BYTES, MonitorId, MonitorSpec, MotionDatagram, PeerId, ProtocolError,
-        ScreenEdge,
+        GoodbyeReason, MAX_CONTROL_FRAME_BYTES, MonitorId, MonitorSpec, MotionDatagram, PeerId,
+        ProtocolError, ScreenEdge,
     };
     use crate::{HidUsage, ProtocolVersion};
 
@@ -696,6 +706,12 @@ mod tests {
             },
             ControlFrame::LeaveScreen { entry_seq: 7 },
             ControlFrame::ReleaseAll,
+            ControlFrame::Goodbye {
+                reason: GoodbyeReason::IntentionalDisconnect,
+            },
+            ControlFrame::Goodbye {
+                reason: GoodbyeReason::AppShutdown,
+            },
         ];
 
         let mut wire = Vec::new();
