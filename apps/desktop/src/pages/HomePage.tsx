@@ -4,6 +4,7 @@ import {
   avatarToneFor,
   buildRadarPeers,
   isOnlineRadarPeer,
+  isRadarReadyPeer,
   type RadarPeer,
 } from "../components/home/radarLayout";
 import { DriftpadLogo } from "../components/DriftpadLogo";
@@ -93,6 +94,8 @@ export function HomePage({
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const [deviceQuery, setDeviceQuery] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>("all");
+  /** Radar tile awaiting connect confirmation, by peer key. */
+  const [confirmPeerKey, setConfirmPeerKey] = useState<string | null>(null);
 
   const radarPeers = useMemo(
     () =>
@@ -107,6 +110,7 @@ export function HomePage({
     ? connectingKey.slice("device:".length)
     : null;
   const onlineCount = radarPeers.filter(isOnlineRadarPeer).length;
+  const readyCount = radarPeers.filter(isRadarReadyPeer).length;
 
   const visiblePeers = useMemo(() => {
     const query = deviceQuery.trim().toLowerCase();
@@ -153,6 +157,29 @@ export function HomePage({
     controlled: isControlled,
     controlling: isControlling,
   });
+
+  const confirmPeer =
+    confirmPeerKey === null
+      ? null
+      : (radarPeers.find((peer) => peer.key === confirmPeerKey) ?? null);
+
+  // The confirmation only stands while that system is still ready to
+  // pair and we are free to connect; discovery polls may change both.
+  useEffect(() => {
+    if (confirmPeerKey === null) return;
+    if (!confirmPeer || !isRadarReadyPeer(confirmPeer) || isControlling) {
+      setConfirmPeerKey(null);
+    }
+  }, [confirmPeerKey, confirmPeer, isControlling]);
+
+  useEffect(() => {
+    if (confirmPeerKey === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setConfirmPeerKey(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [confirmPeerKey]);
 
   // Close the row overflow menu on outside click or Escape.
   useEffect(() => {
@@ -206,7 +233,7 @@ export function HomePage({
     }
   };
 
-  const deviceStatusText = (peer: RadarPeer): string => {
+  const deviceStatusText = (peer: RadarPeer, sessionBusy = false): string => {
     if (connectingKey === `device:${peer.key}`) return t("home.radarConnecting");
     switch (peer.status) {
       case "connected":
@@ -215,9 +242,15 @@ export function HomePage({
         return t("home.radarReconnecting");
       case "online-paired":
       case "online":
-        return peer.supportsConsentPairing === false
-          ? t("home.radarUpdateRequired")
-          : t("home.radarOnline");
+        if (peer.supportsConsentPairing === false) {
+          return t("home.radarUpdateRequired");
+        }
+        // Known not-ready (advertising Connect mode) and busy-while-we-
+        // control peers are side-list only; say why, not just "Online".
+        if (peer.discoverMode === "connect") return t("home.radarNotReady");
+        return sessionBusy
+          ? `${t("home.radarOnline")} · ${t("home.busy")}`
+          : t("home.radarReady");
       case "revoked":
         return t("home.radarRevoked");
       default:
@@ -445,11 +478,13 @@ export function HomePage({
           discoveryEnabled={snapshot.config.settings.lan_discovery_enabled}
           peers={radarPeers}
           connectingPeerKey={connectingPeerKey}
+          connectBlocked={isControlling}
+          onSelectPeer={(peer) => setConfirmPeerKey(peer.key)}
         />
 
         <div className="dp-home-strip" role="status">
           <span>
-            <RadarIcon size={13} /> {onlineCount} {t("home.devicesOnline")} ·{" "}
+            <RadarIcon size={13} /> {readyCount} {t("home.readyToPair")} ·{" "}
             {t("home.onlineOnlyHint")}
           </span>
           <span className="dp-mono">
@@ -550,7 +585,7 @@ export function HomePage({
                       />
                       {peer.status === "connected"
                         ? `${t("home.controlling")} · ${deviceStatusText(peer)}`
-                        : deviceStatusText(peer)}
+                        : deviceStatusText(peer, sessionBusy)}
                       {peer.status === "connected" && peer.rttMs !== undefined && (
                         <span className="dp-mono dp-device-rtt">{peer.rttMs} ms</span>
                       )}
@@ -744,6 +779,65 @@ export function HomePage({
           )}
         </div>
       </aside>
+
+      {confirmPeer && (
+        <div
+          className="dp-modal-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setConfirmPeerKey(null);
+          }}
+        >
+          <div
+            className="dp-modal dp-confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="dp-confirm-connect-title"
+            aria-describedby="dp-confirm-connect-body"
+          >
+            <span aria-hidden="true">
+              <DeviceIllustration
+                tone={avatarToneFor(confirmPeer.key)}
+                size={56}
+                variant={deviceVariantFor(confirmPeer.name, confirmPeer.key)}
+              />
+            </span>
+            <h2 className="dp-modal-title" id="dp-confirm-connect-title">
+              {t("home.confirmConnectTo")} {confirmPeer.name}?
+            </h2>
+            <p className="dp-modal-sub" id="dp-confirm-connect-body">
+              {[
+                confirmPeer.platform,
+                confirmPeer.lanAddress?.replace(/:\d+$/, ""),
+                confirmPeer.connectionNumber,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+            <p className="dp-modal-sub">{t("home.confirmConnectBody")}</p>
+            <div className="dp-modal-actions">
+              <ActionButton onClick={() => setConfirmPeerKey(null)}>
+                {t("action.cancel")}
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                autoFocus
+                disabled={connectingKey !== null}
+                onClick={() => {
+                  const peer = confirmPeer;
+                  setConfirmPeerKey(null);
+                  void submitConnect(
+                    peer.connectionNumber,
+                    peer.lanAddress,
+                    `device:${peer.key}`,
+                  );
+                }}
+              >
+                {t("action.connect")}
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

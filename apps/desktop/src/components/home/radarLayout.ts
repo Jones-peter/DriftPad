@@ -40,15 +40,40 @@ export interface RadarPeer {
   screenNumber?: number;
   /** False for old clients that cannot do consent pairing (must upgrade). */
   supportsConsentPairing?: boolean;
+  /**
+   * Advertised Discover mode from the beacon ("connect" /
+   * "get-connected"); undefined when discovery does not report it
+   * (old clients, mDNS-only sightings).
+   */
+  discoverMode?: string;
 }
 
-/** Online = reachable right now. Only these belong on the radar. */
+/** Online = reachable right now. */
 export function isOnlineRadarPeer(peer: RadarPeer): boolean {
   return (
     peer.status === "connected" ||
     peer.status === "reconnecting" ||
     peer.status === "online" ||
     peer.status === "online-paired"
+  );
+}
+
+/**
+ * Ready to pair = the only peers shown on the radar: online, able to
+ * approve a consent pairing, dialable by number, and not known to be
+ * busy elsewhere. Connected / reconnecting peers (already in a
+ * session), revoked peers, old clients that cannot approve pairing,
+ * and peers advertising Connect mode (looking to control another
+ * system, not waiting to be controlled) stay in the side list with
+ * their status. An unreported Discover mode is not held against a
+ * peer: old clients and mDNS-only sightings never advertise one.
+ */
+export function isRadarReadyPeer(peer: RadarPeer): boolean {
+  return (
+    (peer.status === "online" || peer.status === "online-paired") &&
+    peer.supportsConsentPairing !== false &&
+    peer.connectionNumber.length > 0 &&
+    peer.discoverMode !== "connect"
   );
 }
 
@@ -79,6 +104,7 @@ export function buildRadarPeers(input: {
       platform: peer.platform,
       status: "online",
       supportsConsentPairing: peer.supports_consent_pairing,
+      discoverMode: peer.discover_mode ?? undefined,
     };
     byDigits.set(entry.connectionDigits, entry);
   }

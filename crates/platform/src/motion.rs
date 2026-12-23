@@ -355,7 +355,10 @@ impl MotionSourceArbiter {
 }
 
 /// Fast `EnterScreen` retry interval while waiting for `EnterAck`.
-pub const ENTER_FAST_RETRY_MS: u64 = 250;
+/// The ack normally returns in one LAN RTT; 100 ms keeps a lost
+/// entry/ack from feeling like a dead keyboard for a quarter second
+/// while staying trivially cheap (same entry_seq, re-ack only).
+pub const ENTER_FAST_RETRY_MS: u64 = 100;
 /// Number of fast retries before dropping to the slow interval.
 pub const ENTER_FAST_RETRIES: u32 = 20;
 /// Slow `EnterScreen` retry interval thereafter, for as long as the server
@@ -482,9 +485,12 @@ pub const fn classify_enter(
 }
 
 /// Consecutive missed hook probes before the low-level hooks are
-/// reinstalled. With the 2 s probe interval this repairs a silently
-/// removed hook within ~6 s while tolerating a transient probe loss
-/// (e.g. `SendInput` momentarily blocked by an elevated foreground app).
+/// reinstalled. With the 500 ms probe interval this repairs a
+/// silently removed hook within ~1.5-2 s while tolerating a
+/// transient probe loss (e.g. `SendInput` momentarily blocked by an
+/// elevated foreground app). Hooks are also pre-installed at app
+/// start and probed immediately on connect/crossing, so a dead hook
+/// is normally repaired before the user ever crosses.
 pub const HOOK_PROBE_MISS_LIMIT: u32 = 3;
 
 /// Watchdog for Windows low-level hooks (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`).

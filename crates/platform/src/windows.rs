@@ -76,9 +76,15 @@ const DRIFTPAD_PROBE_TAG: usize = 0x4452_4946_5451; // "DRIFTQ"
 const VK_F24: u16 = 0x87;
 /// Timer id for the hook watchdog on the raw-input message window.
 const HOOK_WATCHDOG_TIMER_ID: usize = 0xD21F;
-/// Watchdog probe interval. With `HOOK_PROBE_MISS_LIMIT` misses required,
-/// a dead hook is reinstalled within roughly 6-8 seconds.
-const HOOK_WATCHDOG_INTERVAL_MS: u32 = 2_000;
+/// Watchdog probe interval. With `HOOK_PROBE_MISS_LIMIT` misses
+/// required, a dead hook is reinstalled within roughly 1.5-2
+/// seconds (was 6-8 s at 2 s, which read as "keyboard takes time
+/// after connect" when the hook had died while idle). Probes are
+/// also sent immediately at hook install, on session connect, and
+/// on crossing (`warm`), so repair normally finishes before typing.
+const HOOK_WATCHDOG_INTERVAL_MS: u32 = 500;
+/// Thread message to the hook thread: run one watchdog tick now.
+const WM_DRIFTPAD_HOOK_PROBE: u32 = WM_APP + 0xD22;
 /// Thread message to the hook thread: `wParam != 0` hides the parked
 /// local cursor while remote, `0` restores it. Handled on the hook
 /// thread so `ShowCursor` display-counter calls stay balanced on one
@@ -305,6 +311,9 @@ pub fn keyboard_diagnostics() -> KeyboardDiagnostics {
         keys_unmapped_at_injection: UNMAPPED_INPUT_DROPS.load(Ordering::Acquire),
         keys_suppressed_local: KEYS_SUPPRESSED_LOCAL.load(Ordering::Acquire),
         mouse_suppressed_local: MOUSE_SUPPRESSED_LOCAL.load(Ordering::Acquire),
+        capture_active: CAPTURE_ACTIVE.load(Ordering::Acquire),
+        hook_installed: KEYBOARD_HOOK.load(Ordering::Acquire) != 0
+            && MOUSE_HOOK.load(Ordering::Acquire) != 0,
     }
 }
 
@@ -893,11 +902,18 @@ fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformErr
         }
 
         let _ = ready_tx.send(Ok(tid));
+        // Probe immediately: hook health is proven (or repair starts)
+        // at install time, not one watchdog interval later.
+        hook_watchdog_tick();
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_DRIFTPAD_CURSOR_VISIBILITY {
                 set_cursor_hidden(msg.wParam != 0);
+                continue;
+            }
+            if msg.message == WM_DRIFTPAD_HOOK_PROBE {
+                hook_watchdog_tick();
                 continue;
             }
             DispatchMessageW(&raw const msg);
@@ -937,6 +953,19 @@ impl Drop for WindowsCaptureBackend {
 
 impl WindowsCaptureBackend {
     /// Asks the hook thread to hide/show the parked local cursor.
+    /// Asks the hook thread to probe the hooks right now.
+    fn post_hook_probe(&self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: Posting a thread message to the hook thread id;
+            // ignored by Windows if that thread has already exited.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_DRIFTPAD_HOOK_PROBE, 0, 0);
+            }
+        }
+    }
+
     fn post_cursor_visibility(&self, hidden: bool) {
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
@@ -990,6 +1019,9 @@ impl InputCaptureBackend for WindowsCaptureBackend {
                 let _ = SetCursorPos(cx, cy);
             }
             self.post_cursor_visibility(true);
+            // Crossing into the remote: verify the keyboard hook is
+            // alive right now, not at the next watchdog tick.
+            self.post_hook_probe();
         } else if !suppress && was_suppressed {
             // The cursor is about to be warped back locally; the next
             // hook move must establish a fresh position instead of
@@ -997,6 +1029,11 @@ impl InputCaptureBackend for WindowsCaptureBackend {
             HAS_HOOK_POS.store(false, Ordering::Release);
             self.post_cursor_visibility(false);
         }
+        Ok(())
+    }
+
+    fn warm(&mut self) -> Result<(), PlatformError> {
+        self.post_hook_probe();
         Ok(())
     }
 

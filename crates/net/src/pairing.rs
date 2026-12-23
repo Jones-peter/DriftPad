@@ -266,6 +266,9 @@ pub async fn pair_as_server_with_prefix(
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
         pairing_gate.consume();
+        // Explicit one-time-code pairing supersedes an earlier
+        // intentional-disconnect tombstone for this peer.
+        pairing_gate.clear_intentional_disconnect(&client_fp.to_hex());
         pairing_gate.record_pairing_success(&rate_key);
         let peer = TrustedPeer::new(client_fp, client_name);
         trust_store.pin_peer(peer.clone());
@@ -348,6 +351,9 @@ pub async fn pair_as_server(
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
         pairing_gate.consume();
+        // Explicit one-time-code pairing supersedes an earlier
+        // intentional-disconnect tombstone for this peer.
+        pairing_gate.clear_intentional_disconnect(&client_fp.to_hex());
         pairing_gate.record_pairing_success(&rate_key);
         let peer = TrustedPeer::new(client_fp, client_name);
         trust_store.pin_peer(peer.clone());

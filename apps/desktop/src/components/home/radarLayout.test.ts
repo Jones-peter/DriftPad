@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { peerIdHexToConnectionNumber } from "../../daemonClient";
-import { buildRadarPeers, isOnlineRadarPeer, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
+import { buildRadarPeers, isOnlineRadarPeer, isRadarReadyPeer, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
 
 const TRUSTED_HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
@@ -174,5 +174,47 @@ describe("isOnlineRadarPeer", () => {
     expect(isOnlineRadarPeer({ ...base, status: "reconnecting" })).toBe(true);
     expect(isOnlineRadarPeer({ ...base, status: "paired-offline" })).toBe(false);
     expect(isOnlineRadarPeer({ ...base, status: "revoked" })).toBe(false);
+  });
+});
+
+describe("isRadarReadyPeer", () => {
+  const ready = {
+    key: "731905442",
+    name: "Studio Laptop",
+    connectionNumber: "731 905 442",
+    connectionDigits: "731905442",
+    status: "online" as const,
+    supportsConsentPairing: true,
+  };
+
+  it("shows online and online-paired systems that can approve pairing", () => {
+    expect(isRadarReadyPeer(ready)).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, status: "online-paired" })).toBe(true);
+    // Unreported Discover mode (old client / mDNS) is not held against it.
+    expect(isRadarReadyPeer({ ...ready, discoverMode: undefined })).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, discoverMode: "get-connected" })).toBe(true);
+  });
+
+  it("keeps offline, busy/connected, revoked and update-required off the radar", () => {
+    expect(isRadarReadyPeer({ ...ready, status: "paired-offline" })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, status: "connected" })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, status: "reconnecting" })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, status: "revoked" })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, supportsConsentPairing: false })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, connectionNumber: "" })).toBe(false);
+  });
+
+  it("keeps a system advertising Connect mode in the side list only", () => {
+    expect(isRadarReadyPeer({ ...ready, discoverMode: "connect" })).toBe(false);
+  });
+
+  it("carries the advertised Discover mode through buildRadarPeers", () => {
+    const peers = buildRadarPeers({
+      discovered: [{ ...discoveredFor("Waiting PC"), discover_mode: "get-connected" }],
+      trusted: [],
+      metrics: [],
+    });
+    expect(peers[0]?.discoverMode).toBe("get-connected");
+    expect(peers[0] && isRadarReadyPeer(peers[0])).toBe(true);
   });
 });

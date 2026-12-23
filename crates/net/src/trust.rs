@@ -33,6 +33,14 @@ pub const SESSION_RESERVATION_TTL_SECS: u64 = 60;
 /// direct attempts from that peer are refused without prompting for
 /// this long, so an auto-reconnect loop cannot prompt-spam the host.
 pub const SESSION_PROMPT_COOLDOWN_SECS: u64 = 60;
+/// How long an intentional disconnect suppresses *direct* pinned
+/// session prompts from that peer. The user ended the session on
+/// purpose, so the peer's auto-reconnect supervisor must not pop an
+/// approval prompt here. This never blocks a fresh user-initiated
+/// connection: that flow starts with a pairing/consent request,
+/// which still prompts every time and clears the tombstone on
+/// accept (see `PairingGate::grant_session`).
+pub const INTENTIONAL_DISCONNECT_TOMBSTONE_SECS: u64 = 600;
 
 /// Metadata for a paired and pinned remote Driftpad peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +350,11 @@ struct PairingGateInner {
     active_session: Option<ActiveSession>,
     /// Direct-session prompt cooldowns by peer fingerprint hex.
     session_prompt_cooldowns: BTreeMap<String, Instant>,
+    /// Intentional-disconnect tombstones by peer id hex (first 32
+    /// chars of the fingerprint hex, so both the hub — which knows
+    /// peer ids — and the transport — which knows fingerprints —
+    /// address the same entry).
+    intentional_disconnects: BTreeMap<String, Instant>,
 }
 
 /// Thread-safe pairing gate: host-consent prompts plus an optional
@@ -370,6 +383,7 @@ impl Default for PairingGate {
                 session_grants: BTreeMap::new(),
                 active_session: None,
                 session_prompt_cooldowns: BTreeMap::new(),
+                intentional_disconnects: BTreeMap::new(),
             })),
         }
     }
@@ -560,6 +574,9 @@ impl PairingGate {
         inner
             .session_prompt_cooldowns
             .retain(|_, expiry| *expiry > now);
+        inner
+            .intentional_disconnects
+            .retain(|_, expiry| *expiry > now);
         if inner
             .active_session
             .as_ref()
@@ -584,6 +601,11 @@ impl PairingGate {
     fn grant_session_for(&self, fingerprint_hex: &str, ttl: Duration) {
         if let Ok(mut guard) = self.inner.lock() {
             Self::prune_session_state(&mut guard);
+            // A fresh approval supersedes an earlier intentional
+            // disconnect: the user just said yes to this connection.
+            guard
+                .intentional_disconnects
+                .remove(&Self::peer_id_hex_of(fingerprint_hex));
             guard
                 .session_grants
                 .insert(fingerprint_hex.to_owned(), Instant::now() + ttl);
@@ -758,6 +780,60 @@ impl PairingGate {
                 fingerprint_hex.to_owned(),
                 Instant::now() + Duration::from_secs(SESSION_PROMPT_COOLDOWN_SECS),
             );
+        }
+    }
+
+    /// Records that the user intentionally disconnected `peer_id_hex`
+    /// (or that peer sent a `Goodbye`): direct pinned-session attempts
+    /// from it are refused without prompting for
+    /// [`INTENTIONAL_DISCONNECT_TOMBSTONE_SECS`], so an auto-reconnect
+    /// supervisor on the other side cannot pop an approval prompt for
+    /// a session the user just ended. Also drops any unconsumed
+    /// session grant for the peer, so a grant issued before the
+    /// disconnect cannot resurrect the session. A fresh pairing /
+    /// consent request is unaffected and clears this on accept.
+    pub fn record_intentional_disconnect(&self, peer_id_hex: &str) {
+        self.record_intentional_disconnect_for(
+            peer_id_hex,
+            Duration::from_secs(INTENTIONAL_DISCONNECT_TOMBSTONE_SECS),
+        );
+    }
+
+    fn record_intentional_disconnect_for(&self, peer_id_hex: &str, ttl: Duration) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::prune_session_state(&mut guard);
+            let peer_id_hex = Self::peer_id_hex_of(peer_id_hex);
+            guard
+                .session_grants
+                .retain(|fp, _| Self::peer_id_hex_of(fp) != peer_id_hex);
+            guard
+                .intentional_disconnects
+                .insert(peer_id_hex, Instant::now() + ttl);
+        }
+    }
+
+    /// Whether `fingerprint_hex` (or peer id hex) is under an
+    /// intentional-disconnect tombstone: refuse its direct pinned
+    /// session without prompting.
+    #[must_use]
+    pub fn intentional_disconnect_active(&self, fingerprint_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        Self::prune_session_state(&mut guard);
+        guard
+            .intentional_disconnects
+            .contains_key(&Self::peer_id_hex_of(fingerprint_hex))
+    }
+
+    /// Clears the intentional-disconnect tombstone for a peer (fresh
+    /// explicit pairing/approval, or this machine initiating a new
+    /// outbound session to it).
+    pub fn clear_intentional_disconnect(&self, peer_id_hex: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .intentional_disconnects
+                .remove(&Self::peer_id_hex_of(peer_id_hex));
         }
     }
 
@@ -988,6 +1064,31 @@ mod pairing_gate_tests {
         gate.record_session_prompt_declined(&fp);
         assert!(gate.session_prompt_cooldown_active(&fp));
         assert!(!gate.session_prompt_cooldown_active(&"b".repeat(64)));
+    }
+
+    #[test]
+    fn intentional_disconnect_tombstone_blocks_direct_but_not_fresh_approval() {
+        let gate = PairingGate::new();
+        let fp = "a".repeat(64);
+        let peer_id = "a".repeat(32);
+        assert!(!gate.intentional_disconnect_active(&fp));
+        // A grant issued before the disconnect must not resurrect it.
+        gate.grant_session(&fp);
+        gate.record_intentional_disconnect(&peer_id);
+        assert!(gate.intentional_disconnect_active(&fp));
+        assert!(gate.intentional_disconnect_active(&peer_id));
+        assert!(!gate.consume_session_grant(&fp), "grant dropped");
+        assert!(!gate.intentional_disconnect_active(&"b".repeat(64)));
+        // Fresh explicit approval (pairing accept -> grant) clears it:
+        // approval every time still applies to the new connection.
+        gate.grant_session(&fp);
+        assert!(!gate.intentional_disconnect_active(&fp));
+        assert!(gate.consume_session_grant(&fp));
+        // Tombstones expire so a much later direct attempt prompts
+        // (and can be declined into cooldown) instead of wedging.
+        gate.record_intentional_disconnect_for(&peer_id, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!gate.intentional_disconnect_active(&fp));
     }
 
     #[test]

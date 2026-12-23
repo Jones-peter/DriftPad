@@ -29,6 +29,102 @@ pub const LAN_BEACON_UDP_PORT: u16 = 24801;
 /// number as a password; those are rejected by new hosts and must upgrade.
 pub const CAP_PAIR_CONSENT_V1: &str = "pair-consent-v1";
 
+/// UDP beacon interval. Presence expiry below is a small multiple
+/// of this, so a closed/crashed app leaves the radar in seconds
+/// instead of lingering forever (the peer map previously never
+/// expired entries at all).
+pub const LAN_BEACON_INTERVAL_MS: u64 = 1_200;
+/// A peer last heard via the UDP beacon is offline after this long
+/// without a beacon (~5 missed beacons: tolerant of packet loss,
+/// fast enough that closing the app clears the radar promptly).
+pub const BEACON_PEER_EXPIRY: Duration = Duration::from_secs(6);
+/// A peer only ever heard via mDNS (beacon blocked) is offline
+/// after this long without a re-resolve. Longer than the beacon
+/// expiry because mDNS re-announcements are infrequent; a graceful
+/// close still removes the peer immediately via the mDNS goodbye
+/// (`ServiceRemoved`).
+pub const MDNS_PEER_EXPIRY: Duration = Duration::from_secs(15);
+
+/// Which discovery engine last sighted a peer (drives its expiry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SightingSource {
+    Beacon,
+    Mdns,
+}
+
+impl SightingSource {
+    const fn expiry(self) -> Duration {
+        match self {
+            Self::Beacon => BEACON_PEER_EXPIRY,
+            Self::Mdns => MDNS_PEER_EXPIRY,
+        }
+    }
+}
+
+/// Last-sighting bookkeeping parallel to the peer map (kept separate
+/// so the shared peer map type the desktop clones stays unchanged).
+type Sightings = Arc<RwLock<BTreeMap<String, (Instant, SightingSource)>>>;
+
+/// Records a sighting and upserts the peer. A beacon sighting always
+/// wins (it carries live mode/busy); an mDNS sighting does not
+/// overwrite a peer with a fresh beacon sighting, so its mode/busy
+/// and fast expiry are preserved.
+fn record_sighting(
+    peers: &RwLock<BTreeMap<String, DiscoveredLanPeer>>,
+    sightings: &RwLock<BTreeMap<String, (Instant, SightingSource)>>,
+    peer: DiscoveredLanPeer,
+    source: SightingSource,
+    now: Instant,
+) {
+    let cid = peer.connection_digits.clone();
+    if source == SightingSource::Mdns
+        && let Ok(guard) = sightings.read()
+        && let Some((seen_at, SightingSource::Beacon)) = guard.get(&cid)
+        && now.duration_since(*seen_at) < BEACON_PEER_EXPIRY
+    {
+        return;
+    }
+    if let Ok(mut guard) = sightings.write() {
+        guard.insert(cid.clone(), (now, source));
+    }
+    if let Ok(mut guard) = peers.write() {
+        guard.insert(cid, peer);
+    }
+}
+
+/// Removes peers whose last sighting is older than their source's
+/// expiry. Returns how many were pruned. Called from the beacon
+/// thread loop (~every 100 ms) so the shared map the UI clones is
+/// always presence-accurate, and from the read APIs as a belt.
+fn prune_expired_peers(
+    peers: &RwLock<BTreeMap<String, DiscoveredLanPeer>>,
+    sightings: &RwLock<BTreeMap<String, (Instant, SightingSource)>>,
+    now: Instant,
+) -> usize {
+    let expired: Vec<String> = match sightings.read() {
+        Ok(guard) => guard
+            .iter()
+            .filter(|(_, (seen_at, source))| now.duration_since(*seen_at) >= source.expiry())
+            .map(|(cid, _)| cid.clone())
+            .collect(),
+        Err(_) => return 0,
+    };
+    if expired.is_empty() {
+        return 0;
+    }
+    if let Ok(mut guard) = sightings.write() {
+        for cid in &expired {
+            guard.remove(cid);
+        }
+    }
+    if let Ok(mut guard) = peers.write() {
+        for cid in &expired {
+            guard.remove(cid);
+        }
+    }
+    expired.len()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct LanBeaconPacket {
     ver: u16,
@@ -43,11 +139,23 @@ struct LanBeaconPacket {
     /// clients. Advisory display info only — never a trust signal.
     #[serde(default)]
     mode: String,
+    /// `true` while this computer is in a one-to-one session with
+    /// someone else, so the radar can show it as busy instead of
+    /// letting a connect attempt bounce off the busy rejection.
+    /// Advisory display info only; absent on old clients.
+    #[serde(default)]
+    busy: bool,
 }
 
 /// Builds the UDP beacon payload. Pure and secret-free by construction:
 /// identifier, name, version, capabilities, port — nothing else.
-fn beacon_payload(connection_digits: &str, display_name: &str, port: u16, mode: &str) -> Vec<u8> {
+fn beacon_payload(
+    connection_digits: &str,
+    display_name: &str,
+    port: u16,
+    mode: &str,
+    busy: bool,
+) -> Vec<u8> {
     serde_json::to_vec(&LanBeaconPacket {
         ver: PROTOCOL_VERSION,
         cid: connection_digits.to_owned(),
@@ -55,6 +163,7 @@ fn beacon_payload(connection_digits: &str, display_name: &str, port: u16, mode: 
         port,
         caps: CAP_PAIR_CONSENT_V1.to_owned(),
         mode: mode.to_owned(),
+        busy,
     })
     .unwrap_or_default()
 }
@@ -108,6 +217,11 @@ pub struct DiscoveredLanPeer {
     /// changes). Advisory only.
     #[serde(default)]
     pub discover_mode: Option<String>,
+    /// Advertised busy state from the UDP beacon: `true` while the
+    /// peer is in a one-to-one session with another computer.
+    /// Advisory only — the transport busy-rejection is authoritative.
+    #[serde(default)]
+    pub busy: bool,
 }
 
 /// Detects the machine's primary local LAN IPv4 address using the OS routing table
@@ -141,7 +255,11 @@ pub struct LanDiscovery {
     daemon: Option<ServiceDaemon>,
     service_fullname: Option<String>,
     peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
+    sightings: Sightings,
     beacon_stop: Arc<AtomicBool>,
+    /// Live busy state advertised in the UDP beacon; the owner
+    /// updates it as sessions come and go (`set_busy`).
+    busy: Arc<AtomicBool>,
     /// Live Discover mode advertised in the UDP beacon; shared with
     /// the owner (daemon IPC state) so UI mode changes propagate.
     discover_mode: Arc<RwLock<String>>,
@@ -200,13 +318,17 @@ impl LanDiscovery {
         discover_mode: Arc<RwLock<String>>,
     ) -> Result<Self, NetError> {
         let peers = Arc::new(RwLock::new(BTreeMap::new()));
+        let sightings: Sightings = Arc::new(RwLock::new(BTreeMap::new()));
         let beacon_stop = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
         if !enabled {
             return Ok(Self {
                 daemon: None,
                 service_fullname: None,
                 peers,
+                sightings,
                 beacon_stop,
+                busy,
                 discover_mode,
             });
         }
@@ -221,11 +343,13 @@ impl LanDiscovery {
         if digits.len() == 9 {
             start_udp_lan_beacon(
                 Arc::clone(&peers),
+                Arc::clone(&sightings),
                 Arc::clone(&beacon_stop),
                 digits.clone(),
                 instance_name.to_owned(),
                 port,
                 Arc::clone(&discover_mode),
+                Arc::clone(&busy),
             );
         }
 
@@ -270,9 +394,30 @@ impl LanDiscovery {
 
         if let Ok(receiver) = daemon.browse(MDNS_SERVICE_TYPE) {
             let peers_bg = Arc::clone(&peers);
+            let sightings_bg = Arc::clone(&sightings);
             let local_digits = digits;
             std::thread::spawn(move || {
                 while let Ok(event) = receiver.recv() {
+                    // Graceful app close sends an mDNS goodbye:
+                    // drop the peer from the radar immediately
+                    // instead of waiting for expiry.
+                    if let ServiceEvent::ServiceRemoved(_, fullname) = &event {
+                        if let Some(cid) = fullname
+                            .split('.')
+                            .next()
+                            .and_then(|label| label.strip_prefix("driftpad-"))
+                            && cid.len() == 9
+                            && cid.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            if let Ok(mut guard) = peers_bg.write() {
+                                guard.remove(cid);
+                            }
+                            if let Ok(mut guard) = sightings_bg.write() {
+                                guard.remove(cid);
+                            }
+                        }
+                        continue;
+                    }
                     if let ServiceEvent::ServiceResolved(resolved) = event {
                         let cid = resolved
                             .get_property_val_str("cid")
@@ -305,10 +450,15 @@ impl LanDiscovery {
                                     resolved.get_property_val_str("caps").unwrap_or_default(),
                                 ),
                                 discover_mode: None,
+                                busy: false,
                             };
-                            if let Ok(mut guard) = peers_bg.write() {
-                                guard.insert(cid, peer);
-                            }
+                            record_sighting(
+                                &peers_bg,
+                                &sightings_bg,
+                                peer,
+                                SightingSource::Mdns,
+                                Instant::now(),
+                            );
                         }
                     }
                 }
@@ -319,7 +469,9 @@ impl LanDiscovery {
             daemon: Some(daemon),
             service_fullname: Some(fullname),
             peers,
+            sightings,
             beacon_stop,
+            busy,
             discover_mode,
         })
     }
@@ -332,6 +484,20 @@ impl LanDiscovery {
         {
             *guard = mode.to_owned();
         }
+    }
+
+    /// Updates the busy state advertised in the UDP beacon (this
+    /// computer is in a one-to-one session). Propagates within one
+    /// beacon interval. Advisory only.
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Release);
+    }
+
+    /// Shared busy flag the owner can update from another task
+    /// (e.g. a 1 s session-state sync) without owning discovery.
+    #[must_use]
+    pub fn busy_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.busy)
     }
 
     /// Returns `true` if LAN discovery is actively advertising.
@@ -349,6 +515,7 @@ impl LanDiscovery {
     /// Lists all currently discovered Driftpad computers on the local network.
     #[must_use]
     pub fn discovered_peers(&self) -> Vec<DiscoveredLanPeer> {
+        prune_expired_peers(&self.peers, &self.sightings, Instant::now());
         self.peers
             .read()
             .map(|g| g.values().cloned().collect())
@@ -358,6 +525,7 @@ impl LanDiscovery {
     /// Resolves a 9-digit Connection Number to its discovered LAN `ip:port` address.
     #[must_use]
     pub fn resolve_connection_number(&self, number: &str) -> Option<DiscoveredLanPeer> {
+        prune_expired_peers(&self.peers, &self.sightings, Instant::now());
         let digits: String = number.chars().filter(char::is_ascii_digit).collect();
         self.peers.read().ok()?.get(&digits).cloned()
     }
@@ -373,13 +541,16 @@ impl Drop for LanDiscovery {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_udp_lan_beacon(
     peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
+    sightings: Sightings,
     stop: Arc<AtomicBool>,
     local_digits: String,
     display_name: String,
     quic_port: u16,
     discover_mode: Arc<RwLock<String>>,
+    busy: Arc<AtomicBool>,
 ) {
     // ONE broadcast target only. Sending to both global and subnet broadcast
     // doubled every packet and, coupled with receive-driven timing below,
@@ -408,6 +579,10 @@ fn start_udp_lan_beacon(
         // accelerates itself into a storm (both machines, mutually).
         let mut next_send = Instant::now();
         while !stop.load(Ordering::Acquire) {
+            // Presence: peers that stopped beaconing (app closed /
+            // crashed / left the LAN) leave the radar within
+            // BEACON_PEER_EXPIRY instead of lingering forever.
+            prune_expired_peers(&peers, &sightings, Instant::now());
             if Instant::now() >= next_send {
                 // Rebuild per send so a UI mode change is advertised
                 // within one beacon interval.
@@ -415,11 +590,17 @@ fn start_udp_lan_beacon(
                     .read()
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "connect".to_owned());
-                let payload = beacon_payload(&local_digits, &display_name, quic_port, &mode);
+                let payload = beacon_payload(
+                    &local_digits,
+                    &display_name,
+                    quic_port,
+                    &mode,
+                    busy.load(Ordering::Acquire),
+                );
                 if !payload.is_empty() {
                     let _ = sock.send_to(&payload, target);
                 }
-                next_send = Instant::now() + Duration::from_millis(1_200);
+                next_send = Instant::now() + Duration::from_millis(LAN_BEACON_INTERVAL_MS);
             }
 
             if let Ok((n, src)) = sock.recv_from(&mut buf)
@@ -437,10 +618,15 @@ fn start_udp_lan_beacon(
                         lan_address: format!("{v4}:{}", pkt.port),
                         supports_consent_pairing: supports_consent(&pkt.caps),
                         discover_mode: parse_discover_mode(&pkt.mode),
+                        busy: pkt.busy,
                     };
-                    if let Ok(mut guard) = peers.write() {
-                        guard.insert(cid, peer);
-                    }
+                    record_sighting(
+                        &peers,
+                        &sightings,
+                        peer,
+                        SightingSource::Beacon,
+                        Instant::now(),
+                    );
                 }
             }
         }
@@ -453,14 +639,15 @@ mod tests {
 
     #[test]
     fn beacon_payload_contains_no_secret_material() {
-        let payload = beacon_payload("482194703", "Desk-PC", 24800, "get-connected");
+        let payload = beacon_payload("482194703", "Desk-PC", 24800, "get-connected", true);
         let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         let obj = value.as_object().unwrap();
         // Exact key set: identifier/name/version/caps/port, nothing secret.
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["caps", "cid", "mode", "name", "port", "ver"]);
+        assert_eq!(keys, ["busy", "caps", "cid", "mode", "name", "port", "ver"]);
         assert_eq!(obj["mode"], "get-connected");
+        assert_eq!(obj["busy"], true);
         for forbidden in ["code", "password", "secret", "token", "key", "pairing_code"] {
             assert!(
                 !obj.contains_key(forbidden),
@@ -469,6 +656,76 @@ mod tests {
         }
         assert_eq!(obj["cid"], "482194703", "9-digit number is identifier only");
         assert!(supports_consent(obj["caps"].as_str().unwrap()));
+    }
+
+    fn peer(cid: &str, busy: bool) -> DiscoveredLanPeer {
+        DiscoveredLanPeer {
+            connection_number: format_9_digits(cid),
+            connection_digits: cid.to_owned(),
+            display_name: "Peer".to_owned(),
+            lan_address: "192.168.1.2:24800".to_owned(),
+            supports_consent_pairing: true,
+            discover_mode: Some("connect".to_owned()),
+            busy,
+        }
+    }
+
+    #[test]
+    fn stale_beacon_peer_expires_from_radar() {
+        let peers = RwLock::new(BTreeMap::new());
+        let sightings: Sightings = Arc::new(RwLock::new(BTreeMap::new()));
+        let t0 = Instant::now();
+        record_sighting(
+            &peers,
+            &sightings,
+            peer("482194703", false),
+            SightingSource::Beacon,
+            t0,
+        );
+        // Still present just before expiry, gone at/after it: an
+        // app that closed or crashed stops beaconing and must not
+        // linger on the radar.
+        assert_eq!(
+            prune_expired_peers(
+                &peers,
+                &sightings,
+                t0 + BEACON_PEER_EXPIRY - Duration::from_millis(1)
+            ),
+            0
+        );
+        assert_eq!(peers.read().unwrap().len(), 1);
+        assert_eq!(
+            prune_expired_peers(&peers, &sightings, t0 + BEACON_PEER_EXPIRY),
+            1
+        );
+        assert!(peers.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mdns_sighting_does_not_clobber_fresh_beacon_mode_or_busy() {
+        let peers = RwLock::new(BTreeMap::new());
+        let sightings: Sightings = Arc::new(RwLock::new(BTreeMap::new()));
+        let t0 = Instant::now();
+        record_sighting(
+            &peers,
+            &sightings,
+            peer("482194703", true),
+            SightingSource::Beacon,
+            t0,
+        );
+        let mut mdns_peer = peer("482194703", false);
+        mdns_peer.discover_mode = None;
+        record_sighting(
+            &peers,
+            &sightings,
+            mdns_peer,
+            SightingSource::Mdns,
+            t0 + Duration::from_secs(1),
+        );
+        let guard = peers.read().unwrap();
+        let kept = guard.get("482194703").unwrap();
+        assert!(kept.busy, "beacon busy state preserved");
+        assert_eq!(kept.discover_mode.as_deref(), Some("connect"));
     }
 
     #[test]

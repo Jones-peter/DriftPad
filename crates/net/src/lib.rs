@@ -19,14 +19,15 @@ pub use pairing::{
 };
 pub use rate_limit::PairingRateLimiter;
 pub use transport::{
-    IncomingQuicEvent, LatencySummary, PeerConnection, PeerDataChannel, PeerDataEvent,
+    IncomingQuicEvent, LatencySummary, LinkEndKind, PeerConnection, PeerDataChannel, PeerDataEvent,
     PeerHotEvent, PeerInboundEvent, PendingIncoming, QuicBiStream, QuicEndpoint,
-    SHARE_STREAM_PREFACE, benchmark_loopback_quic,
+    RECONNECT_WINDOW_SECS, ReconnectDecision, SHARE_STREAM_PREFACE, benchmark_loopback_quic,
+    reconnect_decision,
 };
 pub use trust::{
-    DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, PendingPairingRequest,
-    SESSION_GRANT_TTL_SECS, SESSION_PROMPT_COOLDOWN_SECS, SESSION_RESERVATION_TTL_SECS, TrustStore,
-    TrustedPeer, generate_pairing_code,
+    DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, INTENTIONAL_DISCONNECT_TOMBSTONE_SECS,
+    PairingGate, PendingPairingRequest, SESSION_GRANT_TTL_SECS, SESSION_PROMPT_COOLDOWN_SECS,
+    SESSION_RESERVATION_TTL_SECS, TrustStore, TrustedPeer, generate_pairing_code,
 };
 
 /// Default link heartbeat and pairing timing constraints.

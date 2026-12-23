@@ -2995,3 +2995,45 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
 .dp-icon-tile--teal { background: #e0f2f1; color: #0d7a6f; }
 .dp-monitor { background: linear-gradient(180deg, #ffffff, var(--dp-bg-soft)); }
 .dp-radar-rings ellipse { stroke: rgba(61, 70, 87, 0.22); }
+
+/* ---- round-5 radar: ready-only tappable tiles + gentle pulse ---- */
+.dp-radar-pulses {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.dp-radar-pulse {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 320px;
+  height: 252px;
+  border: 1px solid rgba(0, 102, 255, 0.3);
+  border-radius: 50%;
+  background: rgba(0, 102, 255, 0.025);
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.42);
+  animation: dp-radar-pulse 4.8s ease-out infinite;
+}
+.dp-radar-pulse--2 { animation-delay: 1.6s; }
+.dp-radar-pulse--3 { animation-delay: 3.2s; }
+@keyframes dp-radar-pulse {
+  0% { opacity: 0.5; transform: translate(-50%, -50%) scale(0.42); }
+  65% { opacity: 0.14; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.85); }
+}
+button.dp-radar-tile:hover:not(:disabled) {
+  transform: translate(-50%, calc(-50% - 2px));
+  border-color: rgba(0, 102, 255, 0.4);
+  box-shadow: 0 3px 10px rgba(16, 35, 72, 0.1);
+}
+button.dp-radar-tile:focus-visible {
+  outline: 2px solid var(--dp-accent);
+  outline-offset: 2px;
+}
+.dp-confirm-modal { width: min(360px, 100%); }
+@media (prefers-reduced-motion: reduce) {
+  .dp-radar-pulse { animation: none; opacity: 0; }
+  .dp-modal-backdrop, .dp-modal { animation: none; }
+}

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::{
     CrossingCandidate, CrossingResolution, DeskRect, EdgeHitDecision, InputCounters, KeyRoute,
@@ -22,8 +22,8 @@ use driftpad_core::{
 };
 use driftpad_daemon::{AppSettings, DaemonIpcState, LogLevel, log_line};
 use driftpad_net::{
-    DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerDataEvent, PeerHotEvent,
-    QuicEndpoint, TrustStore,
+    DeviceIdentity, DiscoveredLanPeer, LinkEndKind, PairingGate, PeerConnection, PeerDataEvent,
+    PeerHotEvent, QuicEndpoint, ReconnectDecision, TrustStore, reconnect_decision,
 };
 use driftpad_platform::{
     ClipboardBackend, EnterDecision, EnterTracker, InputCaptureBackend, MotionCoalescer,
@@ -33,8 +33,8 @@ use driftpad_platform::{
     native_monitor_backend, register_input_wake,
 };
 use driftpad_protocol::{
-    ClipboardPayload, ControlFrame, FastControlMsg, MonitorId, MonitorSpec, MotionDatagram,
-    ProtocolVersion, ScreenEdge,
+    ClipboardPayload, ControlFrame, FastControlMsg, GoodbyeReason, MonitorId, MonitorSpec,
+    MotionDatagram, ProtocolVersion, ScreenEdge,
 };
 use driftpad_transfer::{
     TransferPacer, TransferPolicy, TransferPolicyDirection, plan_outgoing_path,
@@ -117,6 +117,11 @@ pub(crate) struct LivePeerMetric {
     pub mouse_suppressed_local: u64,
     /// Mapped keys dropped because the capture ring was full.
     pub keys_dropped_ring_full: u64,
+    /// Capture backend started (hooks pre-installed at app start).
+    pub capture_active: bool,
+    /// Both low-level hooks currently installed; `capture_active`
+    /// without this means the watchdog is mid-repair.
+    pub hook_installed: bool,
 }
 
 /// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
@@ -129,7 +134,14 @@ enum PeerOutbound {
     Control(FastControlMsg),
     Clipboard(ClipboardPayload),
     SendFiles(Vec<PathBuf>),
-    Shutdown,
+    /// Stop this peer's supervisor. `Some(reason)` = intentional
+    /// end: send `ReleaseAll` + `Goodbye{reason}` and close with the
+    /// matching code so the peer clears session intent and never
+    /// auto-reconnects/prompts. `None` = silently superseded by a
+    /// newer session to the same peer (say nothing on the old link).
+    Shutdown {
+        reason: Option<GoodbyeReason>,
+    },
 }
 
 /// Latest-only motion slot for one peer: publishing replaces any unsent
@@ -267,7 +279,12 @@ struct ConnectedPeerEntry {
 /// One inbound session: a peer controlling this machine.
 #[derive(Debug)]
 struct InboundClientEntry {
-    stop_tx: mpsc::UnboundedSender<()>,
+    /// `Some(reason)` = intentional end (send Goodbye); `None` =
+    /// silently superseded by a newer inbound session.
+    stop_tx: mpsc::UnboundedSender<Option<GoodbyeReason>>,
+    /// Registration generation: a superseded session ending late
+    /// must not unregister (or free the slot of) its replacement.
+    generation: u64,
     /// Controlling peer's display name, filled in from its `Hello`.
     display_name: String,
 }
@@ -361,6 +378,7 @@ pub(crate) struct ServerHub {
     /// peer, so inbound attempts are busy-rejected at the transport
     /// while an outbound session is active (and vice versa).
     pairing_gate: Arc<RwLock<Option<PairingGate>>>,
+    inbound_generation: Arc<AtomicU64>,
 }
 
 impl ServerHub {
@@ -381,6 +399,7 @@ impl ServerHub {
             pacer: Arc::new(TransferPacer::new()),
             shares: Arc::new(ShareHub::new()),
             pairing_gate: Arc::new(RwLock::new(None)),
+            inbound_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -393,7 +412,8 @@ impl ServerHub {
     }
 
     fn gate_claim_outbound(&self, peer_id_hex: &str) -> bool {
-        self.pairing_gate
+        let claimed = self
+            .pairing_gate
             .read()
             .ok()
             .and_then(|guard| {
@@ -401,7 +421,18 @@ impl ServerHub {
                     .as_ref()
                     .map(|gate| gate.claim_outbound_session(peer_id_hex))
             })
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if claimed {
+            // This machine explicitly initiated a fresh session:
+            // any earlier intentional-disconnect tombstone for the
+            // peer no longer applies.
+            if let Ok(guard) = self.pairing_gate.read()
+                && let Some(gate) = guard.as_ref()
+            {
+                gate.clear_intentional_disconnect(peer_id_hex);
+            }
+        }
+        claimed
     }
 
     fn gate_clear_session(&self, peer_id_hex: &str) {
@@ -410,6 +441,39 @@ impl ServerHub {
         {
             gate.clear_session(peer_id_hex);
         }
+    }
+
+    /// Records an intentional-disconnect tombstone in the pairing
+    /// gate so direct pinned attempts from this peer are refused
+    /// without a prompt (fresh pairing requests still prompt).
+    fn gate_record_intentional_disconnect(&self, peer_id_hex: &str) {
+        if let Ok(guard) = self.pairing_gate.read()
+            && let Some(gate) = guard.as_ref()
+        {
+            gate.record_intentional_disconnect(peer_id_hex);
+        }
+    }
+
+    /// Pre-installs the OS input capture hooks at app start (and
+    /// probes them) so the keyboard is ready the moment a session
+    /// connects and the cursor crosses, instead of hook install /
+    /// watchdog repair starting only after the first attach.
+    /// Idempotent; also called on every attach.
+    pub(crate) fn warm_capture(&self, state: DaemonIpcState) {
+        self.ensure_capture_loop(state);
+        let kb = native_keyboard_diagnostics();
+        log_line(
+            LogLevel::Info,
+            "session",
+            &format!(
+                "input capture warm: capture_active={} hook_installed={} hook_probes sent={} seen={} reinstalls={}",
+                kb.capture_active,
+                kb.hook_installed,
+                kb.hook_probes_sent,
+                kb.hook_probes_seen,
+                kb.hook_reinstalls
+            ),
+        );
     }
 
     /// Peer id hex of the currently connected session (either
@@ -500,6 +564,8 @@ impl ServerHub {
                             keys_suppressed_local: kb.keys_suppressed_local,
                             mouse_suppressed_local: kb.mouse_suppressed_local,
                             keys_dropped_ring_full: kb.keys_dropped_ring_full,
+                            capture_active: kb.capture_active,
+                            hook_installed: kb.hook_installed,
                         }
                     })
                     .collect()
@@ -533,6 +599,8 @@ impl ServerHub {
                     keys_suppressed_local: kb.keys_suppressed_local,
                     mouse_suppressed_local: kb.mouse_suppressed_local,
                     keys_dropped_ring_full: kb.keys_dropped_ring_full,
+                    capture_active: kb.capture_active,
+                    hook_installed: kb.hook_installed,
                 });
             }
         }
@@ -541,20 +609,27 @@ impl ServerHub {
 
     /// Registers a shutdown handle for an inbound client session so Revoke/Delete on the client
     /// machine immediately severs the active QUIC link and releases all injected input.
-    pub(crate) fn register_inbound_client(&self, peer_id_hex: &str) -> mpsc::UnboundedReceiver<()> {
+    pub(crate) fn register_inbound_client(
+        &self,
+        peer_id_hex: &str,
+    ) -> (mpsc::UnboundedReceiver<Option<GoodbyeReason>>, u64) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let generation = self.inbound_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.inbound_clients.write()
             && let Some(old) = guard.insert(
                 peer_id_hex.to_owned(),
                 InboundClientEntry {
                     stop_tx: tx,
+                    generation,
                     display_name: String::new(),
                 },
             )
         {
-            let _ = old.stop_tx.send(());
+            // Superseded by this newer session: stop silently, no
+            // Goodbye on the old link (the session continues).
+            let _ = old.stop_tx.send(None);
         }
-        rx
+        (rx, generation)
     }
 
     /// Records the controlling peer's display name (from its `Hello`) so
@@ -567,33 +642,81 @@ impl ServerHub {
         }
     }
 
-    /// Removes a finished inbound client session handle.
-    pub(crate) fn unregister_inbound_client(&self, peer_id_hex: &str) {
-        if let Ok(mut guard) = self.inbound_clients.write() {
-            guard.remove(peer_id_hex);
+    /// Removes a finished inbound client session handle, but only
+    /// if it is still the registered generation: a superseded
+    /// session ending late must not unregister its replacement or
+    /// free the replacement's one-to-one slot.
+    pub(crate) fn unregister_inbound_client(&self, peer_id_hex: &str, generation: u64) {
+        let removed = if let Ok(mut guard) = self.inbound_clients.write() {
+            if guard
+                .get(peer_id_hex)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                guard.remove(peer_id_hex);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            // Free the one-to-one slot: the next connection may prompt.
+            self.gate_clear_session(peer_id_hex);
         }
-        // Free the one-to-one slot: the next connection may prompt.
-        self.gate_clear_session(peer_id_hex);
     }
 
-    /// Permanently disconnects a peer (whether outbound Server->Client OR inbound Client<-Server)
-    /// and stops its auto-reconnect supervisor immediately.
+    /// Intentionally disconnects a peer (whether outbound
+    /// Server->Client OR inbound Client<-Server): stops its
+    /// auto-reconnect supervisor, sends `Goodbye` so the peer
+    /// clears session intent instead of auto-reconnecting /
+    /// prompting, and tombstones direct attempts from it here.
+    /// Pairing/trust is kept; a later explicit Connect prompts for
+    /// approval as usual.
     pub(crate) fn disconnect_peer(&self, peer_id_hex: &str) {
+        self.disconnect_peer_with_reason(peer_id_hex, GoodbyeReason::IntentionalDisconnect);
+    }
+
+    fn disconnect_peer_with_reason(&self, peer_id_hex: &str, reason: GoodbyeReason) {
         self.force_return_local();
         // Its shares (and any relayed through it) disappear immediately.
         self.shares.clear_peer(peer_id_hex);
+        self.gate_record_intentional_disconnect(peer_id_hex);
         if let Ok(mut guard) = self.peers.write()
             && let Some(removed) = guard.remove(peer_id_hex)
         {
             removed.stop_reconnect.store(true, Ordering::Release);
-            let _ = removed.tx.send(PeerOutbound::Shutdown);
+            let _ = removed.tx.send(PeerOutbound::Shutdown {
+                reason: Some(reason),
+            });
         }
         if let Ok(mut guard) = self.inbound_clients.write()
             && let Some(entry) = guard.remove(peer_id_hex)
         {
-            let _ = entry.stop_tx.send(());
+            let _ = entry.stop_tx.send(Some(reason));
         }
         self.gate_clear_session(peer_id_hex);
+    }
+
+    /// Ends every session intentionally (app shutdown): each peer
+    /// gets `Goodbye{reason}` so it goes offline cleanly instead of
+    /// auto-reconnecting / prompting when this app reopens.
+    pub(crate) fn disconnect_all_peers(&self, reason: GoodbyeReason) {
+        let mut peer_ids: Vec<String> = self
+            .peers
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(guard) = self.inbound_clients.read() {
+            for peer_id in guard.keys() {
+                if !peer_ids.contains(peer_id) {
+                    peer_ids.push(peer_id.clone());
+                }
+            }
+        }
+        for peer_id in peer_ids {
+            self.disconnect_peer_with_reason(&peer_id, reason);
+        }
     }
 
     /// Broadcasts `Identify` to Screen 1 (desktop overlay) and every connected remote screen (`2`, `3`, `4`...).
@@ -698,6 +821,17 @@ impl ServerHub {
 
         tauri::async_runtime::spawn(async move {
             let Ok(mut capture) = native_input_capture() else {
+                // Restore the edge-hit receiver and clear the started
+                // flag so the next warm/attach retries hook install
+                // instead of wedging capture off for the process.
+                log_line(
+                    LogLevel::Warn,
+                    "session",
+                    "input capture failed to start; will retry on next connect",
+                );
+                if let Ok(mut guard) = hub.edge_hit_rx.lock() {
+                    *guard = Some(edge_rx);
+                }
                 hub.capture_started.store(false, Ordering::Release);
                 return;
             };
@@ -740,8 +874,35 @@ impl ServerHub {
             // Held-modifier mask (HID 0xE0..=0xE7 bits) for EnterScreen.
             let mut held_modifiers_mask: u8 = 0;
             let counters = state.input_counters();
+            let mut had_connected_peer = false;
 
             loop {
+                // Keyboard warm-up on connect: probe the hooks the
+                // moment a peer link comes up, so a silently-removed
+                // hook is repaired before the user crosses/types
+                // instead of seconds later via the watchdog interval.
+                let has_connected_peer = hub
+                    .peers
+                    .read()
+                    .is_ok_and(|guard| guard.values().any(|p| p.connected.load(Ordering::Acquire)));
+                if has_connected_peer && !had_connected_peer {
+                    let _ = capture.warm();
+                    let kb = native_keyboard_diagnostics();
+                    log_line(
+                        LogLevel::Info,
+                        "session",
+                        &format!(
+                            "peer connected; keyboard warm: capture_active={} hook_installed={} hook_probes sent={} seen={} reinstalls={}",
+                            kb.capture_active,
+                            kb.hook_installed,
+                            kb.hook_probes_sent,
+                            kb.hook_probes_seen,
+                            kb.hook_reinstalls
+                        ),
+                    );
+                }
+                had_connected_peer = has_connected_peer;
+
                 // Fail-safe #1: Explicit panic/force-local trigger
                 if hub.force_local.swap(false, Ordering::AcqRel)
                     && let Some(left) = gate.leave_to_local(now_unix_ms(), None)
@@ -1016,7 +1177,9 @@ impl ServerHub {
                                 pressed,
                                 suppressed,
                             } => {
-                                counters.record_key_captured();
+                                if suppressed {
+                                    counters.record_key_captured();
+                                }
                                 if let Some(bit) = modifier_bit(usage) {
                                     if pressed {
                                         held_modifiers_mask |= 1 << bit;
@@ -1350,6 +1513,10 @@ impl ServerHub {
         state: DaemonIpcState,
         app: AppHandle,
     ) -> Result<(String, Vec<MonitorSpec>), String> {
+        // Warm capture/hooks before the Hello exchange so the
+        // keyboard is ready at first crossing, not after attach.
+        self.ensure_capture_loop(state.clone());
+        self.ensure_clipboard_watcher(state.clone());
         self.shares.set_identity(
             &identity.fingerprint().to_hex()[..32],
             identity.display_name(),
@@ -1434,7 +1601,7 @@ impl ServerHub {
                 .map_err(|_| "hub lock poisoned".to_owned())?;
             if let Some(old) = guard.remove(&peer_id_hex) {
                 old.stop_reconnect.store(true, Ordering::Release);
-                let _ = old.tx.send(PeerOutbound::Shutdown);
+                let _ = old.tx.send(PeerOutbound::Shutdown { reason: None });
             }
             let num = (guard.len() as u8).saturating_add(2);
             guard.insert(
@@ -1476,6 +1643,13 @@ impl ServerHub {
             // stay meaningful; pending motion is cleared on teardown.
             let mut motion_coalescer = MotionCoalescer::default();
             let mut motion_send_failures: u64 = 0;
+            // How the last established link ended, and when. Only a
+            // transient loss inside the reconnect window may retry;
+            // intentional disconnect / app shutdown / declined
+            // approval clear session intent immediately (no prompt
+            // spam, no cooldown bypass).
+            let mut link_end_kind = LinkEndKind::TransientLoss;
+            let mut link_lost_at: Option<Instant> = None;
 
             loop {
                 if stop_reconnect.load(Ordering::Acquire) {
@@ -1484,12 +1658,48 @@ impl ServerHub {
 
                 // Reconnect supervisor when link dropped
                 if active_conn.is_none() {
-                    if !state_bg.effective_settings().auto_reconnect {
+                    let elapsed = link_lost_at.map_or(Duration::ZERO, |t| t.elapsed());
+                    if reconnect_decision(
+                        link_end_kind,
+                        state_bg.effective_settings().auto_reconnect,
+                        elapsed,
+                    ) == ReconnectDecision::Stop
+                    {
+                        log_line(
+                            LogLevel::Info,
+                            "session",
+                            &format!(
+                                "not auto-reconnecting to {pid_bg}: link ended as {link_end_kind:?} after {elapsed:?}; session intent cleared"
+                            ),
+                        );
+                        if !stop_reconnect.load(Ordering::Acquire) {
+                            hub_bg.force_return_local();
+                        }
                         break;
                     }
                     connected_flag.store(false, Ordering::Release);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     if stop_reconnect.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Window may have expired during backoff: stop
+                    // before dialing so a long-offline peer does not
+                    // get a surprise approval prompt on reopen.
+                    let elapsed = link_lost_at.map_or(Duration::ZERO, |t| t.elapsed());
+                    if reconnect_decision(
+                        link_end_kind,
+                        state_bg.effective_settings().auto_reconnect,
+                        elapsed,
+                    ) == ReconnectDecision::Stop
+                    {
+                        log_line(
+                            LogLevel::Info,
+                            "session",
+                            &format!(
+                                "auto-reconnect window expired for {pid_bg} ({link_end_kind:?}, {elapsed:?}); session intent cleared"
+                            ),
+                        );
+                        hub_bg.force_return_local();
                         break;
                     }
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
@@ -1522,21 +1732,46 @@ impl ServerHub {
                             display_name: identity.display_name().to_owned(),
                             monitors: local_monitors.clone(),
                         };
-                        if new_conn.send_control(&hello_retry).await.is_ok()
-                            && tokio::time::timeout(
-                                Duration::from_secs(45),
-                                new_conn.recv_control(),
-                            )
-                            .await
-                            .is_ok()
-                        {
+                        // The host still approves this reconnect
+                        // (approval every time); a decline / busy /
+                        // intentional-disconnect refusal arrives as
+                        // a QUIC close code and stops the supervisor
+                        // instead of re-prompting after cooldown.
+                        let hello_ok = new_conn.send_control(&hello_retry).await.is_ok()
+                            && matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(45),
+                                    new_conn.recv_control(),
+                                )
+                                .await,
+                                Ok(Ok(ControlFrame::Hello { .. }))
+                            );
+                        if hello_ok {
                             active_ep = Some(new_ep);
                             active_conn = Some(new_conn);
                             connected_flag.store(true, Ordering::Release);
                             last_hb_ms.store(now_unix_ms(), Ordering::Release);
                             backoff_ms = 500;
+                            link_end_kind = LinkEndKind::TransientLoss;
+                            link_lost_at = None;
                         } else {
+                            link_end_kind = new_conn
+                                .peer_link_end_kind()
+                                .unwrap_or(LinkEndKind::TransientLoss);
                             new_ep.close();
+                            if link_end_kind != LinkEndKind::TransientLoss {
+                                log_line(
+                                    LogLevel::Info,
+                                    "session",
+                                    &format!(
+                                        "reconnect to {pid_bg} refused as {link_end_kind:?}; not retrying or re-prompting"
+                                    ),
+                                );
+                                if !stop_reconnect.load(Ordering::Acquire) {
+                                    hub_bg.force_return_local();
+                                }
+                                break;
+                            }
                         }
                     } else {
                         new_ep.close();
@@ -1664,6 +1899,8 @@ impl ServerHub {
                 let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
                 heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut shutdown_requested = false;
+                let mut shutdown_reason: Option<GoodbyeReason> = None;
+                let mut peer_goodbye: Option<GoodbyeReason> = None;
 
                 loop {
                     let flush_wait = motion_coalescer.next_flush_ms().map(|deadline| {
@@ -1794,8 +2031,9 @@ impl ServerHub {
                                         }
                                     });
                                 }
-                                PeerOutbound::Shutdown => {
+                                PeerOutbound::Shutdown { reason } => {
                                     shutdown_requested = true;
+                                    shutdown_reason = reason;
                                     break;
                                 }
                             }
@@ -1823,6 +2061,13 @@ impl ServerHub {
                                 }
                                 Ok(PeerHotEvent::Control(ControlFrame::EnterAck { entry_seq })) => {
                                     enter_acked_seq.fetch_max(entry_seq, Ordering::AcqRel);
+                                }
+                                Ok(PeerHotEvent::Control(ControlFrame::Goodbye { reason })) => {
+                                    // Peer ended the session on
+                                    // purpose: clear intent, never
+                                    // auto-reconnect or prompt.
+                                    peer_goodbye = Some(reason);
+                                    break;
                                 }
                                 Ok(_) => {}
                                 Err(_) => break,
@@ -1876,12 +2121,64 @@ impl ServerHub {
                     }
                 }
 
+                // Classify how this link ended before tearing down:
+                // explicit Goodbye frame first, then the QUIC close
+                // code, else transient loss.
+                link_end_kind = match peer_goodbye {
+                    Some(GoodbyeReason::IntentionalDisconnect) => {
+                        LinkEndKind::IntentionalDisconnect
+                    }
+                    Some(GoodbyeReason::AppShutdown) => LinkEndKind::AppShutdown,
+                    None => c.peer_link_end_kind().unwrap_or(LinkEndKind::TransientLoss),
+                };
+                if link_lost_at.is_none() {
+                    link_lost_at = Some(Instant::now());
+                }
+                if peer_goodbye.is_some() {
+                    log_line(
+                        LogLevel::Info,
+                        "session",
+                        &format!(
+                            "peer {pid_bg} said goodbye ({link_end_kind:?}); session intent cleared, no auto-reconnect"
+                        ),
+                    );
+                    if !stop_reconnect.load(Ordering::Acquire) {
+                        hub_bg.gate_record_intentional_disconnect(&pid_bg);
+                        hub_bg.force_return_local();
+                    }
+                }
+                // Intentional local end: tell the peer explicitly
+                // (ReleaseAll + Goodbye, then matching close code)
+                // so its side clears intent instead of reconnecting
+                // or prompting. Bounded so a dead link cannot stall
+                // teardown.
+                if let Some(reason) = shutdown_reason {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        c.send_fast_control(FastControlMsg::ReleaseAll),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        c.send_fast_control(FastControlMsg::Goodbye { reason }),
+                    )
+                    .await;
+                    match reason {
+                        GoodbyeReason::IntentionalDisconnect => {
+                            c.close_intentional_disconnect();
+                        }
+                        GoodbyeReason::AppShutdown => c.close_app_shutdown(),
+                    }
+                }
+
                 data_task.abort();
                 // Link down: this client's shares vanish here and (via
                 // tombstones) on our other clients until it reconnects.
                 hub_bg.shares.unregister_link(&pid_bg, share_link_gen);
 
-                // Tear down dead QUIC connection; if not explicitly shut down, loop will auto-reconnect!
+                // Tear down the QUIC connection. The loop only
+                // auto-reconnects for a transient loss inside the
+                // reconnect window (see reconnect_decision).
                 active_conn = None;
                 if let Some(ep) = active_ep.take() {
                     ep.close();
@@ -1896,18 +2193,38 @@ impl ServerHub {
                 // resyncs EnterScreen and the session continues seamlessly.
                 // The silence watchdog returns control locally if it does not.
 
-                if shutdown_requested || stop_reconnect.load(Ordering::Acquire) {
+                if shutdown_requested
+                    || peer_goodbye.is_some()
+                    || link_end_kind != LinkEndKind::TransientLoss
+                    || stop_reconnect.load(Ordering::Acquire)
+                {
                     break;
                 }
             }
 
-            if let Ok(mut guard) = hub_bg.peers.write() {
-                guard.remove(&pid_bg);
+            // Remove only our own registration: a superseded
+            // supervisor ending late must not unregister the newer
+            // session to the same peer or free its slot.
+            let removed_own = if let Ok(mut guard) = hub_bg.peers.write() {
+                if guard
+                    .get(&pid_bg)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.stop_reconnect, &stop_reconnect))
+                {
+                    guard.remove(&pid_bg);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if removed_own {
+                // Supervisor ended (disconnect / goodbye / refusal /
+                // reconnect window expired): free the one-to-one slot
+                // so a new connection can prompt instead of being
+                // busy-rejected forever.
+                hub_bg.gate_clear_session(&pid_bg);
             }
-            // Supervisor ended (disconnect / auto-reconnect off):
-            // free the one-to-one slot so a new connection can prompt
-            // instead of being busy-rejected forever.
-            hub_bg.gate_clear_session(&pid_bg);
         });
 
         Ok((remote_name, effective_remote))
@@ -2048,7 +2365,7 @@ pub(crate) async fn run_client_session(
     state: DaemonIpcState,
     app: AppHandle,
 ) {
-    let mut stop_rx = hub.register_inbound_client(&peer_id_hex);
+    let (mut stop_rx, inbound_generation) = hub.register_inbound_client(&peer_id_hex);
     let local_monitors = local_monitors_or_fallback();
     let local_name = identity.display_name().to_owned();
     let hello = ControlFrame::Hello {
@@ -2057,10 +2374,16 @@ pub(crate) async fn run_client_session(
         display_name: local_name.clone(),
         monitors: local_monitors.clone(),
     };
+    // Injector ready before the Hello exchange: the first
+    // EnterScreen/key must not wait on session setup.
+    let Ok(mut injector) = native_input_injection() else {
+        hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
+        return;
+    };
     if conn.send_control(&hello).await.is_err() {
         // Free the one-to-one slot + inbound registry on every exit
         // path, or all future connections busy-reject forever.
-        hub.unregister_inbound_client(&peer_id_hex);
+        hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
         return;
     }
     hub.shares().set_identity(
@@ -2091,11 +2414,6 @@ pub(crate) async fn run_client_session(
         "session",
         &format!("inbound control session from {server_name} ({peer_id_hex}); role=client"),
     );
-
-    let Ok(mut injector) = native_input_injection() else {
-        hub.unregister_inbound_client(&peer_id_hex);
-        return;
-    };
 
     let primary = local_monitors.first().copied().unwrap_or(MonitorSpec {
         id: MonitorId(1),
@@ -2249,7 +2567,37 @@ pub(crate) async fn run_client_session(
 
     loop {
         tokio::select! {
-            _ = stop_rx.recv() => {
+            stop = stop_rx.recv() => {
+                // Intentional local disconnect (or app shutdown):
+                // tell the server explicitly so it clears session
+                // intent instead of auto-reconnecting and popping
+                // an approval prompt here. `None` = superseded by a
+                // newer session: stay silent on the old link.
+                if let Some(Some(reason)) = stop {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        conn.send_fast_control(FastControlMsg::ReleaseAll),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        conn.send_fast_control(FastControlMsg::Goodbye { reason }),
+                    )
+                    .await;
+                    match reason {
+                        GoodbyeReason::IntentionalDisconnect => {
+                            conn.close_intentional_disconnect();
+                        }
+                        GoodbyeReason::AppShutdown => conn.close_app_shutdown(),
+                    }
+                    log_line(
+                        LogLevel::Info,
+                        "session",
+                        &format!(
+                            "disconnected from {server_name} ({peer_id_hex}) intentionally ({reason:?}); goodbye sent"
+                        ),
+                    );
+                }
                 break;
             }
             inbound = conn.recv_next_hot_input() => {
@@ -2538,6 +2886,21 @@ pub(crate) async fn run_client_session(
                         ControlFrame::Identify { screen_number } => {
                             show_desktop_identify_overlay(&app, screen_number, &local_name);
                         }
+                        ControlFrame::Goodbye { reason } => {
+                            // Server ended the session on purpose:
+                            // clear intent (tombstone direct
+                            // attempts), release input in cleanup,
+                            // and do not expect a reconnect prompt.
+                            log_line(
+                                LogLevel::Info,
+                                "session",
+                                &format!(
+                                    "server {server_name} ({peer_id_hex}) said goodbye ({reason:?}); session intent cleared"
+                                ),
+                            );
+                            hub.gate_record_intentional_disconnect(&peer_id_hex);
+                            break;
+                        }
                         _ => {}
                     },
                     Err(_) => break,
@@ -2577,5 +2940,5 @@ pub(crate) async fn run_client_session(
     hub.shares().unregister_link(&peer_id_hex, share_link_gen);
 
     let _ = injector.release_all();
-    hub.unregister_inbound_client(&peer_id_hex);
+    hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
 }
