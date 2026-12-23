@@ -22,12 +22,12 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <style>
       :root {
         --bg: #ffffff;
-        --bg-alt: #f6f7f9;
+        --bg-alt: #f5f5f9;
         --ink: #141821;
         --muted: #4a5262;
         --border: #d8dde6;
-        --blue: #2558e8;
-        --blue-hover: #1d47c2;
+        --blue: #0066cc;
+        --blue-hover: #004999;
         --green: #178257;
         --font-ui: "Instrument Sans Variable", "Instrument Sans", -apple-system, BlinkMacSystemFont,
           "Segoe UI", sans-serif;
@@ -63,9 +63,12 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         position: sticky;
         top: 0;
         z-index: 40;
-        background-color: var(--bg);
-        border-bottom: 1px solid var(--border);
+        background-color: #10131a;
+        color: #f5f7fc;
+        border-bottom: 1px solid #232936;
       }
+      .nav-wrap .nav-links { color: #aab4c6; }
+      .nav-wrap .nav-links a:hover { color: #ffffff; }
 
       .nav {
         max-width: 1120px;
@@ -142,6 +145,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       }
 
       /* Left-aligned editorial hero */
+      .hero-band { background-color: #10131a; color: #f5f7fc; }
+      .hero-band .hero-kicker { color: #8fb8e8; }
+      .hero-band .hero h1 { color: #ffffff; }
+      .hero-band .hero-lead { color: #b9c2d4; }
+      .hero-band .btn--secondary { background-color: transparent; color: #f5f7fc; border-color: #3a4356; }
+      .hero-band .btn--secondary:hover { border-color: #8fb8e8; }
+      .hero-band .illus figcaption { color: #8b96ab; }
+      .hero-band .illus svg { border-color: #2a3244; box-shadow: 0 24px 60px rgba(0,0,0,.45); }
       .hero {
         max-width: 1120px;
         margin: 0 auto;
@@ -357,6 +368,24 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         max-width: 74ch;
       }
 
+
+      .illus { margin:0; }
+      .illus svg { width:100%; height:auto; display:block; border:1px solid var(--border); border-radius:12px; background:#fbfcfe; }
+      .illus figcaption { margin-top:.6rem; font-size:.82rem; color:var(--muted); }
+      .steps { display:grid; grid-template-columns:repeat(3,1fr); gap:1.25rem; margin-top:2.25rem; }
+      @media (max-width:860px){ .steps{grid-template-columns:1fr;} }
+      .step { border:1px solid var(--border); border-radius:12px; padding:1.4rem; background:var(--bg); }
+      .step-num { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border-radius:50%; background:var(--ink); color:#fff; font-weight:700; font-size:.88rem; margin-bottom:.85rem; }
+      .step h3 { margin:0 0 .45rem; font-size:1.02rem; letter-spacing:-.01em; }
+      .step p { margin:0; font-size:.92rem; color:var(--muted); }
+      .faq { margin-top:2rem; border-top:1px solid var(--border); }
+      .faq details { border-bottom:1px solid var(--border); padding:1rem 0; }
+      .faq summary { cursor:pointer; font-weight:650; font-size:.98rem; }
+      .faq p { margin:.6rem 0 0; color:var(--muted); font-size:.94rem; max-width:72ch; }
+      .limits { margin:1.5rem 0 0; padding-left:1.15rem; color:var(--muted); font-size:.95rem; }
+      .limits li { margin:.4rem 0; }
+      .table-scroll { overflow-x:auto; }
+
       /* Subtle scroll reveal */
       .reveal {
         opacity: 0;
@@ -370,7 +399,9 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       }
 
       footer {
-        border-top: 1px solid var(--border);
+        background-color: #10131a;
+        color: #aab4c6;
+        border-top: 1px solid #232936;
         padding: 2rem 1.5rem;
         font-size: 0.85rem;
         color: var(--muted);
@@ -420,7 +451,8 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <span>Driftpad</span>
         </a>
         <div class="nav-links">
-          <a href="#crossing">How it works</a>
+          <a href="#how">How it works</a>
+          <a href="#features">Features</a>
           <a href="#transfers">File transfer</a>
           <a href="#security">Security & policy</a>
           <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
@@ -431,7 +463,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     </div>
 
     <main>
-      <section class="hero">
+      <div class="hero-band"><section class="hero">
         <div>
           <span class="hero-kicker">Windows-first · Linux · macOS in progress · MIT / Apache-2.0</span>
           <h1>Your computers, one desk.</h1>
@@ -450,7 +482,57 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           </div>
         </div>
 
-        <div>
+        <figure class="illus">
+          <svg viewBox="0 0 640 460" role="img" aria-label="Illustration of two computers on one desk sharing one keyboard and mouse, cursor crossing between screens">
+            <rect width="640" height="460" fill="#FBFCFE"/>
+            <circle cx="320" cy="205" r="168" fill="none" stroke="#E3E9F4" stroke-width="1.5"/>
+            <circle cx="320" cy="205" r="118" fill="none" stroke="#E3E9F4" stroke-width="1.5"/>
+            <line x1="60" y1="372" x2="580" y2="372" stroke="#D8DDE6" stroke-width="2" stroke-linecap="round"/>
+            <g>
+              <rect x="78" y="108" width="216" height="142" rx="10" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/>
+              <rect x="92" y="122" width="188" height="100" rx="5" fill="#EAF3FF"/>
+              <rect x="106" y="136" width="86" height="9" rx="4.5" fill="#0066CC"/>
+              <rect x="106" y="156" width="130" height="7" rx="3.5" fill="#B9D4F2"/>
+              <rect x="106" y="172" width="104" height="7" rx="3.5" fill="#B9D4F2"/>
+              <rect x="106" y="194" width="52" height="16" rx="8" fill="#178257"/>
+              <path d="M186 250v22M156 272h60" stroke="#141821" stroke-width="2.5" stroke-linecap="round"/>
+              <text x="186" y="302" text-anchor="middle" font-size="14" font-weight="700" fill="#141821">Workstation</text>
+              <text x="186" y="322" text-anchor="middle" font-size="11.5" fill="#4A5262" font-family="JetBrains Mono Variable, monospace">482 194 703</text>
+            </g>
+            <g>
+              <rect x="352" y="128" width="196" height="126" rx="10" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/>
+              <rect x="365" y="141" width="170" height="86" rx="5" fill="#EAF6F0"/>
+              <rect x="379" y="154" width="74" height="9" rx="4.5" fill="#178257"/>
+              <rect x="379" y="174" width="118" height="7" rx="3.5" fill="#BFE0D0"/>
+              <rect x="379" y="190" width="92" height="7" rx="3.5" fill="#BFE0D0"/>
+              <path d="M340 268h220l-14-14H354z" fill="#FFFFFF" stroke="#141821" stroke-width="2.5" stroke-linejoin="round"/>
+              <text x="450" y="302" text-anchor="middle" font-size="14" font-weight="700" fill="#141821">Laptop</text>
+              <text x="450" y="322" text-anchor="middle" font-size="11.5" fill="#178257" font-family="JetBrains Mono Variable, monospace">connected · 4 ms</text>
+            </g>
+            <line x1="322" y1="116" x2="322" y2="246" stroke="#0066CC" stroke-width="3.5" stroke-linecap="round"/>
+            <path d="M232 184h176" stroke="#0066CC" stroke-width="2" stroke-dasharray="6 6"/>
+            <path d="M408 184l-12-6v12z" fill="#0066CC"/>
+            <path d="M330 168l22 12-10 3-4 10z" fill="#141821" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/>
+            <g>
+              <rect x="196" y="388" width="190" height="34" rx="8" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/>
+              <g fill="#D8DDE6"><rect x="208" y="397" width="18" height="7" rx="2"/><rect x="232" y="397" width="18" height="7" rx="2"/><rect x="256" y="397" width="18" height="7" rx="2"/><rect x="280" y="397" width="18" height="7" rx="2"/><rect x="304" y="397" width="18" height="7" rx="2"/><rect x="328" y="397" width="18" height="7" rx="2"/><rect x="352" y="397" width="18" height="7" rx="2"/><rect x="232" y="410" width="118" height="7" rx="2"/></g>
+              <rect x="406" y="386" width="30" height="44" rx="15" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/>
+              <line x1="421" y1="392" x2="421" y2="404" stroke="#0066CC" stroke-width="3" stroke-linecap="round"/>
+            </g>
+          </svg>
+          <figcaption>One keyboard and mouse. Move past the screen edge and control follows.</figcaption>
+        </figure>
+      </section></div>
+
+      <section id="how" class="band">
+        <div class="container reveal">
+          <span class="kicker">How it works</span>
+          <h2 class="section-title">Connected in about a minute.</h2>
+          <div class="steps">
+            <div class="step"><span class="step-num">1</span><h3>Install on each computer</h3><p>Install Driftpad on every machine on your desk. They find each other automatically on the same local network — nearby devices appear on the radar home screen.</p></div>
+            <div class="step"><span class="step-num">2</span><h3>Tap, approve, done</h3><p>Tap a nearby device or enter its 9-digit number. The other computer shows an Accept prompt with a confirmation code. Nothing connects without approval.</p></div>
+            <div class="step"><span class="step-num">3</span><h3>Move across the edge</h3><p>Arrange screens to match your desk, then push the cursor past the edge. Keyboard, clipboard and files follow to that computer.</p></div>
+          </div>
         </div>
       </section>
 
@@ -479,7 +561,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 height="220"
                 rx="8"
                 fill="#F6F7F9"
-                stroke="#2558E8"
+                stroke="#0066CC"
                 stroke-width="2"
               />
               <rect x="130" y="72" width="26" height="26" rx="4" fill="#141821" />
@@ -547,7 +629,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 y1="78"
                 x2="448"
                 y2="270"
-                stroke="#2558E8"
+                stroke="#0066CC"
                 stroke-width="4"
                 stroke-linecap="round"
               />
@@ -556,12 +638,12 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 y1="184"
                 x2="680"
                 y2="184"
-                stroke="#2558E8"
+                stroke="#0066CC"
                 stroke-width="2"
                 stroke-dasharray="6 6"
               />
               <g id="scroll-cursor" transform="translate(490, 184)">
-                <circle cx="0" cy="0" r="7" fill="#2558E8" stroke="#FFFFFF" stroke-width="2.5" />
+                <circle cx="0" cy="0" r="7" fill="#0066CC" stroke="#FFFFFF" stroke-width="2.5" />
               </g>
             </svg>
             <div class="crossing-meta">
@@ -585,22 +667,56 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             </p>
             <span class="mono-line">QUIC stream priority: Input +100 · Clipboard +10 · Files -50</span>
           </div>
-          <div>
-          </div>
+          <figure class="illus">
+            <svg viewBox="0 0 640 420" role="img" aria-label="Illustration of a folder transferring between two computers with a verified checkmark">
+              <rect width="640" height="420" fill="#FBFCFE"/>
+              <g><rect x="56" y="130" width="170" height="112" rx="10" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/><rect x="69" y="143" width="144" height="72" rx="5" fill="#EAF3FF"/><path d="M141 242v20M114 262h54" stroke="#141821" stroke-width="2.5" stroke-linecap="round"/></g>
+              <g><rect x="414" y="130" width="170" height="112" rx="10" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/><rect x="427" y="143" width="144" height="72" rx="5" fill="#EAF6F0"/><path d="M499 242v20M472 262h54" stroke="#141821" stroke-width="2.5" stroke-linecap="round"/></g>
+              <path d="M240 186h150" stroke="#0066CC" stroke-width="2.5" stroke-dasharray="7 7"/>
+              <path d="M404 186l-16-8v16z" fill="#0066CC"/>
+              <g><path d="M282 138h34l10 12h32v62H282z" fill="#F5B544" stroke="#141821" stroke-width="2.5" stroke-linejoin="round"/><path d="M282 162h76" stroke="#141821" stroke-width="2.5"/></g>
+              <rect x="226" y="300" width="188" height="12" rx="6" fill="#E3E9F4"/>
+              <rect x="226" y="300" width="150" height="12" rx="6" fill="#0066CC"/>
+              <circle cx="320" cy="348" r="17" fill="#178257"/>
+              <path d="M311 348l6 6 12-12" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="320" y="390" text-anchor="middle" font-size="13" font-weight="650" fill="#141821">BLAKE3 verified before the file appears</text>
+            </svg>
+            <figcaption>Interrupted transfers resume from the last verified byte.</figcaption>
+          </figure>
         </div>
       </section>
 
       <section id="security" class="band band--alt">
         <div class="container split split--media-left reveal">
-          <div>
-          </div>
+          <figure class="illus">
+            <svg viewBox="0 0 640 460" role="img" aria-label="Illustration of a pairing approval prompt with a confirmation code protected by a shield">
+              <rect width="640" height="460" fill="#FBFCFE"/>
+              <circle cx="320" cy="215" r="160" fill="none" stroke="#E3E9F4" stroke-width="1.5"/>
+              <circle cx="320" cy="215" r="112" fill="none" stroke="#E3E9F4" stroke-width="1.5"/>
+              <g fill="#FFFFFF" stroke="#141821" stroke-width="2.5">
+                <rect x="92" y="86" width="86" height="56" rx="9"/><rect x="462" y="86" width="86" height="56" rx="9"/>
+                <rect x="92" y="300" width="86" height="56" rx="9"/><rect x="462" y="300" width="86" height="56" rx="9"/>
+              </g>
+              <g fill="#B9D4F2"><rect x="104" y="100" width="62" height="28" rx="4"/><rect x="474" y="100" width="62" height="28" rx="4"/><rect x="104" y="314" width="62" height="28" rx="4"/><rect x="474" y="314" width="62" height="28" rx="4"/></g>
+              <g stroke="#B9C6DE" stroke-width="2" stroke-dasharray="5 6"><path d="M178 114l74 44M462 114l-74 44M178 328l74-44M462 328l-74-44"/></g>
+              <rect x="196" y="104" width="248" height="222" rx="16" fill="#FFFFFF" stroke="#141821" stroke-width="2.5"/>
+              <path d="M320 128l34 12v26c0 24-14 40-34 50-20-10-34-26-34-50v-26z" fill="#EAF6F0" stroke="#178257" stroke-width="2.5" stroke-linejoin="round"/>
+              <path d="M306 170l10 10 19-20" fill="none" stroke="#178257" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="320" y="244" text-anchor="middle" font-size="15" font-weight="700" fill="#141821">Laptop wants to pair</text>
+              <rect x="232" y="258" width="176" height="34" rx="8" fill="#F6F7F9" stroke="#D8DDE6"/>
+              <text x="320" y="281" text-anchor="middle" font-size="16" font-weight="700" fill="#141821" font-family="JetBrains Mono Variable, monospace">418 207</text>
+              <rect x="224" y="302" width="88" height="12" rx="6" fill="#E3E9F4"/>
+              <rect x="328" y="302" width="88" height="12" rx="6" fill="#0066CC"/>
+            </svg>
+            <figcaption>Every new computer needs explicit approval. The number alone grants nothing.</figcaption>
+          </figure>
           <div>
             <span class="kicker">Local network security</span>
             <h2 class="section-title">Direct LAN encryption. No accounts, no relay servers.</h2>
             <p class="section-copy">
               Each computer generates a local Ed25519 X.509 certificate and derives a 9-digit
-              connection number. First connection runs SPAKE2 bound to the TLS 1.3 channel
-              (RFC 9266) and pins the remote certificate fingerprint. Revoked keys are rejected during the handshake. Pair only on networks you trust.
+              connection number. A new computer must be approved at the host with a confirmation code
+              before its certificate fingerprint is pinned. Revoked keys are rejected during the handshake. Pair only on networks you trust.
             </p>
             <span class="mono-line">UDP 24800 · QUIC TLS 1.3 mTLS · mDNS LAN discovery</span>
           </div>
@@ -639,7 +755,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         <div class="container reveal">
           <span class="kicker">How it compares</span>
           <h2 class="section-title">Built for desks with more than one computer.</h2>
-          <table class="dl-table">
+          <div class="table-scroll"><table class="dl-table">
             <thead><tr><th></th><th>DriftPad</th><th>Synergy</th><th>Input Leap / Barrier</th><th>Mouse Without Borders</th></tr></thead>
             <tbody>
               <tr><td><strong>Price / licence</strong></td><td>Free, MIT/Apache-2.0</td><td>Paid</td><td>Free, GPL</td><td>Free, Windows only</td></tr>
@@ -648,7 +764,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <tr><td><strong>Clipboard</strong></td><td>Text + images, mesh sync</td><td>Text + images</td><td>Text + images</td><td>Text + images</td></tr>
               <tr><td><strong>Managed policy</strong></td><td>policy.json + Windows GPO registry</td><td>Business plans</td><td>No</td><td>No</td></tr>
             </tbody>
-          </table>
+          </table></div>
           <p class="section-copy">
             Current limits, honestly: Windows is the reference platform; macOS and Wayland
             capture are not production-ready yet, builds are unsigned, and both computers must
@@ -657,7 +773,42 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         </div>
       </section>
 
-      <section id="download" class="band">
+
+      <section id="features" class="band band--alt">
+        <div class="container reveal">
+          <span class="kicker">What is included</span>
+          <h2 class="section-title">The whole desk, not just the cursor.</h2>
+          <div class="spec-rows">
+            <div class="spec-row"><div class="spec-term">Mouse &amp; keyboard</div><p class="spec-desc">Edge crossing across mixed-DPI, multi-monitor desks, adjustable remote pointer speed, corner dead-zones, and a panic hotkey (Ctrl+Alt+Shift+Esc) that always returns control locally.</p></div>
+            <div class="spec-row"><div class="spec-term">Clipboard</div><p class="spec-desc">Text and images sync between connected computers, with direction controls per machine.</p></div>
+            <div class="spec-row"><div class="spec-term">File &amp; folder transfer</div><p class="spec-desc">Resumable, BLAKE3-verified transfers on a low-priority channel, so a large folder never makes the mouse stutter. Received files are never auto-opened.</p></div>
+            <div class="spec-row"><div class="spec-term">Pairing consent</div><p class="spec-desc">The 9-digit number only identifies a computer. A person at the other machine must approve, with a confirmation code shown on both sides. Approved keys are pinned; revoke any time.</p></div>
+            <div class="spec-row"><div class="spec-term">Doctor &amp; diagnostics</div><p class="spec-desc"><code>driftpad doctor</code> checks permissions, ports, firewall guidance and session capability, and the app surfaces link health and round-trip time.</p></div>
+            <div class="spec-row"><div class="spec-term">Company controls</div><p class="spec-desc">Offline <code>policy.json</code> or Windows GPO registry policy, device allow-lists, and tamper-evident audit export. No account, no relay server, no cloud dependency.</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="limits" class="band">
+        <div class="container reveal">
+          <span class="kicker">Honest limits</span>
+          <h2 class="section-title">What Driftpad does not do yet.</h2>
+          <ul class="limits">
+            <li>Windows is the reference platform. Linux installers are published; macOS and Wayland capture are not production-ready yet.</li>
+            <li>Both computers must be on the same local network. There is no internet relay.</li>
+            <li>Continuous builds are unsigned, so SmartScreen or Gatekeeper may warn on first install.</li>
+            <li>Upgrade both computers together when pairing or protocol behaviour changes.</li>
+          </ul>
+          <div class="faq">
+            <details><summary>Do I need an account?</summary><p>No. Driftpad runs entirely on your local network. Each computer generates its own key locally; there is no sign-up and no server in between.</p></details>
+            <details><summary>Is the 9-digit number a password?</summary><p>No, it only identifies the computer. Connecting still requires a person at that computer to approve the pairing prompt and match the confirmation code.</p></details>
+            <details><summary>Which ports does it use?</summary><p>UDP 24800 for the encrypted QUIC link and UDP 24801 for LAN discovery. The Windows installer registers a Private/Domain firewall rule. See <a href={`${baseUrl}docs/firewall/`} style="text-decoration: underline;">Firewall &amp; Ports</a>.</p></details>
+            <details><summary>What happens if Wi-Fi drops?</summary><p>Brief drops heal automatically and keyboard state resyncs. If the link stays down, control returns to your local computer instead of leaving the cursor stranded.</p></details>
+          </div>
+        </div>
+      </section>
+
+      <section id="download" class="band band--alt">
         <div class="container reveal">
           <span class="kicker">Download</span>
           <h2 class="section-title">Install Driftpad on each computer on your desk.</h2>
