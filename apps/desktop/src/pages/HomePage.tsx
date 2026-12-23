@@ -98,7 +98,15 @@ export function HomePage({
 
   const visiblePeers = useMemo(() => {
     const query = deviceQuery.trim().toLowerCase();
-    return radarPeers.filter((peer) => {
+    // Connected device first in the list (no banner above the radar);
+    // buildRadarPeers already ranks by status, this keeps the guarantee
+    // local to the list even if that ordering changes.
+    const ordered = [...radarPeers].sort((a, b) => {
+      const rank = (peer: RadarPeer) =>
+        peer.status === "connected" ? 0 : peer.status === "reconnecting" ? 1 : 2;
+      return rank(a) - rank(b);
+    });
+    return ordered.filter((peer) => {
       if (deviceFilter === "online" && !isOnlinePeer(peer)) return false;
       if (deviceFilter === "offline" && isOnlinePeer(peer)) return false;
       if (!query) return true;
@@ -227,82 +235,6 @@ export function HomePage({
           <NoticeBanner tone="warn">
             <strong>Listener error:</strong> {snapshot.quic_error}
           </NoticeBanner>
-        )}
-
-        {isControlled && (
-          <section className="dp-session-banner dp-session-banner--controlled" role="status">
-            <span className="dp-session-banner-avatar" aria-hidden="true">
-              <DeviceIllustration
-                tone={avatarToneFor(controlledBy[0]?.peerIdHex ?? "")}
-                size={58}
-              />
-              <span className="dp-status-dot dp-status-dot--on dp-session-dot" />
-            </span>
-            <span className="dp-session-banner-text">
-              <strong>
-                {t("home.connectedTo")} {controlledBy.map((peer) => peer.name).join(", ")}
-              </strong>
-              <span>
-                {t("home.controlledBy")} {controlledBy.map((peer) => peer.name).join(", ")}.{" "}
-                {t("home.controlledHint")}
-              </span>
-            </span>
-            <span className="dp-session-banner-actions">
-              {controlledBy.map((peer) => (
-                <ActionButton
-                  key={peer.peerIdHex}
-                  variant="primary"
-                  onClick={() => void onDisconnectPeer(peer.peerIdHex)}
-                >
-                  {t("home.radarDisconnect")}
-                </ActionButton>
-              ))}
-            </span>
-          </section>
-        )}
-
-        {!isControlled && session.controlling.length > 0 && (
-          <section className="dp-session-banner dp-session-banner--controlling" role="status">
-            <span className="dp-session-banner-avatar" aria-hidden="true">
-              <DeviceIllustration
-                tone={avatarToneFor(session.controlling[0]?.peerIdHex ?? "")}
-                size={58}
-              />
-              <span className="dp-status-dot dp-status-dot--on dp-session-dot" />
-            </span>
-            <span className="dp-session-banner-text">
-              <strong>
-                {t("home.controlling")}{" "}
-                {session.controlling.map((peer) => peer.name).join(", ")}
-              </strong>
-              <span>
-                {session.controlling
-                  .map(
-                    (peer) =>
-                      `${peer.name} · Screen ${peer.screenNumber}${
-                        peer.connected
-                          ? ` · ${peer.rttMs} ms`
-                          : ` · ${t("home.radarReconnecting")}`
-                      }`,
-                  )
-                  .join("  ·  ")}
-              </span>
-            </span>
-            <span className="dp-session-banner-actions">
-              <ActionButton size="sm" onClick={onArrange}>
-                {t("action.arrange")}
-              </ActionButton>
-              {session.controlling.map((peer) => (
-                <ActionButton
-                  key={peer.peerIdHex}
-                  size="sm"
-                  onClick={() => void onDisconnectPeer(peer.peerIdHex)}
-                >
-                  {t("home.radarDisconnect")}
-                </ActionButton>
-              ))}
-            </span>
-          </section>
         )}
 
         <NearbyRadar

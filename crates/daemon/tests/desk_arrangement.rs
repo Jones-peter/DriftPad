@@ -4,7 +4,10 @@
 //! reset to the right on every connect / snapshot poll.
 #![allow(clippy::unwrap_used)]
 
-use driftpad_daemon::{DaemonCommand, DaemonIpcState, IpcEnvelope, IpcResponse};
+use driftpad_daemon::{
+    AppSettings, DaemonCommand, DaemonIpcState, DaemonPersistentConfig, DeskMonitorEntry,
+    IpcEnvelope, IpcResponse,
+};
 use driftpad_net::{PairingGate, TrustStore};
 use driftpad_protocol::{MonitorId, MonitorSpec};
 
@@ -16,6 +19,31 @@ fn temp_state(tag: &str) -> (DaemonIpcState, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("dp-desk-{tag}-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // Seed explicit local geometry. Without this the state detects the
+    // host's real monitors: headless Linux falls back to 1920x1080, but a
+    // Windows CI runner reports its actual (smaller / scaled) display, so
+    // "default placement is right of local" landed at x < 1920 there.
+    DaemonPersistentConfig {
+        config_schema: 3,
+        role: "server".to_owned(),
+        machine_name: "Desk Test".to_owned(),
+        desk_monitors: vec![DeskMonitorEntry {
+            key: "local:1".to_owned(),
+            peer_id_hex: "local".to_owned(),
+            machine_name: "Desk Test".to_owned(),
+            monitor_id: 1,
+            phys_width: 1920,
+            phys_height: 1080,
+            scale_percent: 100,
+            desk_x_dip: 0,
+            desk_y_dip: 0,
+            is_local: true,
+            online: true,
+        }],
+        settings: AppSettings::default(),
+    }
+    .save_to_dir(&dir)
+    .unwrap();
     let state = DaemonIpcState::with_data_dir(
         "desk-test-token",
         dir.clone(),
@@ -45,7 +73,10 @@ fn arranged_peer_position_survives_reconnect_and_stale_save() {
     state.register_remote_monitors(peer, "Laptop", &[monitor(1)]);
     let desk = state.desk_monitors();
     let entry = desk.iter().find(|m| m.peer_id_hex == peer).unwrap();
-    assert!(entry.desk_x_dip >= 1920, "default placement is right side");
+    assert_eq!(
+        entry.desk_x_dip, 1920,
+        "default placement is right side of the seeded 1920-wide local monitor"
+    );
 
     // User arranges the peer on the LEFT and saves through the UI path.
     let snap = state.handle(IpcEnvelope {
