@@ -60,11 +60,17 @@ keyboard appear dead while the mouse may still move.
   (uptime since state creation, paired/revoked peers, QUIC listening,
   input counters). `driftpad status` prints it; Settings has a
   Doctor/health section. Per-peer RTT/connected already flow via
-  `list_live_peer_metrics` from the bridge. **Gap:** input counters
+  `list_live_peer_metrics` from the bridge (outbound **and** inbound
+  sessions, each with `direction` + `display_name`; inbound attach also
+  flips `config.role` to `client`). Input counters
   (`crates/core::InputCounters`, shared via
-  `DaemonIpcState::input_counters()`) read zero until the session bridge
-  increments them — that file is owned by the motion workstream; wire
-  `record_motion/key/button/control` at its send/inject points.
+  `DaemonIpcState::input_counters()`) are incremented by the session
+  bridge at capture/forward (server) and receive/inject (client) points,
+  including per-stage keyboard counters (`keys_captured/forwarded/
+  dropped_link/received/injected/inject_failures`) printed by
+  `driftpad status` and carried in live metrics together with the
+  Windows hook-watchdog diagnostics (`hook_probes_sent/seen`,
+  `hook_reinstalls`, `keys_unmapped_at_capture`).
 - **Disconnect:** Home device card -> `disconnectPeer()` ->
   `disconnect_peer` Tauri command -> `ServerHub::disconnect_peer`
   (force-local + stop reconnect + Shutdown / inbound stop) + audit
@@ -96,8 +102,14 @@ keyboard appear dead while the mouse may still move.
   30 s: the prompt shows peer name, source address, certificate
   fingerprint, and a 6-digit confirmation code bound to both fingerprints
   + TLS channel + request nonce. Accept pins the peer's cert in
-  `trusted_peers.json`; consent is first-time only. Revoke/delete in
-  Settings undoes it. Alternative: host opens a one-time 6-digit SPAKE2
+  `trusted_peers.json`. A pairing *request* always prompts, even from an
+  already-pinned peer (that path means the initiator lost its pin);
+  consent is skipped only by opening a pinned session directly. The
+  desktop emits `driftpad://pairing-request` /
+  `driftpad://pairing-request-cleared` Tauri events when a prompt
+  appears/resolves (UI also polls `get_pending_pairing_request`;
+  decision via `respond_to_pairing_request`). Revoke/delete in
+  Settings undoes a pin. Alternative: host opens a one-time 6-digit SPAKE2
   window (60 s, 3 attempts) and the initiator enters that code.
 - Rate limiting per peer fingerprint+IP: 5 attempts/60 s, lockout 5 min
   after 5 failures (decline/timeout/wrong code). One prompt at a time.
@@ -108,3 +120,52 @@ keyboard appear dead while the mouse may still move.
   pinned mTLS session protocol is unchanged. Old discovery beacons (no
   capability flag) still list the peer, flagged `supports_consent_pairing:
   false`.
+
+## Network file sharing (round 3C, 2026-12-23)
+
+Transfers shares files/folders *into the network*, not to one chosen peer:
+
+- `crates/transfer/src/share.rs` owns the model: `ShareRegistry` (local
+  paths never leave the machine; announces carry name/size/file-count and,
+  for files, BLAKE3), `RemoteShareCache` (grouped by sharing system,
+  cleared on disconnect), wire messages (`Announce` full-list — also the
+  unshare mechanism — `RequestList`, `DownloadRequest/Response`), pure
+  authorisation (`authorize_download`), and `serve_shared_item` /
+  `receive_shared_item` over the existing resumable BLAKE3 engine.
+  Folders are a recursive manifest of per-file offers; empty sub-folders
+  are not recreated and symlinks are never followed.
+- Transport is a dedicated QUIC bi-stream preface `S1` (`crates/net`),
+  never the input control stream. Old peers drop unknown prefaces in
+  their accept loop, so announcing to them is harmless.
+- `apps/desktop/src-tauri/src/share_bridge.rs` (`ShareHub`) runs in both
+  roles: server and client announce on connect and on every change; the
+  server relays each client's list to its other clients (owner identity
+  stamped from the authenticated mTLS connection, relayed lists accepted
+  only from our server link) and byte-splices client-to-client downloads,
+  vouching for the requester. Downloads are served only to
+  connected+paired peers (trust store re-checked per request), items are
+  addressed by opaque id, and received files are pinned under the shared
+  item name/total. Caps: 128 items, 10k files/folder, 16 TiB/item,
+  256 KiB share frames, 4 concurrent share transfers per direction.
+- Shares are in-memory only: restarting Driftpad unshares everything.
+  Direct send-to-one-peer remains in Transfers below the share sections.
+
+## Desk arrangement & keyboard path (round 3A, 2026-12-23)
+
+- Arranged desk positions are backend-owned state that must survive
+  reconnects and UI snapshot polls: `register_remote_monitors` and
+  `sync_local_monitors` preserve existing `desk_x_dip/desk_y_dip`, and
+  `SaveConfig` merges submitted positions into the backend desk list
+  instead of replacing it (a stale UI snapshot cannot delete a connected
+  peer or resurrect a deleted one). Crossing resolution is pure logic in
+  `crates/core/src/layout.rs::resolve_crossing`: the arranged side
+  (left/right/top/bottom) decides the entry edge, the return crossing
+  uses the mating edge, and only the overlapping seam segment crosses.
+- Keyboard capture on Windows is `WH_KEYBOARD_LL` only, while mouse
+  motion also arrives via Raw Input — so Windows silently removing the
+  low-level hook (`LowLevelHooksTimeout`) kills the remote keyboard
+  while the mouse keeps working. The capture thread now probes its own
+  hook every 2 s with a tagged F24 `SendInput` key the hook swallows;
+  after 3 missed probes both hooks are reinstalled
+  (`crates/platform/src/motion.rs::HookWatchdog`). Hooks are installed
+  with a real `hMod` (`GetModuleHandleW(NULL)`), not NULL.

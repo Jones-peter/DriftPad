@@ -481,6 +481,82 @@ pub const fn classify_enter(
     }
 }
 
+/// Consecutive missed hook probes before the low-level hooks are
+/// reinstalled. With the 2 s probe interval this repairs a silently
+/// removed hook within ~6 s while tolerating a transient probe loss
+/// (e.g. `SendInput` momentarily blocked by an elevated foreground app).
+pub const HOOK_PROBE_MISS_LIMIT: u32 = 3;
+
+/// Watchdog for Windows low-level hooks (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`).
+///
+/// Windows silently removes a low-level hook whose callback does not
+/// return within `LowLevelHooksTimeout`, with no error to the installing
+/// process. The symptom is asymmetric and confusing: Raw Input mouse
+/// motion keeps working (it does not use the hook), crossing still
+/// triggers from cursor position, but the keyboard — which only exists
+/// on `WH_KEYBOARD_LL` — goes completely dead on the remote while typing
+/// still works locally. There is no API to query whether a hook is still
+/// installed, so the capture thread periodically injects a tagged probe
+/// key (`SendInput`, swallowed by our own hook) and this state machine
+/// decides when missed probes mean the hooks must be reinstalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookWatchdog {
+    probes_sent: u64,
+    missed_ticks: u32,
+}
+
+impl Default for HookWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HookWatchdog {
+    /// Creates a watchdog with no probes sent yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            probes_sent: 0,
+            missed_ticks: 0,
+        }
+    }
+
+    /// Probes the caller has successfully injected so far.
+    #[must_use]
+    pub const fn probes_sent(&self) -> u64 {
+        self.probes_sent
+    }
+
+    /// One watchdog tick. `probes_seen` is the cumulative count of probe
+    /// keys the keyboard hook has observed. Returns `true` when the hooks
+    /// must be reinstalled before sending the next probe.
+    ///
+    /// The caller sends one probe after every tick (after reinstalling if
+    /// told to) and reports success via [`Self::probe_injected`]; a probe
+    /// that could not be injected at all (blocked `SendInput`) must not
+    /// count as a miss, since it says nothing about hook health.
+    pub fn tick(&mut self, probes_seen: u64) -> bool {
+        if probes_seen >= self.probes_sent {
+            self.missed_ticks = 0;
+            return false;
+        }
+        self.missed_ticks = self.missed_ticks.saturating_add(1);
+        if self.missed_ticks >= HOOK_PROBE_MISS_LIMIT {
+            self.missed_ticks = 0;
+            // Re-baseline: probes injected into the dead hook will never
+            // be seen, so stop counting them against the new hook.
+            self.probes_sent = probes_seen;
+            return true;
+        }
+        false
+    }
+
+    /// Records that one probe key was successfully injected.
+    pub fn probe_injected(&mut self) {
+        self.probes_sent = self.probes_sent.saturating_add(1);
+    }
+}
+
 /// Whether a running failure/drop counter should emit a log line at this
 /// count: the first occurrence, then every 100th. Keeps diagnostics visible
 /// without flooding the log from a hot path.
@@ -684,6 +760,49 @@ mod tests {
         assert_eq!(classify_enter(true, 5, 4), EnterDecision::StaleIgnore);
         // Newer entry (crossed away and back): warp.
         assert_eq!(classify_enter(true, 5, 6), EnterDecision::EnterAndWarp);
+    }
+
+    #[test]
+    fn hook_watchdog_healthy_probes_never_reinstall() {
+        let mut wd = HookWatchdog::new();
+        for seen in 0..10u64 {
+            assert!(!wd.tick(seen));
+            wd.probe_injected();
+            // hook observed the probe before the next tick
+        }
+        assert_eq!(wd.probes_sent(), 10);
+    }
+
+    #[test]
+    fn hook_watchdog_reinstalls_after_miss_limit_and_rebaselines() {
+        let mut wd = HookWatchdog::new();
+        // Hook dead from the start: probes are injected but never seen.
+        // The first tick only establishes the baseline (nothing sent yet);
+        // each later tick with no observed probe is one miss.
+        assert!(!wd.tick(0));
+        wd.probe_injected();
+        for _ in 0..HOOK_PROBE_MISS_LIMIT - 1 {
+            assert!(!wd.tick(0), "tolerates transient misses");
+            wd.probe_injected();
+        }
+        assert!(wd.tick(0), "miss limit reached: reinstall");
+        // After reinstall the baseline resets, so the new hook is judged
+        // only on probes sent to it.
+        wd.probe_injected();
+        assert!(!wd.tick(1), "new hook saw its first probe");
+    }
+
+    #[test]
+    fn hook_watchdog_recovers_without_reinstall_on_late_probe() {
+        let mut wd = HookWatchdog::new();
+        assert!(!wd.tick(0));
+        wd.probe_injected();
+        assert!(!wd.tick(0), "one miss");
+        wd.probe_injected();
+        // Both probes eventually observed (slow pump, not a dead hook).
+        assert!(!wd.tick(2));
+        wd.probe_injected();
+        assert!(!wd.tick(3));
     }
 
     #[test]

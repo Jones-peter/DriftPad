@@ -30,9 +30,9 @@ pub use ipc::{
 };
 pub use motion::{
     DEFAULT_MOTION_MIN_INTERVAL_MS, DEFAULT_POINTER_GAIN_PERCENT, EnterDecision, EnterTracker,
-    MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT, MotionCoalescer, MotionSource,
-    MotionSourceArbiter, PointerGain, clamp_pointer_gain_percent, classify_enter,
-    is_log_worthy_count,
+    HOOK_PROBE_MISS_LIMIT, HookWatchdog, MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT,
+    MotionCoalescer, MotionSource, MotionSourceArbiter, PointerGain, clamp_pointer_gain_percent,
+    classify_enter, is_log_worthy_count,
 };
 pub use policy::{
     ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,
@@ -368,6 +368,69 @@ pub fn pick_local_files() -> std::io::Result<Vec<std::path::PathBuf>> {
     }
 }
 
+/// Opens the native OS folder picker dialog and returns the selected local
+/// folder path (`None` when the user cancels). Used by network file sharing.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if the native picker command fails to launch.
+pub fn pick_local_folder() -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            $d.Description = 'Select a folder to share via Driftpad'; \
+            $d.ShowNewFolderButton = $false; \
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+                Write-Output $d.SelectedPath \
+            }";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(std::path::PathBuf::from))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "set chosen to choose folder with prompt \"Select a folder to share via Driftpad\"",
+                "-e",
+                "return POSIX path of chosen",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(std::path::PathBuf::from))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Select a folder to share via Driftpad",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(std::path::PathBuf::from))
+    }
+}
+
 /// Opens a local directory in the operating system's native file manager.
 ///
 /// # Errors
@@ -418,6 +481,43 @@ pub fn native_injection_failure_counts() -> (u64, u64) {
     #[cfg(not(target_os = "windows"))]
     {
         (0, 0)
+    }
+}
+
+/// Cumulative keyboard-path diagnostics on this machine, for localizing a
+/// dead remote keyboard to capture hook, keymap, or injection. All counts
+/// are since process start; zero on platforms without a wired backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyboardDiagnostics {
+    /// Physical keys the OS keyboard hook observed and mapped to HID.
+    pub keys_captured_by_hook: u64,
+    /// Physical keys the hook observed but could not map (dropped).
+    pub keys_unmapped_at_capture: u64,
+    /// Mapped keys dropped because the capture ring buffer was full.
+    pub keys_dropped_ring_full: u64,
+    /// Watchdog probe keys injected to verify the hook is still installed.
+    pub hook_probes_sent: u64,
+    /// Probe keys the hook actually observed. `sent - seen` growing while
+    /// typing remotely means Windows removed the low-level hook.
+    pub hook_probes_seen: u64,
+    /// Times the watchdog reinstalled the low-level hooks.
+    pub hook_reinstalls: u64,
+    /// Remote keys successfully injected via the OS (`SendInput`).
+    pub keys_injected: u64,
+    /// Remote keys dropped at injection for lack of a scancode mapping.
+    pub keys_unmapped_at_injection: u64,
+}
+
+/// Returns [`KeyboardDiagnostics`] for this machine.
+#[must_use]
+pub fn native_keyboard_diagnostics() -> KeyboardDiagnostics {
+    #[cfg(target_os = "windows")]
+    {
+        windows::keyboard_diagnostics()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        KeyboardDiagnostics::default()
     }
 }
 

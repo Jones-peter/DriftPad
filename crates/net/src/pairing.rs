@@ -507,7 +507,8 @@ pub async fn request_pairing_as_client(
 /// Handles an incoming consent-pairing stream (`P2` preface already read by
 /// the transport): rate-limits, surfaces a prompt via the gate for the host
 /// user to accept/reject within the consent timeout, and pins the peer only
-/// on explicit accept. Already-trusted peers are accepted without a prompt.
+/// on explicit accept. This always prompts — already-pinned peers skip
+/// consent only by using a pinned session, never via a pairing request.
 ///
 /// # Errors
 /// Returns [`NetError`] on decline/timeout/rate-limit/disabled consent, a
@@ -553,16 +554,14 @@ pub async fn handle_pairing_request_as_server(
         };
     }
 
-    // Consent is only needed the first time: a pinned, non-revoked peer is
-    // accepted immediately (it could open a pinned session anyway).
-    if trust_store.is_trusted(&client_fp) {
-        write_pairing_message(&mut send, &accept_msg).await?;
-        pairing_gate.record_pairing_success(&rate_key);
-        let peer = TrustedPeer::new(client_fp, display_name);
-        trust_store.pin_peer(peer.clone());
-        return Ok(peer);
-    }
-
+    // A pairing *request* always prompts, even from an already-pinned
+    // peer. Pinned peers skip consent only by opening a pinned session
+    // directly (the normal reconnect path); reaching this handler means
+    // the initiator does not trust us (fresh install, deleted pairing on
+    // their side) and is asking to (re-)pair, which the host user must
+    // see and approve. Auto-accepting here made first-time pairing from
+    // the initiator's point of view connect with no popup at all whenever
+    // this side still had an old pin.
     if !pairing_gate.consent_enabled() {
         let _ = reject!(&mut send, PairingRejectReason::Disabled).await;
         return Err(NetError::PairingClosed);

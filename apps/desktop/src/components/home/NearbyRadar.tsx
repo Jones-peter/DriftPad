@@ -21,6 +21,11 @@ interface NearbyRadarProps {
   peers: RadarPeer[];
   /** Key of the peer currently connecting, if any. */
   connectingPeerKey: string | null;
+  /**
+   * True while another computer controls this one: tap-to-connect and
+   * Arrange are hidden (the controlling computer owns the session).
+   */
+  controlled?: boolean;
   onConnectPeer: (peer: RadarPeer) => void;
   onDisconnectPeer: (peer: RadarPeer) => void;
   onArrange: () => void;
@@ -114,6 +119,7 @@ export function NearbyRadar({
   discoveryEnabled,
   peers,
   connectingPeerKey,
+  controlled = false,
   onConnectPeer,
   onDisconnectPeer,
   onArrange,
@@ -142,7 +148,7 @@ export function NearbyRadar({
 
   const handlePeerTap = (peer: RadarPeer) => {
     setSelectedKey(peer.key);
-    if (canTapToConnect(peer)) onConnectPeer(peer);
+    if (!controlled && canTapToConnect(peer)) onConnectPeer(peer);
   };
 
   return (
@@ -206,7 +212,7 @@ export function NearbyRadar({
           if (!placement) return null;
           const connecting = connectingPeerKey === peer.key;
           const label = statusLabel(peer, connecting);
-          const actionHint = canTapToConnect(peer)
+          const actionHint = !controlled && canTapToConnect(peer)
             ? peer.status === "revoked"
               ? t("home.radarTapToRepair")
               : t("home.radarTapToConnect")
@@ -255,7 +261,7 @@ export function NearbyRadar({
             <span>{statusLabel(selected, false)}</span>
           </span>
           <span className="dp-radar-livebar-actions">
-            {selected.status === "connected" && (
+            {selected.status === "connected" && !controlled && (
               <ActionButton size="sm" onClick={onArrange}>
                 {t("action.arrange")}
               </ActionButton>

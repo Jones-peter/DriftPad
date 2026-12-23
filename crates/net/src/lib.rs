@@ -20,7 +20,8 @@ pub use pairing::{
 pub use rate_limit::PairingRateLimiter;
 pub use transport::{
     IncomingQuicEvent, LatencySummary, PeerConnection, PeerDataChannel, PeerDataEvent,
-    PeerHotEvent, PeerInboundEvent, QuicBiStream, QuicEndpoint, benchmark_loopback_quic,
+    PeerHotEvent, PeerInboundEvent, QuicBiStream, QuicEndpoint, SHARE_STREAM_PREFACE,
+    benchmark_loopback_quic,
 };
 pub use trust::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, PendingPairingRequest,

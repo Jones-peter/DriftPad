@@ -198,3 +198,151 @@ export function filterSettingsCatalog(
 export function isSettingLocked(settingId: string, lockedSettings: string[]): boolean {
   return lockedSettings.includes(settingId);
 }
+
+export type DeskHorizontal = "left" | "right" | "aligned";
+export type DeskVertical = "above" | "below" | "aligned";
+
+export interface DeskRelativePosition {
+  horizontal: DeskHorizontal;
+  vertical: DeskVertical;
+  /** e.g. "Right of this computer", "Above-left of this computer". */
+  label: string;
+  /** Direction arrow(s) pointing from this computer toward the peer. */
+  arrow: string;
+}
+
+const REL_TOLERANCE_DIP = 8;
+
+/**
+ * Where a peer monitor sits relative to this computer's monitors (their
+ * union bounding box), in plain words for the Desk page. A peer whose
+ * right edge touches our left edge is "left", and so on; overlapping
+ * ranges on an axis count as aligned on that axis.
+ */
+export function relativePosition(
+  monitor: DeskMonitorEntry,
+  monitors: DeskMonitorEntry[],
+): DeskRelativePosition {
+  const locals = monitors.filter((m) => m.is_local);
+  if (monitor.is_local || locals.length === 0) {
+    return { horizontal: "aligned", vertical: "aligned", label: "This computer", arrow: "" };
+  }
+  const localLeft = Math.min(...locals.map((m) => m.desk_x_dip));
+  const localTop = Math.min(...locals.map((m) => m.desk_y_dip));
+  const localRight = Math.max(
+    ...locals.map(
+      (m) => m.desk_x_dip + computeDipDimensions(m.phys_width, m.phys_height, m.scale_percent).widthDip,
+    ),
+  );
+  const localBottom = Math.max(
+    ...locals.map(
+      (m) =>
+        m.desk_y_dip + computeDipDimensions(m.phys_width, m.phys_height, m.scale_percent).heightDip,
+    ),
+  );
+  const { widthDip, heightDip } = computeDipDimensions(
+    monitor.phys_width,
+    monitor.phys_height,
+    monitor.scale_percent,
+  );
+  const right = monitor.desk_x_dip + widthDip;
+  const bottom = monitor.desk_y_dip + heightDip;
+
+  const horizontal: DeskHorizontal =
+    right <= localLeft + REL_TOLERANCE_DIP
+      ? "left"
+      : monitor.desk_x_dip >= localRight - REL_TOLERANCE_DIP
+        ? "right"
+        : "aligned";
+  const vertical: DeskVertical =
+    bottom <= localTop + REL_TOLERANCE_DIP
+      ? "above"
+      : monitor.desk_y_dip >= localBottom - REL_TOLERANCE_DIP
+        ? "below"
+        : "aligned";
+
+  const cap = (word: string) => word[0]?.toUpperCase() + word.slice(1);
+  let label: string;
+  if (horizontal === "aligned" && vertical === "aligned") {
+    label = "Overlapping this computer";
+  } else if (vertical === "aligned") {
+    label = `${cap(horizontal)} of this computer`;
+  } else if (horizontal === "aligned") {
+    label = `${cap(vertical)} this computer`;
+  } else {
+    label = `${cap(vertical)}-${horizontal} of this computer`;
+  }
+  const arrow =
+    (vertical === "above" ? "↑" : vertical === "below" ? "↓" : "") +
+    (horizontal === "left" ? "←" : horizontal === "right" ? "→" : "");
+  return { horizontal, vertical, label, arrow };
+}
+
+export interface DeskCanvasFit {
+  /** CSS pixels per desk DIP. */
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * Fits every monitor inside the stage, centred, whatever side of this
+ * computer a peer sits on. (The old fixed origin clipped peers arranged
+ * to the left/above — negative desk coordinates landed off-canvas.)
+ */
+export function fitDeskCanvas(
+  monitors: DeskMonitorEntry[],
+  stageWidthPx: number,
+  stageHeightPx: number,
+  paddingPx = 28,
+): DeskCanvasFit {
+  if (monitors.length === 0 || stageWidthPx <= 0 || stageHeightPx <= 0) {
+    return { scale: 0.14, offsetX: paddingPx, offsetY: paddingPx };
+  }
+  const minX = Math.min(...monitors.map((m) => m.desk_x_dip));
+  const minY = Math.min(...monitors.map((m) => m.desk_y_dip));
+  const maxX = Math.max(
+    ...monitors.map(
+      (m) => m.desk_x_dip + computeDipDimensions(m.phys_width, m.phys_height, m.scale_percent).widthDip,
+    ),
+  );
+  const maxY = Math.max(
+    ...monitors.map(
+      (m) =>
+        m.desk_y_dip + computeDipDimensions(m.phys_width, m.phys_height, m.scale_percent).heightDip,
+    ),
+  );
+  const boundsW = Math.max(1, maxX - minX);
+  const boundsH = Math.max(1, maxY - minY);
+  const scale = Math.min(
+    (stageWidthPx - paddingPx * 2) / boundsW,
+    (stageHeightPx - paddingPx * 2) / boundsH,
+    0.2,
+  );
+  return {
+    scale,
+    offsetX: (stageWidthPx - boundsW * scale) / 2 - minX * scale,
+    offsetY: (stageHeightPx - boundsH * scale) / 2 - minY * scale,
+  };
+}
+
+/**
+ * Merges a freshly polled desk layout with the one on screen: the
+ * backend decides which monitors exist (new peer monitors appear,
+ * removed ones vanish, sizes/names/online refresh), but positions the
+ * user arranged here win. Without this, the 1.5s snapshot poll — and
+ * the backend re-registering a reconnected peer on the right — would
+ * silently undo the user's arrangement.
+ */
+export function mergeDeskMonitors(
+  current: DeskMonitorEntry[],
+  loaded: DeskMonitorEntry[],
+): DeskMonitorEntry[] {
+  const currentByKey = new Map(current.map((m) => [m.key, m]));
+  return loaded.map((m) => {
+    const existing = currentByKey.get(m.key);
+    return existing
+      ? { ...m, desk_x_dip: existing.desk_x_dip, desk_y_dip: existing.desk_y_dip }
+      : m;
+  });
+}

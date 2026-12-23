@@ -5,6 +5,8 @@ interface StatusBarProps {
   lanAddress: string;
   connectionNumber: string;
   activePeerCount: number;
+  /** e.g. "Connected to Home PC (controlled)"; overrides the generic label. */
+  sessionLabel?: string;
   panicHotkey: string;
   version: string;
 }
@@ -14,6 +16,7 @@ export function StatusBar({
   lanAddress,
   connectionNumber,
   activePeerCount,
+  sessionLabel,
   panicHotkey,
   version,
 }: StatusBarProps) {
@@ -39,9 +42,10 @@ export function StatusBar({
 
       <div className="dp-status-group">
         <span className="dp-status-item">
-          {activePeerCount > 0
-            ? `Screen 1 (Server) · ${activePeerCount} connected`
-            : "Ready on LAN"}
+          {sessionLabel ??
+            (activePeerCount > 0
+              ? `Screen 1 (Server) · ${activePeerCount} connected`
+              : "Ready on LAN")}
         </span>
         <span className="dp-sep" aria-hidden="true" />
         <span className="dp-status-item dp-mono">{panicHotkey}</span>

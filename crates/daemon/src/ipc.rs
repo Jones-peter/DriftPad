@@ -106,6 +106,24 @@ pub struct HealthStatus {
     pub input_button_events: u64,
     /// Cumulative ordered control messages forwarded.
     pub input_control_messages: u64,
+    /// Keys captured by the local OS hook (server side).
+    #[serde(default)]
+    pub keys_captured: u64,
+    /// Captured keys forwarded to the active remote peer.
+    #[serde(default)]
+    pub keys_forwarded: u64,
+    /// Captured keys dropped because the peer link was down.
+    #[serde(default)]
+    pub keys_dropped_link: u64,
+    /// Keys received from a controlling peer (client side).
+    #[serde(default)]
+    pub keys_received: u64,
+    /// Received keys successfully injected into the local OS.
+    #[serde(default)]
+    pub keys_injected: u64,
+    /// Received keys whose OS injection failed.
+    #[serde(default)]
+    pub key_inject_failures: u64,
 }
 
 impl From<InputCountersSnapshot> for HealthStatus {
@@ -115,6 +133,12 @@ impl From<InputCountersSnapshot> for HealthStatus {
             input_key_events: c.key_events,
             input_button_events: c.button_events,
             input_control_messages: c.control_messages,
+            keys_captured: c.keys_captured,
+            keys_forwarded: c.keys_forwarded,
+            keys_dropped_link: c.keys_dropped_link,
+            keys_received: c.keys_received,
+            keys_injected: c.keys_injected,
+            key_inject_failures: c.key_inject_failures,
             ..Self::default()
         }
     }
@@ -326,7 +350,27 @@ impl DaemonIpcState {
         }
     }
 
-    /// Replaces any preview/stale entries for `peer_id_hex` with the live remote computer's monitors.
+    /// Marks this computer as `"client"` (being controlled) and persists
+    /// the role. Called when a pinned peer connects inbound, mirroring
+    /// [`Self::set_role_server`] on outbound connect, so the UI can show
+    /// the controlled state instead of a stale server role.
+    pub fn set_role_client(&self) {
+        if let Ok(mut guard) = self.config.write()
+            && guard.role != "client"
+        {
+            guard.role = "client".to_owned();
+            let _ = guard.save_to_dir(&self.data_dir);
+        }
+    }
+
+    /// Registers the live remote computer's monitors on the desk.
+    ///
+    /// A monitor that already has an arranged position keeps it: this runs
+    /// on every (re)connect, and resetting a reconnected peer to the right
+    /// of everything silently undid the user's desk arrangement, so
+    /// crossing kept happening on the right edge no matter where the peer
+    /// was arranged. Only genuinely new monitors get a default position
+    /// (right of the current desk extent).
     pub fn register_remote_monitors(
         &self,
         peer_id_hex: &str,
@@ -334,6 +378,14 @@ impl DaemonIpcState {
         monitors: &[driftpad_protocol::MonitorSpec],
     ) {
         if let Ok(mut guard) = self.config.write() {
+            // Remember arranged positions of this peer's monitors before
+            // replacing the entries with fresh geometry.
+            let arranged: std::collections::BTreeMap<u32, (i32, i32)> = guard
+                .desk_monitors
+                .iter()
+                .filter(|m| m.peer_id_hex == peer_id_hex)
+                .map(|m| (m.monitor_id, (m.desk_x_dip, m.desk_y_dip)))
+                .collect();
             guard
                 .desk_monitors
                 .retain(|m| m.peer_id_hex != "preview" && m.peer_id_hex != peer_id_hex);
@@ -348,6 +400,11 @@ impl DaemonIpcState {
                 .unwrap_or(1920);
             for m in monitors {
                 let w_dip = driftpad_core::phys_to_dip(m.phys_width, m.scale_percent);
+                let (desk_x_dip, desk_y_dip) =
+                    arranged.get(&m.id.0).copied().unwrap_or((next_x_dip, 0));
+                if !arranged.contains_key(&m.id.0) {
+                    next_x_dip = next_x_dip.saturating_add(w_dip);
+                }
                 guard.desk_monitors.push(crate::config::DeskMonitorEntry {
                     key: format!("{peer_id_hex}:{}", m.id.0),
                     peer_id_hex: peer_id_hex.to_owned(),
@@ -356,12 +413,11 @@ impl DaemonIpcState {
                     phys_width: m.phys_width,
                     phys_height: m.phys_height,
                     scale_percent: m.scale_percent,
-                    desk_x_dip: next_x_dip,
-                    desk_y_dip: 0,
+                    desk_x_dip,
+                    desk_y_dip,
                     is_local: false,
                     online: true,
                 });
-                next_x_dip = next_x_dip.saturating_add(w_dip);
             }
             let _ = guard.save_to_dir(&self.data_dir);
         }
@@ -369,6 +425,11 @@ impl DaemonIpcState {
 
     /// Synchronizes local `desk_monitors` entries with the OS's currently attached displays
     /// (supporting extended external monitors plugged in or unplugged at any time).
+    ///
+    /// Arranged positions of known local monitors are preserved: this runs
+    /// on every UI snapshot poll, and overwriting `desk_x_dip/desk_y_dip`
+    /// with OS coordinates reset the user's arrangement within seconds.
+    /// Only newly attached displays start at their OS position.
     pub fn sync_local_monitors(&self) {
         let Ok(backend) = native_monitor_backend() else {
             return;
@@ -388,18 +449,28 @@ impl DaemonIpcState {
                 .cloned()
                 .collect();
             let multi = list.len() > 1;
+            let arranged: std::collections::BTreeMap<u32, (i32, i32)> = guard
+                .desk_monitors
+                .iter()
+                .filter(|m| m.is_local)
+                .map(|m| (m.monitor_id, (m.desk_x_dip, m.desk_y_dip)))
+                .collect();
             let mut updated_local = Vec::with_capacity(list.len());
             for (idx, m) in list.into_iter().enumerate() {
-                let x_dip = if m.phys_x >= 0 {
+                let os_x_dip = if m.phys_x >= 0 {
                     driftpad_core::phys_to_dip(m.phys_x as u32, m.scale_percent)
                 } else {
                     -driftpad_core::phys_to_dip(m.phys_x.unsigned_abs(), m.scale_percent)
                 };
-                let y_dip = if m.phys_y >= 0 {
+                let os_y_dip = if m.phys_y >= 0 {
                     driftpad_core::phys_to_dip(m.phys_y as u32, m.scale_percent)
                 } else {
                     -driftpad_core::phys_to_dip(m.phys_y.unsigned_abs(), m.scale_percent)
                 };
+                let (x_dip, y_dip) = arranged
+                    .get(&m.id.0)
+                    .copied()
+                    .unwrap_or((os_x_dip, os_y_dip));
                 let label = if multi {
                     format!("{host_name} · Display {}", idx + 1)
                 } else {
@@ -595,6 +666,23 @@ impl DaemonIpcState {
             DaemonCommand::SaveConfig { mut config } => {
                 apply_managed_policy(&self.policy, &mut config.settings);
                 if let Ok(mut guard) = self.config.write() {
+                    // The UI edits a snapshot of the config and saves it
+                    // back whole; its desk list can be stale (a peer may
+                    // have connected and registered monitors since). The
+                    // backend owns which monitors exist, the UI owns
+                    // where they are arranged: apply submitted positions
+                    // to known entries and keep entries the snapshot
+                    // never saw, instead of letting a stale save delete
+                    // a connected peer from the desk.
+                    let trusted: std::collections::BTreeSet<String> = self
+                        .trust_store
+                        .list_peers()
+                        .into_iter()
+                        .filter(|p| !p.revoked)
+                        .map(|p| p.peer_id_hex)
+                        .collect();
+                    config.desk_monitors =
+                        merge_desk_monitors(&guard.desk_monitors, config.desk_monitors, &trusted);
                     *guard = config.clone();
                 }
                 match config.save_to_dir(&self.data_dir) {
@@ -792,4 +880,111 @@ pub async fn send_ipc_command(
     write_ipc_line(&mut stream, &payload).await?;
     let reply = read_ipc_line(&mut stream).await?;
     serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Merges a UI-submitted desk arrangement into the backend's desk list.
+///
+/// Existence is backend-owned: entries already known to the backend are
+/// kept even if the submitted snapshot predates them, with their arranged
+/// position updated from the submission when present. Submitted entries
+/// the backend does not know are kept only for the local machine or a
+/// currently trusted peer, so a stale snapshot cannot resurrect a deleted
+/// or revoked peer (or a `preview` placeholder) onto the desk.
+fn merge_desk_monitors(
+    existing: &[crate::config::DeskMonitorEntry],
+    submitted: Vec<crate::config::DeskMonitorEntry>,
+    trusted_peer_ids: &std::collections::BTreeSet<String>,
+) -> Vec<crate::config::DeskMonitorEntry> {
+    let submitted_positions: std::collections::BTreeMap<&str, (i32, i32)> = submitted
+        .iter()
+        .map(|m| (m.key.as_str(), (m.desk_x_dip, m.desk_y_dip)))
+        .collect();
+    let mut merged: Vec<crate::config::DeskMonitorEntry> = existing
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            if let Some(&(x, y)) = submitted_positions.get(entry.key.as_str()) {
+                entry.desk_x_dip = x;
+                entry.desk_y_dip = y;
+            }
+            entry
+        })
+        .collect();
+    for entry in submitted {
+        if merged.iter().any(|m| m.key == entry.key) {
+            continue;
+        }
+        if entry.peer_id_hex == "local" || trusted_peer_ids.contains(&entry.peer_id_hex) {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod desk_merge_tests {
+    use super::merge_desk_monitors;
+    use crate::config::DeskMonitorEntry;
+    use std::collections::BTreeSet;
+
+    fn entry(key: &str, peer: &str, x: i32, y: i32) -> DeskMonitorEntry {
+        DeskMonitorEntry {
+            key: key.to_owned(),
+            peer_id_hex: peer.to_owned(),
+            machine_name: peer.to_owned(),
+            monitor_id: 1,
+            phys_width: 1920,
+            phys_height: 1080,
+            scale_percent: 100,
+            desk_x_dip: x,
+            desk_y_dip: y,
+            is_local: peer == "local",
+            online: true,
+        }
+    }
+
+    #[test]
+    fn stale_save_keeps_backend_peer_and_applies_arranged_positions() {
+        // Backend registered the peer on connect (right side); the UI
+        // snapshot predates that and only knows the local monitor, which
+        // the user dragged. Saving must not delete the peer.
+        let existing = vec![
+            entry("local:1", "local", 0, 0),
+            entry("peer1:1", "peer1", 1920, 0),
+        ];
+        let submitted = vec![entry("local:1", "local", 1920, 0)];
+        let trusted: BTreeSet<String> = ["peer1".to_owned()].into_iter().collect();
+        let merged = merge_desk_monitors(&existing, submitted, &trusted);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].desk_x_dip, 1920, "submitted position applied");
+        assert_eq!(merged[1].desk_x_dip, 1920, "backend peer kept");
+    }
+
+    #[test]
+    fn arranged_peer_position_from_submission_wins() {
+        let existing = vec![
+            entry("local:1", "local", 0, 0),
+            entry("peer1:1", "peer1", 1920, 0),
+        ];
+        // User arranged the peer on the left / above.
+        let submitted = vec![
+            entry("local:1", "local", 0, 0),
+            entry("peer1:1", "peer1", -1920, -1080),
+        ];
+        let trusted: BTreeSet<String> = ["peer1".to_owned()].into_iter().collect();
+        let merged = merge_desk_monitors(&existing, submitted, &trusted);
+        assert_eq!((merged[1].desk_x_dip, merged[1].desk_y_dip), (-1920, -1080));
+    }
+
+    #[test]
+    fn stale_save_cannot_resurrect_deleted_or_preview_peers() {
+        let existing = vec![entry("local:1", "local", 0, 0)];
+        let submitted = vec![
+            entry("local:1", "local", 0, 0),
+            entry("gone:1", "gone", 1920, 0),
+            entry("preview:1", "preview", 3840, 0),
+        ];
+        let merged = merge_desk_monitors(&existing, submitted, &BTreeSet::new());
+        assert_eq!(merged.len(), 1, "only the local monitor survives");
+    }
 }

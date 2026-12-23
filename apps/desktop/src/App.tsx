@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppHeader, type ActiveTab } from "./components/shell/AppHeader";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
@@ -34,6 +34,50 @@ import { DeskPage } from "./pages/DeskPage";
 import { HomePage } from "./pages/HomePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TransfersPage, type QueuedTransfer } from "./pages/TransfersPage";
+import { mergeDeskMonitors } from "./deskLayout";
+import { deriveSessionRole } from "./sessionRole";
+
+/** Dev-only preview flags (?clientMock=1, ?pairingMock=1); never in production. */
+function devPreviewFlag(name: string): boolean {
+  return (
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get(name) === "1"
+  );
+}
+
+/**
+ * Dev-only "this computer is controlled by Home PC" preview data, so the
+ * client-connected state can be screenshotted without a second machine.
+ */
+function devClientMock() {
+  if (!devPreviewFlag("clientMock")) return null;
+  const peer = {
+    peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    display_name: "Home PC",
+    paired_at_unix_s: 0,
+    revoked: false,
+  };
+  const snapshot = createFallbackSnapshot();
+  snapshot.config.role = "client";
+  snapshot.peers = [peer];
+  return {
+    snapshot,
+    metrics: [
+      {
+        peer_id_hex: peer.peer_id_hex,
+        screen_number: 1,
+        connected: true,
+        rtt_ms: 3,
+        motion_coalesced: 0,
+        enter_acked: true,
+        injection_failures: 0,
+        direction: "inbound",
+        display_name: "Home PC",
+      },
+    ] as LivePeerMetric[],
+  };
+}
 
 export function App() {
   // Standalone desktop-wide Identify overlay window mode (?identify=N&name=...)
@@ -55,30 +99,43 @@ export function App() {
 }
 
 function MainApp() {
+  const clientMock = useMemo(devClientMock, []);
   const [isLoading, setIsLoading] = useState(true);
-  const [snapshot, setSnapshot] = useState<UiSnapshotData>(() => createFallbackSnapshot());
+  const [snapshot, setSnapshot] = useState<UiSnapshotData>(
+    () => clientMock?.snapshot ?? createFallbackSnapshot(),
+  );
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
-  const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>(clientMock?.metrics ?? []);
   const [transfersPaused, setTransfersPausedState] = useState(false);
-  const [activeTab, setActiveTab] = useState<ActiveTab>("home");
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    // Dev preview deep-link (?tab=transfers) for screenshots.
+    const tab = import.meta.env.DEV
+      ? new URLSearchParams(window.location.search).get("tab")
+      : null;
+    return tab === "arrange" || tab === "transfers" || tab === "settings" ? tab : "home";
+  });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pendingPairing, setPendingPairing] = useState<PendingPairingRequest | null>(() =>
-    // Dev-only consent-dialog preview (?pairingMock=1); never in production.
-    import.meta.env.DEV &&
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("pairingMock") === "1"
+    devPreviewFlag("pairingMock")
       ? {
           id: 0,
           peer_name: "Studio Laptop",
           fingerprint_hex: "",
-          remote_address: "192.168.1.42",
+          remote_address: "192.168.1.42:24800",
           confirmation_code: "418 207",
-          expires_at_unix_s: 0,
+          expires_at_unix_s: Math.floor(Date.now() / 1000) + 30,
         }
       : null,
   );
+  const [pairingResponding, setPairingResponding] = useState(false);
+  const [pairingNowS, setPairingNowS] = useState(() => Math.floor(Date.now() / 1000));
+  // Config editing/persistence bookkeeping (see updateConfig/mergeSnapshot).
+  const configRef = useRef<DaemonPersistentConfig>(snapshot.config);
+  const lastConfigEditRef = useRef(0);
+  const persistTimerRef = useRef<number | undefined>(undefined);
+  const hydratedRef = useRef(false);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -92,6 +149,35 @@ function MainApp() {
     }, 5000);
   }, []);
 
+  /**
+   * Merges a polled snapshot with local state. Backend-owned fields
+   * (peers, role, listener status, which monitors exist) always refresh
+   * — the old poll discarded the whole polled config, so a peer that
+   * connected to us, a role change, or newly registered peer monitors
+   * never appeared. Locally arranged desk positions and just-edited
+   * settings win over the poll so an in-flight save is not reverted.
+   */
+  const mergeSnapshot = useCallback((prev: UiSnapshotData, loaded: UiSnapshotData) => {
+    if (!hydratedRef.current) {
+      configRef.current = loaded.config;
+      return loaded;
+    }
+    const recentlyEdited = Date.now() - lastConfigEditRef.current < 4000;
+    const mergedConfig: DaemonPersistentConfig = {
+      ...loaded.config,
+      machine_name: recentlyEdited ? prev.config.machine_name : loaded.config.machine_name,
+      settings: recentlyEdited ? prev.config.settings : loaded.config.settings,
+      desk_monitors: mergeDeskMonitors(prev.config.desk_monitors, loaded.config.desk_monitors),
+    };
+    configRef.current = mergedConfig;
+    return { ...loaded, config: mergedConfig };
+  }, []);
+
+  const refreshSnapshot = useCallback(async () => {
+    const loaded = await fetchUiSnapshot();
+    setSnapshot((prev) => mergeSnapshot(prev, loaded));
+  }, [mergeSnapshot]);
+
   useEffect(() => {
     let active = true;
     const minDelay = new Promise((resolve) => window.setTimeout(resolve, 350));
@@ -99,12 +185,20 @@ function MainApp() {
       fetchUiSnapshot(),
       fetchDiscoveredLanPeers(),
       fetchLivePeerMetrics(),
+      fetchPendingPairingRequest(),
       minDelay,
-    ]).then(([loaded, nearby, metrics]) => {
+    ]).then(([loaded, nearby, metrics, pending]) => {
       if (!active) return;
-      setSnapshot(loaded);
-      setDiscoveredPeers(nearby);
-      setLiveMetrics(metrics);
+      if (!clientMock) {
+        setSnapshot(loaded);
+        configRef.current = loaded.config;
+        setDiscoveredPeers(nearby);
+        setLiveMetrics(metrics);
+      }
+      hydratedRef.current = true;
+      if (pending !== undefined && !devPreviewFlag("pairingMock")) {
+        setPendingPairing(pending);
+      }
       setIsLoading(false);
       if (loaded.quic_error) {
         pushToast("error", "QUIC listener error", loaded.quic_error);
@@ -114,23 +208,22 @@ function MainApp() {
     const pollId = window.setInterval(() => {
       // Refresh the snapshot too, so inbound pairings/connections show up on
       // the home radar (trusted-peer names, own status) without a manual action.
-      void fetchUiSnapshot().then((loaded) => {
-        // Keep the local config: it is edited optimistically in Settings/Desk
-        // and persisted async, so a poll must not revert an in-flight edit.
-        if (active) setSnapshot((prev) => ({ ...loaded, config: prev.config }));
-      });
-      void fetchDiscoveredLanPeers().then((nearby) => {
-        if (active) setDiscoveredPeers(nearby);
-      });
-      void fetchLivePeerMetrics().then((metrics) => {
-        if (active) setLiveMetrics(metrics);
-      });
+      if (!clientMock) {
+        void fetchUiSnapshot().then((loaded) => {
+          if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
+        });
+        void fetchDiscoveredLanPeers().then((nearby) => {
+          if (active) setDiscoveredPeers(nearby);
+        });
+        void fetchLivePeerMetrics().then((metrics) => {
+          if (active) setLiveMetrics(metrics);
+        });
+      }
       void fetchPendingPairingRequest().then((req) => {
-        // Keep the dev-only preview (?pairingMock=1) from being polled away.
-        const devPreview =
-          import.meta.env.DEV &&
-          new URLSearchParams(window.location.search).get("pairingMock") === "1";
-        if (active && !devPreview) setPendingPairing(req);
+        // undefined = transient invoke failure: keep showing the modal.
+        if (active && req !== undefined && !devPreviewFlag("pairingMock")) {
+          setPendingPairing(req);
+        }
       });
     }, 1500);
 
@@ -174,7 +267,7 @@ function MainApp() {
       window.clearInterval(pollId);
       if (unlistenTransfer) unlistenTransfer();
     };
-  }, [pushToast]);
+  }, [pushToast, mergeSnapshot, clientMock]);
 
   const copyText = (key: string, value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -188,12 +281,94 @@ function MainApp() {
     void triggerIdentifyBroadcast();
   };
 
-  const updateConfig = (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => {
-    setSnapshot((prev) => {
-      const nextConfig = updater(prev.config);
-      void persistUiConfig(nextConfig);
-      return { ...prev, config: nextConfig };
+  // Live countdown on the consent modal (request auto-rejects at expiry).
+  useEffect(() => {
+    if (!pendingPairing) return;
+    setPairingNowS(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(
+      () => setPairingNowS(Math.floor(Date.now() / 1000)),
+      500,
+    );
+    return () => window.clearInterval(id);
+  }, [pendingPairing]);
+
+  const respondToPendingPairing = async (accept: boolean) => {
+    if (!pendingPairing || pairingResponding) return;
+    const request = pendingPairing;
+    setPairingResponding(true);
+    try {
+      const resolved = await respondToPairingRequest(request.id, accept);
+      setPendingPairing(null);
+      if (!resolved) {
+        // The 30s window closed (or it was already resolved) before the
+        // click landed — never claim a pairing happened when it did not.
+        pushToast(
+          "warn",
+          "Pairing request expired",
+          `Ask ${request.peer_name} to connect again.`,
+        );
+      } else if (accept) {
+        pushToast("ok", "Pairing accepted", `${request.peer_name} is now trusted.`);
+      } else {
+        pushToast("warn", "Pairing rejected");
+      }
+    } finally {
+      setPairingResponding(false);
+    }
+  };
+
+  // Escape rejects the consent prompt, like dismissing a system dialog.
+  useEffect(() => {
+    if (!pendingPairing) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") void respondToPendingPairing(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+    // respondToPendingPairing reads current state; rebind per request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPairing, pairingResponding]);
+
+  /**
+   * Applies a config edit locally and persists it via save_ui_config.
+   * Saves are debounced: dragging a monitor on the Desk page fires an
+   * edit per pointer-move, and each save rewrites config.json on disk.
+   * Desk drag-end / keyboard nudges call flushConfigPersist for an
+   * immediate, exact save of the final arrangement.
+   */
+  const persistConfigSoon = useCallback(
+    (config: DaemonPersistentConfig) => {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = window.setTimeout(() => {
+        void persistUiConfig(config).catch((err: unknown) => {
+          pushToast(
+            "error",
+            "Could not save settings",
+            err instanceof Error ? err.message : "The configuration was not persisted.",
+          );
+        });
+      }, 400);
+    },
+    [pushToast],
+  );
+
+  const flushConfigPersist = useCallback(() => {
+    window.clearTimeout(persistTimerRef.current);
+    void persistUiConfig(configRef.current).catch((err: unknown) => {
+      pushToast(
+        "error",
+        "Could not save arrangement",
+        err instanceof Error ? err.message : "The configuration was not persisted.",
+      );
     });
+  }, [pushToast]);
+
+  const updateConfig = (updater: (prev: DaemonPersistentConfig) => DaemonPersistentConfig) => {
+    const nextConfig = updater(configRef.current);
+    configRef.current = nextConfig;
+    lastConfigEditRef.current = Date.now();
+    setSnapshot((prev) => ({ ...prev, config: nextConfig }));
+    persistConfigSoon(nextConfig);
   };
 
   if (isLoading) {
@@ -201,6 +376,15 @@ function MainApp() {
   }
 
   const liveConnectedCount = liveMetrics.filter((m) => m.connected).length;
+  const session = deriveSessionRole({
+    configRole: snapshot.config.role,
+    peers: snapshot.peers,
+    metrics: liveMetrics,
+    discovered: discoveredPeers,
+  });
+  const pairingSecondsLeft = pendingPairing
+    ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
+    : 0;
 
   return (
     <div className="dp-shell">
@@ -229,6 +413,12 @@ function MainApp() {
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to pair</h2>
             <p className="dp-modal-sub">
               It will control this computer's mouse and keyboard.
+              {pendingPairing.remote_address && (
+                <>
+                  {" "}
+                  From <span className="dp-mono">{pendingPairing.remote_address}</span>.
+                </>
+              )}
             </p>
             <div className="dp-modal-code">
               <span className="dp-modal-code-label">Confirmation code</span>
@@ -236,26 +426,21 @@ function MainApp() {
                 {pendingPairing.confirmation_code}
               </span>
               <span className="dp-modal-code-hint">
-                Accept only if this matches the other computer. Auto-rejects in 30s.
+                Accept only if this matches the other computer. Auto-rejects in{" "}
+                {pairingSecondsLeft}s.
               </span>
             </div>
             <div className="dp-modal-actions">
               <ActionButton
-                onClick={() => {
-                  void respondToPairingRequest(pendingPairing.id, false);
-                  setPendingPairing(null);
-                  pushToast("warn", "Pairing rejected");
-                }}
+                disabled={pairingResponding}
+                onClick={() => void respondToPendingPairing(false)}
               >
                 Reject
               </ActionButton>
               <ActionButton
                 variant="primary"
-                onClick={() => {
-                  void respondToPairingRequest(pendingPairing.id, true);
-                  setPendingPairing(null);
-                  pushToast("ok", "Pairing accepted", `${pendingPairing.peer_name} is now trusted.`);
-                }}
+                disabled={pairingResponding}
+                onClick={() => void respondToPendingPairing(true)}
               >
                 Accept
               </ActionButton>
@@ -274,26 +459,26 @@ function MainApp() {
             onCopy={copyText}
             onConnect={async (num, ip) => {
               const msg = await connectByConnectionNumber(num, ip);
-              setSnapshot(await fetchUiSnapshot());
+              await refreshSnapshot();
               setLiveMetrics(await fetchLivePeerMetrics());
               return msg;
             }}
             onArrange={() => setActiveTab("arrange")}
             onDisconnectPeer={async (peerIdHex) => {
               await disconnectPeer(peerIdHex);
-              setSnapshot(await fetchUiSnapshot());
+              await refreshSnapshot();
               setLiveMetrics(await fetchLivePeerMetrics());
               pushToast("info", "Disconnected");
             }}
             onRevokePeer={async (peerIdHex) => {
               await revokePeer(peerIdHex);
-              setSnapshot(await fetchUiSnapshot());
+              await refreshSnapshot();
               setLiveMetrics(await fetchLivePeerMetrics());
               pushToast("warn", "Device revoked");
             }}
             onDeletePeer={async (peerIdHex) => {
               await deletePeer(peerIdHex);
-              setSnapshot(await fetchUiSnapshot());
+              await refreshSnapshot();
               setLiveMetrics(await fetchLivePeerMetrics());
               pushToast("info", "Device removed");
             }}
@@ -307,12 +492,14 @@ function MainApp() {
             onMonitorsChange={(next) =>
               updateConfig((cfg) => ({ ...cfg, desk_monitors: next }))
             }
+            onMonitorsCommit={flushConfigPersist}
             onIdentify={triggerIdentify}
           />
         )}
 
         {activeTab === "transfers" && (
           <TransfersPage
+            session={session}
             peers={snapshot.peers}
             liveMetrics={liveMetrics}
             transfers={transfers}
@@ -353,6 +540,13 @@ function MainApp() {
         lanAddress={snapshot.local_lan_address}
         connectionNumber={snapshot.connection_number}
         activePeerCount={liveConnectedCount}
+        sessionLabel={
+          session.controlledBy.length > 0
+            ? `Connected to ${session.controlledBy.map((peer) => peer.name).join(", ")} (controlled)`
+            : session.controlling.length > 0
+              ? `Controlling ${session.controlling.map((peer) => peer.name).join(", ")}`
+              : undefined
+        }
         panicHotkey={snapshot.config.settings.panic_hotkey}
         version={snapshot.version}
       />

@@ -3,9 +3,16 @@
 //! The live switching engine is in the desktop session bridge; a second
 //! pure engine here was removed because production never used it.
 
+pub mod layout;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use driftpad_protocol::HidUsage;
+
+pub use layout::{
+    CrossingCandidate, CrossingResolution, DeskRect, ENTRY_INSET_PX, MAX_SEAM_GAP_DIP,
+    resolve_crossing,
+};
 
 /// USB HID usage for Escape.
 pub const HID_ESCAPE: HidUsage = HidUsage(0x29);
@@ -15,6 +22,54 @@ pub const HID_LEFT_CTRL: HidUsage = HidUsage(0xE0);
 pub const HID_LEFT_SHIFT: HidUsage = HidUsage(0xE1);
 /// USB HID usage for Left Alt.
 pub const HID_LEFT_ALT: HidUsage = HidUsage(0xE2);
+
+/// Where a captured key event goes, decided by the capture loop's routing
+/// state. Mouse motion and keys share the `active_remote` gate; this makes
+/// the key-specific decision (and its drop reasons) explicit and testable
+/// instead of an inline `if let` that silently discards keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRoute {
+    /// Forward to the active remote peer over the ordered control stream.
+    Forward,
+    /// Cursor is local: the key belongs to this machine (normal typing).
+    Local,
+    /// Cursor is remote but the peer link is missing/closed: the key is
+    /// lost and must be counted/logged, never silently swallowed.
+    DropLinkDown,
+}
+
+/// Decides the route for one captured key event.
+#[must_use]
+pub const fn route_key(active_remote: bool, peer_link_up: bool) -> KeyRoute {
+    if !active_remote {
+        KeyRoute::Local
+    } else if peer_link_up {
+        KeyRoute::Forward
+    } else {
+        KeyRoute::DropLinkDown
+    }
+}
+
+/// Bit position of a modifier usage (`0xE0..=0xE7`) in a held-modifiers
+/// mask, or `None` for non-modifier keys.
+#[must_use]
+pub const fn modifier_bit(usage: HidUsage) -> Option<u8> {
+    if usage.0 >= 0xE0 && usage.0 <= 0xE7 {
+        Some((usage.0 - 0xE0) as u8)
+    } else {
+        None
+    }
+}
+
+/// Modifier usage for a held-modifiers mask bit (`0..=7`).
+#[must_use]
+pub const fn modifier_usage(bit: u8) -> Option<HidUsage> {
+    if bit < 8 {
+        Some(HidUsage(0xE0 + bit as u16))
+    } else {
+        None
+    }
+}
 
 /// Converts a physical pixel length to device-independent pixels at `scale_percent`.
 #[must_use]
@@ -184,16 +239,23 @@ impl HeldInputSet {
 /// Cumulative input-event counters for health/status reporting.
 ///
 /// Cheap relaxed atomics, safe to increment from the capture hot path
-/// (no allocation, no locking). The desktop session bridge is the intended
-/// producer; until it increments these, status surfaces report zeroes —
-/// see ARCHITECTURE.md. Counters never decrease and wrap only after
-/// 2^64 events.
+/// (no allocation, no locking). The desktop session bridge increments
+/// these on both sides of a session (capture/forward on the server,
+/// receive/inject on the client) so a dead keyboard can be localized to
+/// hook, link, or injection from the status/metrics surfaces. Counters
+/// never decrease and wrap only after 2^64 events.
 #[derive(Debug, Default)]
 pub struct InputCounters {
     motion_datagrams: AtomicU64,
     key_events: AtomicU64,
     button_events: AtomicU64,
     control_messages: AtomicU64,
+    keys_captured: AtomicU64,
+    keys_forwarded: AtomicU64,
+    keys_dropped_link: AtomicU64,
+    keys_received: AtomicU64,
+    keys_injected: AtomicU64,
+    key_inject_failures: AtomicU64,
 }
 
 /// Point-in-time copy of [`InputCounters`].
@@ -207,6 +269,21 @@ pub struct InputCountersSnapshot {
     pub button_events: u64,
     /// Cumulative ordered control messages (Enter/Leave/heartbeat/...).
     pub control_messages: u64,
+    /// Key events seen by the capture loop on this machine (server side).
+    /// Zero while typing remotely means the OS keyboard hook is not
+    /// delivering events — the first thing to check for a dead keyboard.
+    pub keys_captured: u64,
+    /// Captured keys forwarded to the active remote peer.
+    pub keys_forwarded: u64,
+    /// Captured keys lost because the active peer link was missing/closed.
+    pub keys_dropped_link: u64,
+    /// Key events received from a controlling peer (client side).
+    pub keys_received: u64,
+    /// Received keys successfully injected into this machine's OS.
+    pub keys_injected: u64,
+    /// Received keys whose OS injection failed (e.g. `SendInput` blocked
+    /// by UIPI/elevated target or a locked desktop).
+    pub key_inject_failures: u64,
 }
 
 impl InputCounters {
@@ -218,6 +295,12 @@ impl InputCounters {
             key_events: AtomicU64::new(0),
             button_events: AtomicU64::new(0),
             control_messages: AtomicU64::new(0),
+            keys_captured: AtomicU64::new(0),
+            keys_forwarded: AtomicU64::new(0),
+            keys_dropped_link: AtomicU64::new(0),
+            keys_received: AtomicU64::new(0),
+            keys_injected: AtomicU64::new(0),
+            key_inject_failures: AtomicU64::new(0),
         }
     }
 
@@ -241,6 +324,37 @@ impl InputCounters {
         self.control_messages.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records one key event captured from the local OS hook.
+    pub fn record_key_captured(&self) {
+        self.keys_captured.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one captured key forwarded to the active remote peer.
+    pub fn record_key_forwarded(&self) {
+        self.keys_forwarded.fetch_add(1, Ordering::Relaxed);
+        self.key_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one captured key dropped because the peer link was down.
+    pub fn record_key_dropped_link(&self) {
+        self.keys_dropped_link.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one key event received from a controlling peer.
+    pub fn record_key_received(&self) {
+        self.keys_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one received key successfully injected into the local OS.
+    pub fn record_key_injected(&self) {
+        self.keys_injected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one received key whose OS injection failed.
+    pub fn record_key_inject_failure(&self) {
+        self.key_inject_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns a point-in-time copy of all counters.
     #[must_use]
     pub fn snapshot(&self) -> InputCountersSnapshot {
@@ -249,6 +363,12 @@ impl InputCounters {
             key_events: self.key_events.load(Ordering::Relaxed),
             button_events: self.button_events.load(Ordering::Relaxed),
             control_messages: self.control_messages.load(Ordering::Relaxed),
+            keys_captured: self.keys_captured.load(Ordering::Relaxed),
+            keys_forwarded: self.keys_forwarded.load(Ordering::Relaxed),
+            keys_dropped_link: self.keys_dropped_link.load(Ordering::Relaxed),
+            keys_received: self.keys_received.load(Ordering::Relaxed),
+            keys_injected: self.keys_injected.load(Ordering::Relaxed),
+            key_inject_failures: self.key_inject_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -257,7 +377,7 @@ impl InputCounters {
 mod tests {
     use super::{
         DeviceRole, HID_ESCAPE, HID_LEFT_ALT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HeldInputSet,
-        InputCounters, SwitchState, phys_to_dip,
+        InputCounters, KeyRoute, SwitchState, modifier_bit, modifier_usage, phys_to_dip, route_key,
     };
     use driftpad_protocol::HidUsage;
 
@@ -360,5 +480,51 @@ mod tests {
         assert_eq!(snap.key_events, 1);
         assert_eq!(snap.button_events, 1);
         assert_eq!(snap.control_messages, 3);
+    }
+
+    #[test]
+    fn keyboard_counters_track_each_stage_independently() {
+        let counters = InputCounters::new();
+        counters.record_key_captured();
+        counters.record_key_captured();
+        counters.record_key_forwarded();
+        counters.record_key_dropped_link();
+        counters.record_key_received();
+        counters.record_key_injected();
+        counters.record_key_inject_failure();
+        let snap = counters.snapshot();
+        assert_eq!(snap.keys_captured, 2);
+        assert_eq!(snap.keys_forwarded, 1);
+        assert_eq!(snap.key_events, 1, "forwarded keys count as key events");
+        assert_eq!(snap.keys_dropped_link, 1);
+        assert_eq!(snap.keys_received, 1);
+        assert_eq!(snap.keys_injected, 1);
+        assert_eq!(snap.key_inject_failures, 1);
+    }
+
+    #[test]
+    fn key_routing_gate_matches_active_remote_state() {
+        // Local cursor: keys belong to this machine even if a peer is up.
+        assert_eq!(route_key(false, true), KeyRoute::Local);
+        assert_eq!(route_key(false, false), KeyRoute::Local);
+        // Remote cursor + live link: forward (same gate mouse motion uses).
+        assert_eq!(route_key(true, true), KeyRoute::Forward);
+        // Remote cursor + dead link: counted drop, never silent.
+        assert_eq!(route_key(true, false), KeyRoute::DropLinkDown);
+    }
+
+    #[test]
+    fn modifier_bits_round_trip_all_eight_modifiers() {
+        for bit in 0..8u8 {
+            let usage = modifier_usage(bit).unwrap();
+            assert_eq!(usage.0, 0xE0 + u16::from(bit));
+            assert_eq!(modifier_bit(usage), Some(bit));
+        }
+        assert_eq!(
+            modifier_bit(HidUsage(0x04)),
+            None,
+            "letter is not a modifier"
+        );
+        assert_eq!(modifier_usage(8), None);
     }
 }

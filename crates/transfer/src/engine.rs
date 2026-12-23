@@ -308,12 +308,46 @@ pub async fn receive_file_stream<S>(
     stream: &mut S,
     dest_root: &Path,
     policy: &TransferPolicy,
+    on_progress: impl FnMut(&str, u64, u64),
+) -> Result<(PathBuf, u64), TransferError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    receive_file_stream_checked(stream, dest_root, policy, |_| Ok(()), on_progress).await
+}
+
+/// Like [`receive_file_stream`], but `validate_offer` runs on the sender's
+/// offer before any bytes touch disk. Shared-folder downloads use it to pin
+/// every file under the shared folder name and within the announced total.
+///
+/// # Errors
+/// Returns [`TransferError`] on policy rejection, unsafe path, a validator
+/// rejection, truncation, or BLAKE3 mismatch.
+pub async fn receive_file_stream_checked<S>(
+    stream: &mut S,
+    dest_root: &Path,
+    policy: &TransferPolicy,
+    mut validate_offer: impl FnMut(&TransferOffer) -> Result<(), String>,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> Result<(PathBuf, u64), TransferError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let offer: TransferOffer = read_json_frame(stream).await?;
+
+    if let Err(reason) = validate_offer(&offer) {
+        let _ = write_json_frame(
+            stream,
+            &TransferAccept {
+                accepted: false,
+                resume_offset: 0,
+                partial_blake3_hex: None,
+                reject_reason: Some(reason.clone()),
+            },
+        )
+        .await;
+        return Err(TransferError::Rejected(reason));
+    }
 
     if let Err(err) = policy.check_incoming(&offer) {
         let _ = write_json_frame(

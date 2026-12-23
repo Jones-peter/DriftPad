@@ -88,5 +88,20 @@
   "home.connectByNumber": "Enter connection number",
   "home.manualIpToggle": "IP address",
   "home.savedDevices": "Saved devices",
-  "home.moreActions": "More actions"
+  "home.moreActions": "More actions",
+  "home.devices": "Devices",
+  "home.devicesEmpty": "No devices yet. Devices on your network appear here and on the radar.",
+  "home.connectTitle": "Connect by number",
+  "home.connectedTo": "Connected to",
+  "home.controlledBy": "This computer is being controlled by",
+  "home.controlledHint": "Connect options are hidden while another computer controls this one. Disconnect to take back control.",
+  "home.controlling": "Controlling",
+  "home.thisComputerControlled": "Controlled",
+  "home.thisComputerControlling": "Controlling",
+  "transfers.connectedTo": "Connected to",
+  "transfers.controlledHint": "This computer is being controlled. Files you send go to the computer controlling you.",
+  "transfers.controllingHint": "You are controlling this computer from here.",
+  "desk.positionOf": "Position",
+  "desk.noPeer": "Connect a computer and it will appear here to arrange.",
+  "desk.thisComputer": "This computer"
 }
