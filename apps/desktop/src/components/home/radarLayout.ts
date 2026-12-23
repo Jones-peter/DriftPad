@@ -42,6 +42,16 @@ export interface RadarPeer {
   supportsConsentPairing?: boolean;
 }
 
+/** Online = reachable right now. Only these belong on the radar. */
+export function isOnlineRadarPeer(peer: RadarPeer): boolean {
+  return (
+    peer.status === "connected" ||
+    peer.status === "reconnecting" ||
+    peer.status === "online" ||
+    peer.status === "online-paired"
+  );
+}
+
 const STATUS_RANK: Record<RadarPeerStatus, number> = {
   connected: 0,
   reconnecting: 1,
@@ -243,12 +253,12 @@ export interface RadarTilePlacement {
 }
 
 /**
- * Concept-2 tile slots: large device cards sit in the radar corners
+ * Tile slots: small device tiles sit around the radar corners
  * (plus top/bottom centre for 5-6 peers) so they never cover the own
  * device in the middle. Peers arrive pre-sorted by status, so the
  * connected/online devices claim the prominent corner slots first and
  * the layout is stable across discovery polls. Beyond six peers the
- * caller falls back to the ring placement with compact tiles.
+ * caller falls back to the ring placement.
  */
 const TILE_SLOTS: Record<number, RadarTilePlacement[]> = {
   1: [{ xPercent: 74, yPercent: 32 }],

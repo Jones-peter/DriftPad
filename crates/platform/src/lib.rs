@@ -61,6 +61,12 @@ pub enum RawInputEvent {
         dx: i32,
         /// Vertical scroll delta.
         dy: i32,
+        /// `true` if local OS delivery was suppressed at capture time
+        /// (cursor remote): the event must be forwarded, never also
+        /// applied locally. `false` means it already scrolled locally
+        /// and must not be forwarded even if the routing state flips
+        /// before the capture loop drains it.
+        suppressed: bool,
     },
     /// Physical mouse button transition.
     MouseButton {
@@ -68,6 +74,8 @@ pub enum RawInputEvent {
         button: u8,
         /// `true` for pressed, `false` for released.
         pressed: bool,
+        /// Suppression state at capture time; see `MouseWheel`.
+        suppressed: bool,
     },
     /// Physical keyboard key transition using canonical USB HID Usage Page `0x07`.
     Key {
@@ -75,6 +83,10 @@ pub enum RawInputEvent {
         usage: HidUsage,
         /// `true` for key down, `false` for key up.
         pressed: bool,
+        /// Suppression state at capture time; see `MouseWheel`. This
+        /// stamp is what prevents a key pressed in the crossing race
+        /// window from both typing locally and forwarding remotely.
+        suppressed: bool,
     },
     /// OS session locked, entered sleep, or lost secure-input/hook focus.
     SessionDeactivated,
@@ -506,6 +518,14 @@ pub struct KeyboardDiagnostics {
     pub keys_injected: u64,
     /// Remote keys dropped at injection for lack of a scancode mapping.
     pub keys_unmapped_at_injection: u64,
+    /// Physical keys the hook swallowed locally because the cursor was
+    /// remote (hook returned nonzero). While typing on a remote screen
+    /// this must grow together with `keys_captured_by_hook`; captured
+    /// growing without suppressed means keys are leaking locally.
+    pub keys_suppressed_local: u64,
+    /// Physical mouse button/wheel events swallowed locally while the
+    /// cursor was remote.
+    pub mouse_suppressed_local: u64,
 }
 
 /// Returns [`KeyboardDiagnostics`] for this machine.

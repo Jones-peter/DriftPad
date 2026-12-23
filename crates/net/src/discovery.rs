@@ -39,19 +39,33 @@ struct LanBeaconPacket {
     /// Comma-separated capabilities; empty/absent on old clients.
     #[serde(default)]
     caps: String,
+    /// Discover mode (`"connect"` / `"get-connected"`); absent on old
+    /// clients. Advisory display info only — never a trust signal.
+    #[serde(default)]
+    mode: String,
 }
 
 /// Builds the UDP beacon payload. Pure and secret-free by construction:
 /// identifier, name, version, capabilities, port — nothing else.
-fn beacon_payload(connection_digits: &str, display_name: &str, port: u16) -> Vec<u8> {
+fn beacon_payload(connection_digits: &str, display_name: &str, port: u16, mode: &str) -> Vec<u8> {
     serde_json::to_vec(&LanBeaconPacket {
         ver: PROTOCOL_VERSION,
         cid: connection_digits.to_owned(),
         name: display_name.to_owned(),
         port,
         caps: CAP_PAIR_CONSENT_V1.to_owned(),
+        mode: mode.to_owned(),
     })
     .unwrap_or_default()
+}
+
+/// Normalises an advertised Discover mode; unknown/absent stays `None`
+/// so the UI never renders a mode the peer did not actually claim.
+fn parse_discover_mode(mode: &str) -> Option<String> {
+    match mode {
+        "connect" | "get-connected" => Some(mode.to_owned()),
+        _ => None,
+    }
 }
 
 /// mDNS TXT properties: identifier, name, version, capabilities. No secret.
@@ -88,6 +102,12 @@ pub struct DiscoveredLanPeer {
     /// (new hosts reject those — they must upgrade).
     #[serde(default)]
     pub supports_consent_pairing: bool,
+    /// Advertised Discover mode (`"connect"` / `"get-connected"`) from
+    /// the UDP beacon; `None` for old clients and mDNS-only sightings
+    /// (the mDNS TXT record is registered once and cannot track mode
+    /// changes). Advisory only.
+    #[serde(default)]
+    pub discover_mode: Option<String>,
 }
 
 /// Detects the machine's primary local LAN IPv4 address using the OS routing table
@@ -122,6 +142,9 @@ pub struct LanDiscovery {
     service_fullname: Option<String>,
     peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
     beacon_stop: Arc<AtomicBool>,
+    /// Live Discover mode advertised in the UDP beacon; shared with
+    /// the owner (daemon IPC state) so UI mode changes propagate.
+    discover_mode: Arc<RwLock<String>>,
 }
 
 impl core::fmt::Debug for LanDiscovery {
@@ -152,6 +175,30 @@ impl LanDiscovery {
         connection_number: &str,
         port: u16,
     ) -> Result<Self, NetError> {
+        Self::start_with_connection_number_and_mode(
+            enabled,
+            instance_name,
+            connection_number,
+            port,
+            Arc::new(RwLock::new("connect".to_owned())),
+        )
+    }
+
+    /// Like [`Self::start_with_connection_number`], but the UDP beacon
+    /// advertises the live Discover mode from `discover_mode` (shared
+    /// with daemon IPC state; the UI updates it via
+    /// `set_discover_mode`). mDNS TXT does not carry the mode: it is
+    /// registered once and would go stale.
+    ///
+    /// # Errors
+    /// Returns [`NetError::Discovery`] if the mDNS daemon cannot be started or registered.
+    pub fn start_with_connection_number_and_mode(
+        enabled: bool,
+        instance_name: &str,
+        connection_number: &str,
+        port: u16,
+        discover_mode: Arc<RwLock<String>>,
+    ) -> Result<Self, NetError> {
         let peers = Arc::new(RwLock::new(BTreeMap::new()));
         let beacon_stop = Arc::new(AtomicBool::new(false));
         if !enabled {
@@ -160,6 +207,7 @@ impl LanDiscovery {
                 service_fullname: None,
                 peers,
                 beacon_stop,
+                discover_mode,
             });
         }
 
@@ -177,6 +225,7 @@ impl LanDiscovery {
                 digits.clone(),
                 instance_name.to_owned(),
                 port,
+                Arc::clone(&discover_mode),
             );
         }
 
@@ -255,6 +304,7 @@ impl LanDiscovery {
                                 supports_consent_pairing: supports_consent(
                                     resolved.get_property_val_str("caps").unwrap_or_default(),
                                 ),
+                                discover_mode: None,
                             };
                             if let Ok(mut guard) = peers_bg.write() {
                                 guard.insert(cid, peer);
@@ -270,7 +320,18 @@ impl LanDiscovery {
             service_fullname: Some(fullname),
             peers,
             beacon_stop,
+            discover_mode,
         })
+    }
+
+    /// Updates the Discover mode advertised in the UDP beacon.
+    /// Unknown modes are ignored. Advisory only.
+    pub fn set_discover_mode(&self, mode: &str) {
+        if parse_discover_mode(mode).is_some()
+            && let Ok(mut guard) = self.discover_mode.write()
+        {
+            *guard = mode.to_owned();
+        }
     }
 
     /// Returns `true` if LAN discovery is actively advertising.
@@ -318,12 +379,8 @@ fn start_udp_lan_beacon(
     local_digits: String,
     display_name: String,
     quic_port: u16,
+    discover_mode: Arc<RwLock<String>>,
 ) {
-    let payload = beacon_payload(&local_digits, &display_name, quic_port);
-    if payload.is_empty() {
-        return;
-    }
-
     // ONE broadcast target only. Sending to both global and subnet broadcast
     // doubled every packet and, coupled with receive-driven timing below,
     // could self-trigger a broadcast storm that saturates the LAN.
@@ -352,7 +409,16 @@ fn start_udp_lan_beacon(
         let mut next_send = Instant::now();
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next_send {
-                let _ = sock.send_to(&payload, target);
+                // Rebuild per send so a UI mode change is advertised
+                // within one beacon interval.
+                let mode = discover_mode
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "connect".to_owned());
+                let payload = beacon_payload(&local_digits, &display_name, quic_port, &mode);
+                if !payload.is_empty() {
+                    let _ = sock.send_to(&payload, target);
+                }
                 next_send = Instant::now() + Duration::from_millis(1_200);
             }
 
@@ -370,6 +436,7 @@ fn start_udp_lan_beacon(
                         display_name: pkt.name,
                         lan_address: format!("{v4}:{}", pkt.port),
                         supports_consent_pairing: supports_consent(&pkt.caps),
+                        discover_mode: parse_discover_mode(&pkt.mode),
                     };
                     if let Ok(mut guard) = peers.write() {
                         guard.insert(cid, peer);
@@ -386,13 +453,14 @@ mod tests {
 
     #[test]
     fn beacon_payload_contains_no_secret_material() {
-        let payload = beacon_payload("482194703", "Desk-PC", 24800);
+        let payload = beacon_payload("482194703", "Desk-PC", 24800, "get-connected");
         let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         let obj = value.as_object().unwrap();
         // Exact key set: identifier/name/version/caps/port, nothing secret.
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["caps", "cid", "name", "port", "ver"]);
+        assert_eq!(keys, ["caps", "cid", "mode", "name", "port", "ver"]);
+        assert_eq!(obj["mode"], "get-connected");
         for forbidden in ["code", "password", "secret", "token", "key", "pairing_code"] {
             assert!(
                 !obj.contains_key(forbidden),
@@ -417,5 +485,8 @@ mod tests {
         let old = br#"{"ver":1,"cid":"482194703","name":"Old-PC","port":24800}"#;
         let pkt: LanBeaconPacket = serde_json::from_slice(old).unwrap();
         assert!(!supports_consent(&pkt.caps));
+        assert_eq!(parse_discover_mode(&pkt.mode), None);
+        assert_eq!(parse_discover_mode("connect").as_deref(), Some("connect"));
+        assert_eq!(parse_discover_mode("bogus"), None);
     }
 }

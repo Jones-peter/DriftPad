@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::{
-    CrossingCandidate, CrossingResolution, DeskRect, InputCounters, KeyRoute, modifier_bit,
-    modifier_usage, phys_to_dip, resolve_crossing, route_key,
+    CrossingCandidate, CrossingResolution, DeskRect, EdgeHitDecision, InputCounters, KeyRoute,
+    SwitchGate, modifier_bit, modifier_usage, phys_to_dip, resolve_crossing,
 };
 use driftpad_daemon::{AppSettings, DaemonIpcState, LogLevel, log_line};
 use driftpad_net::{
@@ -26,11 +26,11 @@ use driftpad_net::{
     QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{
-    ClipboardBackend, EnterDecision, EnterTracker, MotionCoalescer, NativeClipboardBackend,
-    PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload, is_log_worthy_count,
-    native_cursor_position, native_injection_failure_counts, native_input_capture,
-    native_input_injection, native_keyboard_diagnostics, native_monitor_backend,
-    register_input_wake,
+    ClipboardBackend, EnterDecision, EnterTracker, InputCaptureBackend, MotionCoalescer,
+    NativeClipboardBackend, PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload,
+    is_log_worthy_count, native_cursor_position, native_injection_failure_counts,
+    native_input_capture, native_input_injection, native_keyboard_diagnostics,
+    native_monitor_backend, register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, MonitorId, MonitorSpec, MotionDatagram,
@@ -106,6 +106,17 @@ pub(crate) struct LivePeerMetric {
     pub hook_probes_seen: u64,
     pub hook_reinstalls: u64,
     pub keys_unmapped_at_capture: u64,
+    /// Physical keys the OS hook observed (before routing). Compare
+    /// with `keys_captured` (capture-loop view) to localize ring loss.
+    pub keys_captured_by_hook: u64,
+    /// Keys swallowed locally while remote. Typing on the remote
+    /// screen must grow this together with `keys_forwarded`; captured
+    /// growing without suppressed means keys leak onto this machine.
+    pub keys_suppressed_local: u64,
+    /// Mouse button/wheel events swallowed locally while remote.
+    pub mouse_suppressed_local: u64,
+    /// Mapped keys dropped because the capture ring was full.
+    pub keys_dropped_ring_full: u64,
 }
 
 /// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
@@ -261,7 +272,10 @@ struct InboundClientEntry {
     display_name: String,
 }
 
-type EdgeHitEvent = (String, MonitorId, ScreenEdge, u16);
+/// (peer id, monitor, edge, normalized position, entry sequence).
+/// The entry sequence is load-bearing: stale hits queued from a
+/// previous entry must not bounce a new entry back to local.
+type EdgeHitEvent = (String, MonitorId, ScreenEdge, u16, u64);
 type EdgeHitRxSlot = Arc<Mutex<Option<mpsc::UnboundedReceiver<EdgeHitEvent>>>>;
 
 fn now_unix_ms() -> u64 {
@@ -311,10 +325,23 @@ pub(crate) fn show_desktop_identify_overlay(
     driftpad_platform::show_native_identify_overlay(screen_number, machine_name, 3_000);
 }
 
+/// Warps the local cursor back to where the user crossed from, after
+/// a fail-safe return to local. Without this the cursor is left
+/// parked (hidden) at screen centre and reappears there, looking
+/// like control randomly returned to the middle of the local screen.
+fn warp_to_saved_local_pos(capture: &mut (dyn InputCaptureBackend + Send), gate: &SwitchGate) {
+    if let Some((monitor_id, x, y)) = gate.last_local_pos() {
+        let _ = capture.warp_local_cursor(monitor_id, x, y);
+    }
+}
+
 type CursorStateMap = Arc<RwLock<BTreeMap<String, (MonitorId, i32, i32)>>>;
 
-/// Shared multi-peer Server Hub coordinating one OS input capture hook, 1<->2<->3<->4 graph routing,
-/// auto-reconnect supervisors, silence watchdog, mesh clipboard sync, Identify, and RTT-paced file transfers.
+/// Server Hub coordinating one OS input capture hook, desk graph routing,
+/// auto-reconnect supervisor, silence watchdog, mesh clipboard sync, Identify, and RTT-paced file transfers.
+/// Sessions are one-to-one: at most one connected peer in either
+/// direction (enforced via the pairing gate session slot); additional
+/// connection attempts are refused as busy without disturbing it.
 #[derive(Debug, Clone)]
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
@@ -330,6 +357,10 @@ pub(crate) struct ServerHub {
     pacer: Arc<TransferPacer>,
     /// Network file sharing state (share into the network, download on demand).
     shares: Arc<ShareHub>,
+    /// Pairing gate whose session slot mirrors this hub's connected
+    /// peer, so inbound attempts are busy-rejected at the transport
+    /// while an outbound session is active (and vice versa).
+    pairing_gate: Arc<RwLock<Option<PairingGate>>>,
 }
 
 impl ServerHub {
@@ -349,7 +380,53 @@ impl ServerHub {
             force_local: Arc::new(AtomicBool::new(false)),
             pacer: Arc::new(TransferPacer::new()),
             shares: Arc::new(ShareHub::new()),
+            pairing_gate: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Wires the listener's pairing gate so hub session lifecycle
+    /// (attach/disconnect/inbound end) keeps its one-to-one slot in sync.
+    pub(crate) fn set_pairing_gate(&self, gate: PairingGate) {
+        if let Ok(mut guard) = self.pairing_gate.write() {
+            *guard = Some(gate);
+        }
+    }
+
+    fn gate_claim_outbound(&self, peer_id_hex: &str) -> bool {
+        self.pairing_gate
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|gate| gate.claim_outbound_session(peer_id_hex))
+            })
+            .unwrap_or(true)
+    }
+
+    fn gate_clear_session(&self, peer_id_hex: &str) {
+        if let Ok(guard) = self.pairing_gate.read()
+            && let Some(gate) = guard.as_ref()
+        {
+            gate.clear_session(peer_id_hex);
+        }
+    }
+
+    /// Peer id hex of the currently connected session (either
+    /// direction), if any. Used for the busy pre-check before dialing.
+    #[must_use]
+    pub(crate) fn active_session_peer(&self) -> Option<String> {
+        if let Ok(guard) = self.peers.read()
+            && let Some(peer_id) = guard.keys().next()
+        {
+            return Some(peer_id.clone());
+        }
+        if let Ok(guard) = self.inbound_clients.read()
+            && let Some(peer_id) = guard.keys().next()
+        {
+            return Some(peer_id.clone());
+        }
+        None
     }
 
     /// Forces local control immediately (Panic button / Revoke / Delete).
@@ -419,6 +496,10 @@ impl ServerHub {
                             hook_probes_seen: kb.hook_probes_seen,
                             hook_reinstalls: kb.hook_reinstalls,
                             keys_unmapped_at_capture: kb.keys_unmapped_at_capture,
+                            keys_captured_by_hook: kb.keys_captured_by_hook,
+                            keys_suppressed_local: kb.keys_suppressed_local,
+                            mouse_suppressed_local: kb.mouse_suppressed_local,
+                            keys_dropped_ring_full: kb.keys_dropped_ring_full,
                         }
                     })
                     .collect()
@@ -448,6 +529,10 @@ impl ServerHub {
                     hook_probes_seen: kb.hook_probes_seen,
                     hook_reinstalls: kb.hook_reinstalls,
                     keys_unmapped_at_capture: kb.keys_unmapped_at_capture,
+                    keys_captured_by_hook: kb.keys_captured_by_hook,
+                    keys_suppressed_local: kb.keys_suppressed_local,
+                    mouse_suppressed_local: kb.mouse_suppressed_local,
+                    keys_dropped_ring_full: kb.keys_dropped_ring_full,
                 });
             }
         }
@@ -487,6 +572,8 @@ impl ServerHub {
         if let Ok(mut guard) = self.inbound_clients.write() {
             guard.remove(peer_id_hex);
         }
+        // Free the one-to-one slot: the next connection may prompt.
+        self.gate_clear_session(peer_id_hex);
     }
 
     /// Permanently disconnects a peer (whether outbound Server->Client OR inbound Client<-Server)
@@ -506,6 +593,7 @@ impl ServerHub {
         {
             let _ = entry.stop_tx.send(());
         }
+        self.gate_clear_session(peer_id_hex);
     }
 
     /// Broadcasts `Identify` to Screen 1 (desktop overlay) and every connected remote screen (`2`, `3`, `4`...).
@@ -622,9 +710,15 @@ impl ServerHub {
             let mut local_primary = local_monitors[0];
             let mut monitor_refresh_ticks: u32 = 0;
 
-            let mut active_remote_peer: Option<String> = None;
+            // Single source of truth for local/remote routing: key
+            // forwarding, motion forwarding, and OS suppression all
+            // follow this gate, and its transition rules (stale-hit
+            // rejection, seam hysteresis, silence baseline) are
+            // unit-tested in driftpad-core::switching.
+            let mut gate = SwitchGate::new();
             let mut active_remote_mon = MonitorId(1);
-            let mut entry_seq: u64 = 0;
+            let mut next_entry_seq: u64 = 0;
+            let mut ignored_edge_hits: u64 = 0;
             let mut motion_seq: u32 = 0;
             let mut prev_local_cx: Option<i32> = None;
             let mut prev_local_cy: Option<i32> = None;
@@ -650,12 +744,15 @@ impl ServerHub {
             loop {
                 // Fail-safe #1: Explicit panic/force-local trigger
                 if hub.force_local.swap(false, Ordering::AcqRel)
-                    && let Some(pid) = active_remote_peer.take()
+                    && let Some(left) = gate.leave_to_local(now_unix_ms(), None)
                 {
                     pending_enter = None;
                     let _ = capture.set_suppression(false);
+                    warp_to_saved_local_pos(&mut *capture, &gate);
+                    prev_local_cx = None;
+                    prev_local_cy = None;
                     if let Ok(guard) = hub.peers.read()
-                        && let Some(p) = guard.get(&pid)
+                        && let Some(p) = guard.get(&left.peer_id)
                     {
                         let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
                     }
@@ -666,20 +763,21 @@ impl ServerHub {
                 // reconnects within the window keeps the remote session and is
                 // repaired by the EnterScreen resync below, instead of dumping
                 // the user back locally on every Wi-Fi blip.
-                if let Some(ref pid) = active_remote_peer {
-                    let silent = hub
+                if let Some(pid) = gate.active_peer().map(str::to_owned) {
+                    let last_heartbeat_ms = hub
                         .peers
                         .read()
                         .ok()
                         .and_then(|g| {
-                            g.get(pid).map(|p| {
-                                now_unix_ms()
-                                    .saturating_sub(p.last_heartbeat_rx_ms.load(Ordering::Acquire))
-                                    > SILENCE_FAILSAFE_MS
-                            })
+                            g.get(&pid)
+                                .map(|p| p.last_heartbeat_rx_ms.load(Ordering::Acquire))
                         })
-                        .unwrap_or(true);
-                    if silent {
+                        .unwrap_or(0);
+                    // Measured from max(last heartbeat, entry): a
+                    // heartbeat already stale before crossing must not
+                    // flip control back local a millisecond after a
+                    // successful crossing.
+                    if gate.silence_expired(now_unix_ms(), last_heartbeat_ms, SILENCE_FAILSAFE_MS) {
                         log_line(
                             LogLevel::Warn,
                             "session",
@@ -687,9 +785,12 @@ impl ServerHub {
                                 "silence fail-safe: no heartbeat from {pid} for >{SILENCE_FAILSAFE_MS}ms, returning control locally"
                             ),
                         );
-                        active_remote_peer = None;
+                        gate.leave_to_local(now_unix_ms(), None);
                         pending_enter = None;
                         let _ = capture.set_suppression(false);
+                        warp_to_saved_local_pos(&mut *capture, &gate);
+                        prev_local_cx = None;
+                        prev_local_cy = None;
                     }
                 }
 
@@ -699,7 +800,7 @@ impl ServerHub {
                 // Without this, a lost EnterScreen left mouse datagrams flowing
                 // while every key was silently discarded by the client.
                 if let Some(pending) = pending_enter.as_mut()
-                    && active_remote_peer.as_deref() == Some(pending.peer_id.as_str())
+                    && gate.active_peer() == Some(pending.peer_id.as_str())
                 {
                     let now_ms = now_unix_ms();
                     let entry_state = hub.peers.read().ok().and_then(|g| {
@@ -786,62 +887,97 @@ impl ServerHub {
                         }
                         process_inputs = true;
                     }
-                    Some((from_pid, from_mon_id, hit_edge, norm_pos_q16)) = edge_rx.recv() => {
-                        if active_remote_peer.as_deref() == Some(from_pid.as_str()) {
-                            match resolve_graph_crossing(&state, &hub, &from_pid, from_mon_id, hit_edge, norm_pos_q16) {
-                                Some(CrossingTarget::Remote { peer_id: next_pid, monitor_id, entry_x, entry_y }) => {
-                                    if let Ok(mut cs) = hub.last_cursor_state.write() {
-                                        cs.insert(next_pid.clone(), (monitor_id, entry_x, entry_y));
+                    Some((from_pid, from_mon_id, hit_edge, norm_pos_q16, hit_entry_seq)) = edge_rx.recv() => {
+                        // Stale/duplicate/momentum hits are filtered by
+                        // the gate: only the current entry of the
+                        // current peer, outside the return-edge grace
+                        // window, may move the cursor. Previously any
+                        // queued hit from this peer flipped state, so a
+                        // fast re-crossing bounced straight back local.
+                        match gate.accept_edge_hit(&from_pid, hit_entry_seq, hit_edge, now_unix_ms()) {
+                            EdgeHitDecision::Accept => {
+                                let current_entry_seq = gate.entry_seq();
+                                match resolve_graph_crossing(&state, &hub, &from_pid, from_mon_id, hit_edge, norm_pos_q16) {
+                                    Some(CrossingTarget::Remote { peer_id: next_pid, monitor_id, entry_x, entry_y }) => {
+                                        if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                            cs.insert(next_pid.clone(), (monitor_id, entry_x, entry_y));
+                                        }
+                                        if let Ok(guard) = hub.peers.read()
+                                            && let Some(old_p) = guard.get(&from_pid)
+                                        {
+                                            let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq: current_entry_seq }));
+                                        }
+                                        next_entry_seq = next_entry_seq.saturating_add(1);
+                                        motion_seq = motion_seq.wrapping_add(1);
+                                        // Suppression invariant: remote
+                                        // always means locally suppressed,
+                                        // on every transition path.
+                                        let _ = capture.set_suppression(true);
+                                        gate.enter_remote(
+                                            next_pid.clone(),
+                                            next_entry_seq,
+                                            hit_edge,
+                                            now_unix_ms(),
+                                            None,
+                                        );
+                                        active_remote_mon = monitor_id;
+                                        active_session_gen =
+                                            peer_session_gen(&hub, &next_pid).unwrap_or(0);
+                                        pointer_gain.reset_remainder();
+                                        let pending = PendingEnter {
+                                            peer_id: next_pid,
+                                            monitor_id,
+                                            entry_x,
+                                            entry_y,
+                                            held_modifiers: held_modifiers_mask,
+                                            tracker: EnterTracker::begin(next_entry_seq, now_unix_ms()),
+                                        };
+                                        let baseline = cumulative_motion(
+                                            motion_seq, acc_x, acc_y, acc_sx, acc_sy,
+                                        );
+                                        let _ = send_enter_screen(&hub, &pending, baseline);
+                                        pending_enter = Some(pending);
                                     }
-                                    if let Ok(guard) = hub.peers.read()
-                                        && let Some(old_p) = guard.get(&from_pid)
-                                    {
-                                        let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
+                                    Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
+                                        log_line(
+                                            LogLevel::Info,
+                                            "session",
+                                            &format!(
+                                                "crossing peer {from_pid} {hit_edge:?} edge -> local monitor {} entry=({entry_x},{entry_y})",
+                                                monitor_id.0
+                                            ),
+                                        );
+                                        if let Ok(guard) = hub.peers.read()
+                                            && let Some(old_p) = guard.get(&from_pid)
+                                        {
+                                            let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq: current_entry_seq }));
+                                        }
+                                        // Local re-entry edge is the mating
+                                        // edge of the peer edge just hit.
+                                        gate.leave_to_local(now_unix_ms(), Some(hit_edge.opposite()));
+                                        pending_enter = None;
+                                        if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                            cs.insert("local".to_owned(), (monitor_id, entry_x, entry_y));
+                                        }
+                                        let _ = capture.set_suppression(false);
+                                        let _ = capture.warp_local_cursor(monitor_id, entry_x, entry_y);
+                                        prev_local_cx = None;
+                                        prev_local_cy = None;
                                     }
-                                    entry_seq = entry_seq.saturating_add(1);
-                                    motion_seq = motion_seq.wrapping_add(1);
-                                    active_remote_peer = Some(next_pid.clone());
-                                    active_remote_mon = monitor_id;
-                                    active_session_gen =
-                                        peer_session_gen(&hub, &next_pid).unwrap_or(0);
-                                    pointer_gain.reset_remainder();
-                                    let pending = PendingEnter {
-                                        peer_id: next_pid,
-                                        monitor_id,
-                                        entry_x,
-                                        entry_y,
-                                        held_modifiers: held_modifiers_mask,
-                                        tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
-                                    };
-                                    let baseline = cumulative_motion(
-                                        motion_seq, acc_x, acc_y, acc_sx, acc_sy,
-                                    );
-                                    let _ = send_enter_screen(&hub, &pending, baseline);
-                                    pending_enter = Some(pending);
+                                    None => {}
                                 }
-                                Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
+                            }
+                            decision => {
+                                ignored_edge_hits = ignored_edge_hits.saturating_add(1);
+                                if is_log_worthy_count(ignored_edge_hits) {
                                     log_line(
                                         LogLevel::Info,
                                         "session",
                                         &format!(
-                                            "crossing peer {from_pid} {hit_edge:?} edge -> local monitor {} entry=({entry_x},{entry_y})",
-                                            monitor_id.0
+                                            "ignored edge hit from {from_pid} {hit_edge:?} entry_seq={hit_entry_seq} ({decision:?}, total ignored={ignored_edge_hits})"
                                         ),
                                     );
-                                    if let Ok(guard) = hub.peers.read()
-                                        && let Some(old_p) = guard.get(&from_pid)
-                                    {
-                                        let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
-                                    }
-                                    active_remote_peer = None;
-                                    pending_enter = None;
-                                    if let Ok(mut cs) = hub.last_cursor_state.write() {
-                                        cs.insert("local".to_owned(), (monitor_id, entry_x, entry_y));
-                                    }
-                                    let _ = capture.set_suppression(false);
-                                    let _ = capture.warp_local_cursor(monitor_id, entry_x, entry_y);
                                 }
-                                None => {}
                             }
                         }
                     }
@@ -860,11 +996,14 @@ impl ServerHub {
                     while let Ok(Some(ev)) = capture.poll_event() {
                         match ev {
                             RawInputEvent::SessionDeactivated => {
-                                if let Some(pid) = active_remote_peer.take() {
+                                if let Some(left) = gate.leave_to_local(now_unix_ms(), None) {
                                     pending_enter = None;
                                     let _ = capture.set_suppression(false);
+                                    warp_to_saved_local_pos(&mut *capture, &gate);
+                                    prev_local_cx = None;
+                                    prev_local_cy = None;
                                     if let Ok(guard) = hub.peers.read()
-                                        && let Some(p) = guard.get(&pid)
+                                        && let Some(p) = guard.get(&left.peer_id)
                                     {
                                         let _ = p.tx.send(PeerOutbound::Control(
                                             FastControlMsg::ReleaseAll,
@@ -872,7 +1011,11 @@ impl ServerHub {
                                     }
                                 }
                             }
-                            RawInputEvent::Key { usage, pressed } => {
+                            RawInputEvent::Key {
+                                usage,
+                                pressed,
+                                suppressed,
+                            } => {
                                 counters.record_key_captured();
                                 if let Some(bit) = modifier_bit(usage) {
                                     if pressed {
@@ -886,11 +1029,15 @@ impl ServerHub {
                                     HID_LALT | HID_RALT => alt_down = pressed,
                                     HID_LSHIFT | HID_RSHIFT => shift_down = pressed,
                                     HID_ESC if pressed && ctrl_down && alt_down && shift_down => {
-                                        if let Some(pid) = active_remote_peer.take() {
+                                        if let Some(left) = gate.leave_to_local(now_unix_ms(), None)
+                                        {
                                             pending_enter = None;
                                             let _ = capture.set_suppression(false);
+                                            warp_to_saved_local_pos(&mut *capture, &gate);
+                                            prev_local_cx = None;
+                                            prev_local_cy = None;
                                             if let Ok(guard) = hub.peers.read()
-                                                && let Some(p) = guard.get(&pid)
+                                                && let Some(p) = guard.get(&left.peer_id)
                                             {
                                                 let _ = p.tx.send(PeerOutbound::Control(
                                                     FastControlMsg::ReleaseAll,
@@ -901,65 +1048,86 @@ impl ServerHub {
                                     }
                                     _ => {}
                                 }
-                                // Same active-remote gate as mouse motion,
-                                // made explicit: local keys stay local,
-                                // remote keys forward, and a remote key on
-                                // a dead link is a counted/logged drop.
-                                if route_key(active_remote_peer.is_some(), true)
-                                    == KeyRoute::Forward
-                                    && let Some(ref pid) = active_remote_peer
-                                {
-                                    let sent = hub
-                                        .peers
-                                        .read()
-                                        .ok()
-                                        .and_then(|guard| {
-                                            guard.get(pid).map(|p| {
-                                                p.tx.send(PeerOutbound::Control(
-                                                    FastControlMsg::KeyEvent { usage, pressed },
-                                                ))
-                                                .is_ok()
+                                // Routing follows the suppression stamp
+                                // from capture time plus the gate:
+                                // - not suppressed: the key already
+                                //   typed locally; never forward it
+                                //   (crossing race double-type).
+                                // - suppressed + remote: forward; the
+                                //   hook already swallowed it locally,
+                                //   so it can only type remotely.
+                                // - suppressed + local: state flipped
+                                //   before drain; counted drop, never
+                                //   a late local type or post-Leave
+                                //   forward.
+                                // A disconnected peer counts as link
+                                // down instead of queueing stale keys
+                                // in the supervisor channel to replay
+                                // after a reconnect.
+                                if suppressed {
+                                    let pid = gate.active_peer().map(str::to_owned);
+                                    let sent = pid.as_deref().is_some_and(|pid| {
+                                        hub.peers.read().ok().is_some_and(|guard| {
+                                            guard.get(pid).is_some_and(|p| {
+                                                p.connected.load(Ordering::Acquire)
+                                                    && p.tx
+                                                        .send(PeerOutbound::Control(
+                                                            FastControlMsg::KeyEvent {
+                                                                usage,
+                                                                pressed,
+                                                            },
+                                                        ))
+                                                        .is_ok()
                                             })
                                         })
-                                        .unwrap_or(false);
-                                    if sent {
-                                        counters.record_key_forwarded();
-                                    } else {
-                                        counters.record_key_dropped_link();
-                                        dropped_keys = dropped_keys.saturating_add(1);
-                                        if is_log_worthy_count(dropped_keys) {
-                                            log_line(
-                                                LogLevel::Warn,
-                                                "session",
-                                                &format!(
-                                                    "dropped key event for active remote {pid} (peer link missing/closed, total dropped={dropped_keys})"
-                                                ),
-                                            );
+                                    });
+                                    match gate.key_route(sent) {
+                                        KeyRoute::Forward => {
+                                            counters.record_key_forwarded();
+                                        }
+                                        KeyRoute::DropLinkDown | KeyRoute::Local => {
+                                            counters.record_key_dropped_link();
+                                            dropped_keys = dropped_keys.saturating_add(1);
+                                            if is_log_worthy_count(dropped_keys) {
+                                                log_line(
+                                                    LogLevel::Warn,
+                                                    "session",
+                                                    &format!(
+                                                        "dropped suppressed key event (active remote: {}, link up: {sent}, total dropped={dropped_keys})",
+                                                        pid.as_deref().unwrap_or("none")
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
-                            RawInputEvent::MouseButton { button, pressed } => {
-                                if let Some(ref pid) = active_remote_peer {
-                                    let sent = hub
-                                        .peers
-                                        .read()
-                                        .ok()
-                                        .and_then(|guard| {
-                                            guard.get(pid).map(|p| {
-                                                p.tx.send(PeerOutbound::Control(
-                                                    FastControlMsg::MouseButtonEvent {
-                                                        button,
-                                                        pressed,
-                                                        monitor_id: active_remote_mon,
-                                                        abs_x_px: 0,
-                                                        abs_y_px: 0,
-                                                    },
-                                                ))
-                                                .is_ok()
+                            RawInputEvent::MouseButton {
+                                button,
+                                pressed,
+                                suppressed,
+                            } => {
+                                // Same stamp rule as keys: only a
+                                // locally-swallowed click forwards.
+                                if suppressed {
+                                    let sent = gate.active_peer().is_some_and(|pid| {
+                                        hub.peers.read().ok().is_some_and(|guard| {
+                                            guard.get(pid).is_some_and(|p| {
+                                                p.connected.load(Ordering::Acquire)
+                                                    && p.tx
+                                                        .send(PeerOutbound::Control(
+                                                            FastControlMsg::MouseButtonEvent {
+                                                                button,
+                                                                pressed,
+                                                                monitor_id: active_remote_mon,
+                                                                abs_x_px: 0,
+                                                                abs_y_px: 0,
+                                                            },
+                                                        ))
+                                                        .is_ok()
                                             })
                                         })
-                                        .unwrap_or(false);
+                                    });
                                     if sent {
                                         counters.record_button();
                                     } else {
@@ -969,21 +1137,27 @@ impl ServerHub {
                                                 LogLevel::Warn,
                                                 "session",
                                                 &format!(
-                                                    "dropped mouse button event for active remote {pid} (peer link missing/closed, total dropped={dropped_buttons})"
+                                                    "dropped suppressed mouse button event (active remote: {}, total dropped={dropped_buttons})",
+                                                    gate.active_peer().unwrap_or("none")
                                                 ),
                                             );
                                         }
                                     }
                                 }
                             }
-                            RawInputEvent::MouseWheel { dx, dy } => {
-                                let effective_dy = if invert_scroll {
-                                    dy.saturating_neg()
-                                } else {
-                                    dy
-                                };
-                                batch_sx = batch_sx.saturating_add(dx);
-                                batch_sy = batch_sy.saturating_add(effective_dy);
+                            RawInputEvent::MouseWheel { dx, dy, suppressed } => {
+                                // Only locally-swallowed scroll
+                                // forwards; local scroll already
+                                // applied on this machine.
+                                if suppressed {
+                                    let effective_dy = if invert_scroll {
+                                        dy.saturating_neg()
+                                    } else {
+                                        dy
+                                    };
+                                    batch_sx = batch_sx.saturating_add(dx);
+                                    batch_sy = batch_sy.saturating_add(effective_dy);
+                                }
                             }
                             RawInputEvent::MouseMoveDelta { dx, dy, raw_counts } => {
                                 batch_dx = batch_dx.saturating_add(dx);
@@ -997,7 +1171,7 @@ impl ServerHub {
                     }
 
                     if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
-                        && let Some(ref pid) = active_remote_peer
+                        && let Some(pid) = gate.active_peer().map(str::to_owned)
                     {
                         // Raw counts are unaccelerated; scale to pixels with the
                         // configured pointer gain (fractional remainder carried
@@ -1017,16 +1191,29 @@ impl ServerHub {
                         acc_sx = acc_sx.wrapping_add(batch_sx);
                         acc_sy = acc_sy.wrapping_add(batch_sy);
                         let datagram = cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
-                        if publish_motion(&hub, pid, datagram) {
+                        if publish_motion(&hub, &pid, datagram) {
                             counters.record_motion();
                         } else {
-                            active_remote_peer = None;
+                            // Peer unregistered (disconnected): return
+                            // locally at the saved crossing position,
+                            // not parked screen centre.
+                            log_line(
+                                LogLevel::Warn,
+                                "session",
+                                &format!(
+                                    "active remote {pid} no longer registered; returning control locally"
+                                ),
+                            );
+                            gate.leave_to_local(now_unix_ms(), None);
                             pending_enter = None;
                             let _ = capture.set_suppression(false);
+                            warp_to_saved_local_pos(&mut *capture, &gate);
+                            prev_local_cx = None;
+                            prev_local_cy = None;
                         }
                     }
 
-                    if active_remote_peer.is_none()
+                    if !gate.is_remote()
                         && let Some((mon_id, cx, cy)) = native_cursor_position()
                     {
                         if let Ok(mut cs) = hub.last_cursor_state.write() {
@@ -1087,6 +1274,7 @@ impl ServerHub {
                         };
 
                         if let Some((edge, norm_q16)) = pushed_edge
+                            && gate.accept_local_crossing(edge, now_unix_ms())
                             && let Some(CrossingTarget::Remote {
                                 peer_id,
                                 monitor_id,
@@ -1104,13 +1292,26 @@ impl ServerHub {
                                     monitor_id.0
                                 ),
                             );
-                            active_remote_peer = Some(peer_id.clone());
                             active_remote_mon = monitor_id;
-                            entry_seq = entry_seq.saturating_add(1);
+                            next_entry_seq = next_entry_seq.saturating_add(1);
                             if let Ok(mut cs) = hub.last_cursor_state.write() {
                                 cs.insert(peer_id.clone(), (monitor_id, entry_x, entry_y));
                             }
+                            // Suppress locally BEFORE entering remote
+                            // state / sending EnterScreen, so no key
+                            // can slip through to this machine in
+                            // between; save the crossing position for
+                            // fail-safe returns.
                             let _ = capture.set_suppression(true);
+                            gate.enter_remote(
+                                peer_id.clone(),
+                                next_entry_seq,
+                                edge,
+                                now_unix_ms(),
+                                Some((cur_mon.id, cx, cy)),
+                            );
+                            prev_local_cx = None;
+                            prev_local_cy = None;
                             active_session_gen = peer_session_gen(&hub, &peer_id).unwrap_or(0);
                             pointer_gain.reset_remainder();
                             motion_seq = motion_seq.wrapping_add(1);
@@ -1120,7 +1321,7 @@ impl ServerHub {
                                 entry_x,
                                 entry_y,
                                 held_modifiers: held_modifiers_mask,
-                                tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
+                                tracker: EnterTracker::begin(next_entry_seq, now_unix_ms()),
                             };
                             let baseline =
                                 cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
@@ -1164,7 +1365,9 @@ impl ServerHub {
             .await
             .map_err(|e| format!("failed to send Hello: {e}"))?;
 
-        let remote_hello = tokio::time::timeout(Duration::from_secs(5), conn.recv_control())
+        // 45 s: the host may still be looking at the approval prompt
+        // for a direct/reconnect session (30 s prompt + margin).
+        let remote_hello = tokio::time::timeout(Duration::from_secs(45), conn.recv_control())
             .await
             .map_err(|_| "timed out waiting for remote monitor info".to_owned())?
             .map_err(|e| format!("failed to read remote Hello: {e}"))?;
@@ -1190,6 +1393,26 @@ impl ServerHub {
         } else {
             remote_monitors
         };
+
+        // One-to-one: refuse to attach while another session (either
+        // direction) is connected. The dialing side pre-checks and
+        // the transport busy-rejects inbound, so this is the last
+        // line of defence against simultaneous-connect races.
+        if let Some(active) = self.active_session_peer()
+            && active != peer_id_hex
+        {
+            conn.close();
+            return Err(format!(
+                "Already connected to another computer ({active}); disconnect that session first, then try again."
+            ));
+        }
+        if !self.gate_claim_outbound(&peer_id_hex) {
+            conn.close();
+            return Err(
+                "Already connected to another computer; disconnect that session first, then try again."
+                    .to_owned(),
+            );
+        }
 
         state.register_remote_monitors(&peer_id_hex, &remote_name, &effective_remote);
 
@@ -1300,9 +1523,12 @@ impl ServerHub {
                             monitors: local_monitors.clone(),
                         };
                         if new_conn.send_control(&hello_retry).await.is_ok()
-                            && tokio::time::timeout(Duration::from_secs(5), new_conn.recv_control())
-                                .await
-                                .is_ok()
+                            && tokio::time::timeout(
+                                Duration::from_secs(45),
+                                new_conn.recv_control(),
+                            )
+                            .await
+                            .is_ok()
                         {
                             active_ep = Some(new_ep);
                             active_conn = Some(new_conn);
@@ -1575,9 +1801,16 @@ impl ServerHub {
                             }
                         }
                         inbound = c.recv_next_hot_input() => {
+                            // Any inbound control frame proves liveness,
+                            // not just heartbeat echoes: the silence
+                            // fail-safe must not fire while EdgeHits /
+                            // EnterAcks are flowing.
+                            if matches!(inbound, Ok(PeerHotEvent::Control(_))) {
+                                last_hb_ms.store(now_unix_ms(), Ordering::Release);
+                            }
                             match inbound {
-                                Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { monitor_id, edge, norm_pos_q16, .. })) => {
-                                    let _ = edge_tx.send((pid_bg.clone(), monitor_id, edge, norm_pos_q16));
+                                Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { entry_seq, monitor_id, edge, norm_pos_q16 })) => {
+                                    let _ = edge_tx.send((pid_bg.clone(), monitor_id, edge, norm_pos_q16, entry_seq));
                                 }
                                 Ok(PeerHotEvent::Control(ControlFrame::Heartbeat { echo_ms, .. })) => {
                                     let now = now_unix_ms();
@@ -1671,6 +1904,10 @@ impl ServerHub {
             if let Ok(mut guard) = hub_bg.peers.write() {
                 guard.remove(&pid_bg);
             }
+            // Supervisor ended (disconnect / auto-reconnect off):
+            // free the one-to-one slot so a new connection can prompt
+            // instead of being busy-rejected forever.
+            hub_bg.gate_clear_session(&pid_bg);
         });
 
         Ok((remote_name, effective_remote))
@@ -1821,6 +2058,9 @@ pub(crate) async fn run_client_session(
         monitors: local_monitors.clone(),
     };
     if conn.send_control(&hello).await.is_err() {
+        // Free the one-to-one slot + inbound registry on every exit
+        // path, or all future connections busy-reject forever.
+        hub.unregister_inbound_client(&peer_id_hex);
         return;
     }
     hub.shares().set_identity(
@@ -1853,6 +2093,7 @@ pub(crate) async fn run_client_session(
     );
 
     let Ok(mut injector) = native_input_injection() else {
+        hub.unregister_inbound_client(&peer_id_hex);
         return;
     };
 
@@ -1998,6 +2239,13 @@ pub(crate) async fn run_client_session(
     let mut self_heals: u64 = 0;
     let mut inject_failures: u64 = 0;
     let mut stale_enters: u64 = 0;
+    let mut stale_leaves: u64 = 0;
+    // EdgeHit rate limit: pushing against an edge generates a hit per
+    // motion datagram (up to 250/s); the server only needs a repeat
+    // every ~50 ms to honour a deliberate push after its grace window.
+    // Flooding the control stream with hits also queued stale hits
+    // that could bounce a later entry.
+    let mut last_edge_hit: Option<(ScreenEdge, u64, u64)> = None; // (edge, entry_seq, at_ms)
 
     loop {
         tokio::select! {
@@ -2081,14 +2329,23 @@ pub(crate) async fn run_client_session(
                                 None
                             };
                             if let Some((edge, norm)) = edge_hit {
-                                let _ = conn
-                                    .send_fast_control(FastControlMsg::EdgeHit {
-                                        entry_seq: active_entry_seq,
-                                        monitor_id: mon_id,
-                                        edge,
-                                        norm_pos_q16: norm,
-                                    })
-                                    .await;
+                                let now_ms = now_unix_ms();
+                                let due = last_edge_hit.is_none_or(|(last_edge, last_seq, last_ms)| {
+                                    last_edge != edge
+                                        || last_seq != active_entry_seq
+                                        || now_ms.saturating_sub(last_ms) >= 50
+                                });
+                                if due {
+                                    last_edge_hit = Some((edge, active_entry_seq, now_ms));
+                                    let _ = conn
+                                        .send_fast_control(FastControlMsg::EdgeHit {
+                                            entry_seq: active_entry_seq,
+                                            monitor_id: mon_id,
+                                            edge,
+                                            norm_pos_q16: norm,
+                                        })
+                                        .await;
+                                }
                             }
                         }
                         if (sdx != 0 || sdy != 0)
@@ -2177,9 +2434,33 @@ pub(crate) async fn run_client_session(
                                 }
                             }
                         }
-                        ControlFrame::LeaveScreen { .. } | ControlFrame::ReleaseAll => {
+                        ControlFrame::LeaveScreen { entry_seq } => {
+                            // A stale Leave (queued/replayed from a
+                            // previous entry) must not deactivate the
+                            // current entry: motion would drop while
+                            // the server believes we are active.
+                            if active_remote && entry_seq != active_entry_seq {
+                                stale_leaves = stale_leaves.saturating_add(1);
+                                if is_log_worthy_count(stale_leaves) {
+                                    log_line(
+                                        LogLevel::Warn,
+                                        "session",
+                                        &format!(
+                                            "ignoring stale LeaveScreen entry_seq={entry_seq} (active={active_entry_seq}, total={stale_leaves})"
+                                        ),
+                                    );
+                                }
+                            } else {
+                                active_remote = false;
+                                has_prev_motion = false;
+                                last_edge_hit = None;
+                                let _ = injector.release_all();
+                            }
+                        }
+                        ControlFrame::ReleaseAll => {
                             active_remote = false;
                             has_prev_motion = false;
+                            last_edge_hit = None;
                             let _ = injector.release_all();
                         }
                         ControlFrame::KeyEvent { usage, pressed } => {

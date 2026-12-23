@@ -1,21 +1,24 @@
 ---
 title: Wire Protocol v1
-description: Technical specification of Driftpad's QUIC datagram and multi-stream wire protocol.
+description: QUIC channels for input, clipboard, network file sharing, and the approval handshake.
 ---
 
-Driftpad uses **QUIC (`quinn`) over TLS 1.3** with one mutual-TLS connection per paired peer.
+DriftPad uses **QUIC over TLS 1.3** (mutual, pinned peer keys) on **UDP 24800**, with discovery via mDNS and a broadcast beacon on **UDP 24801**. A session is one-to-one: one Connect to systems side, one Get connected side, and the Get connected side approves every connection before input, clipboard or file data flows. A busy computer refuses a second session.
 
-## Channel Allocation & Priorities
+## Channels
 
 | Channel | Transport | Priority | Purpose |
 | --- | --- | --- | --- |
-| Motion & high-rate scroll | QUIC Unreliable Datagram | Highest (unbuffered) | 32-byte fixed little-endian `MotionDatagram` with cumulative counters & RFC 1982 `u32` sequence wraparound |
-| Control Stream A (`b"D1"`) | QUIC Bidirectional Stream | `+100` | Ordered keys (`HidUsage` Page `0x07`), mouse clicks (with absolute cursor position), enter/leave, heartbeats (250 ms), `Hello` monitor topology |
-| Clipboard Stream | QUIC Unidirectional Stream | `+10` | UTF-8 text (4 MiB cap) and RGBA images (32 MiB cap) with BLAKE3 echo-loop suppression |
-| File Transfer Stream (`b"F1"`) | QUIC Bidirectional Stream | `-50` | Resumable chunked transfer into `.driftpad.part`, streaming 64 KiB BLAKE3 verification, RTT-inflation input pacing |
+| Motion & scroll | QUIC datagrams | Highest (unbuffered) | Cumulative motion counters — a lost datagram is harmless because the next one carries the total |
+| Control | QUIC bidirectional stream | `+100` | Ordered keys and buttons, enter/leave, heartbeats, monitor topology |
+| Clipboard | QUIC stream | `+10` | Text and images, with echo-loop suppression and per-direction policy |
+| Network file sharing | QUIC bidirectional stream | `-50` | Share-list announcements (name/size/hash only, never local paths) and on-demand downloads into `.driftpad.part` staging, BLAKE3-verified before rename, resumable after a drop |
 
-## Fail-Safe Guarantees
+Input always outranks file data, so a large download cannot make the pointer wait.
 
-- **Heartbeat & silence timeout**: Peers exchange heartbeats every `250 ms`. After `1,000 ms` of silence, the engine transitions back to `Local` and releases every held key and mouse button.
-- **Local panic hotkey**: `Ctrl+Alt+Shift+Esc` is evaluated locally before network dispatch and restores local control immediately even with a dead network.
-- **Untrusted input hardening**: Every decoder enforces hard frame-size caps before allocation, validates protocol version, and sanitizes received relative paths against traversal (`..`, absolute paths, Windows reserved device names).
+## Fail-safe behaviour
+
+- If the link goes silent, the session falls back to local control and every held key and mouse button is released.
+- `Ctrl+Alt+Shift+Esc` is evaluated locally before network dispatch and restores local control immediately, even with a dead network.
+- Decoders enforce frame-size caps before allocation, check the protocol version, and sanitize received file paths against traversal.
+- Downloaded files are never auto-opened.

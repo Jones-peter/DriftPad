@@ -3,7 +3,7 @@ title: Contributing
 description: Engineering standards, clean-room licensing rules, and local build instructions.
 ---
 
-Driftpad is dual-licensed under **MIT OR Apache-2.0**.
+DriftPad is dual-licensed under **MIT OR Apache-2.0**.
 
 ## Core Engineering Rules
 
@@ -25,3 +25,14 @@ pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+For the site in `site/`:
+
+```bash
+cd site
+pnpm build
+pnpm lint
+pnpm typecheck
+```
+
+No feature claim in the README, site, or docs without code and a test behind it. Platform status must stay honest: Windows is the reference platform, Linux Wayland input does not work yet, and macOS is untested on hardware.

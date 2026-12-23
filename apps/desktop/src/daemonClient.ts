@@ -55,9 +55,15 @@ export interface DiscoveredLanPeer {
    * and never guess a peer's platform.
    */
   platform?: string;
+  /**
+   * Advertised Discover mode ("connect" / "get-connected") from the
+   * UDP beacon; absent/null for old clients and mDNS-only sightings.
+   * Advisory display info only.
+   */
+  discover_mode?: string | null;
 }
 
-/** A pairing request waiting for this user's approval (auto-rejects in 30s). */
+/** A connection request waiting for this user's approval (auto-rejects in 30s). */
 export interface PendingPairingRequest {
   id: number;
   peer_name: string;
@@ -65,6 +71,19 @@ export interface PendingPairingRequest {
   remote_address: string;
   confirmation_code: string;
   expires_at_unix_s: number;
+  /**
+   * "pairing" = new computer asking to connect (confirmation code is
+   * shown for comparison); "session" = already-paired peer asking to
+   * connect again — approval is still required every time, but the
+   * initiator shows no matching code, so the UI must not ask the user
+   * to compare one. Absent on old backends: treat as "pairing".
+   */
+  kind?: "pairing" | "session" | string;
+}
+
+/** True for an already-paired peer's repeat connection request. */
+export function isSessionRequest(req: PendingPairingRequest): boolean {
+  return req.kind === "session";
 }
 
 export interface HealthStatus {
@@ -94,6 +113,12 @@ export interface UiSnapshotData {
   quic_listening: boolean;
   quic_error: string | null;
   health: HealthStatus;
+  /**
+   * Discover mode last pushed to the backend ("connect" /
+   * "get-connected"); absent on old backends. The UI's stored mode
+   * stays authoritative for the toggle.
+   */
+  discover_mode?: string;
 }
 
 export function createFallbackSnapshot(): UiSnapshotData {
@@ -206,6 +231,7 @@ export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
       quic_listening: Boolean(reply.quic_listening),
       quic_error: reply.quic_error ?? null,
       health: reply.health ?? createFallbackSnapshot().health,
+      discover_mode: reply.discover_mode,
     };
   }
   return createFallbackSnapshot();
@@ -415,10 +441,10 @@ export interface LivePeerMetric {
   connected: boolean;
   rtt_ms: number;
   /**
-   * Link direction when the backend reports it: "outbound" = we dialled
-   * this peer and control it; "inbound" = it dialled us and controls
-   * this computer. Not sent by the current backend (metrics only cover
-   * outbound peers); see sessionRole.ts for the derivation fallback.
+   * Link direction: "outbound" = we dialled this peer and control it;
+   * "inbound" = it dialled us and controls this computer (display_name
+   * carries the controller's name). Optional only for old backends;
+   * see sessionRole.ts for the derivation fallback.
    */
   direction?: string;
   /** Alias some backends use for `direction`. */
@@ -445,6 +471,21 @@ export async function fetchLivePeerMetrics(): Promise<LivePeerMetric[]> {
     return await invoke<LivePeerMetric[]>("list_live_peer_metrics");
   } catch {
     return [];
+  }
+}
+
+/**
+ * Best-effort push of the Discover mode to the backend (snapshot +
+ * discovery beacon). Advisory only — the backend never auto-rejects
+ * based on mode — so failures (old backend without the command) are
+ * ignored and the localStorage preference remains the source of truth.
+ */
+export async function setDiscoverMode(mode: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_discover_mode", { mode });
+  } catch {
+    // Old backend: mode stays a local UI preference.
   }
 }
 

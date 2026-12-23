@@ -1,32 +1,19 @@
 ---
-title: OS Permissions & Windows Service
-description: Required OS permissions on Windows, macOS, and Linux, plus optional Windows Service elevation.
+title: OS Permissions & Limits
+description: What each platform needs, and what is not production-ready yet.
 ---
 
-Run `driftpad doctor` on any machine to see live display server detection and any missing OS permissions.
+Run `driftpad doctor` on a computer to see its session capability, missing permissions, port and firewall guidance. `driftpad doctor --json` gives the same checks machine-readably and exits non-zero on failures.
 
-## Windows 10 / 11
+## Windows 10 / 11 — reference platform
 
-- **Standard user mode**: Works immediately with `WH_MOUSE_LL`, `WH_KEYBOARD_LL`, Raw Input (`WM_INPUT`), `SendInput`, and Per-Monitor DPI v2.
-- **UAC prompts, Lock Screen, and Elevated Windows**: Windows blocks standard user processes from injecting or capturing input over elevated windows or `Winlogon`. Driftpad provides an optional Windows Service + session-helper architecture (`driftpadd --service` / `--session-helper`). Inspect live privilege state with:
+Works as a standard user. Known limit: Windows blocks a standard-user process from capturing or injecting input over UAC prompts, the lock screen, and elevated (Administrator) windows. If you need to control an elevated window, that is a current limitation — there is no service mode that removes it today. Lock-screen transitions release held keys and local suppression.
 
-```powershell
-driftpad service-status
-```
+## Linux
 
-- **Fail-safe**: Lock-screen and console-disconnect transitions (`WM_WTSSESSION_CHANGE`) immediately release local suppression and every held modifier key.
+- **X11**: a working backend (pure-Rust `x11rb`: XRandR, XInput2, XTEST). No portal prompts.
+- **Wayland**: capture/injection is a stub that reports the portal permissions it would need. **It does not work yet** — do not plan a Wayland desk around DriftPad today.
 
-## macOS 13+
+## macOS — untested, no installer
 
-Grant both permissions under **System Settings -> Privacy & Security**:
-
-1. **Accessibility** — required for `CGEventPost` and cursor warping.
-2. **Input Monitoring** — required for `CGEventTap` global capture.
-
-When macOS enables **Secure Keyboard Entry** (password prompts, `sudo`, or terminal secure input), Driftpad automatically pauses capture and returns control locally.
-
-## Linux (X11 & Wayland)
-
-- **X11**: Uses pure-Rust `x11rb` (`XRandR` + `XInput2` + `XTEST`) with no extra portal prompts.
-- **Wayland (GNOME 46+ / KDE Plasma 6.1+)**: Uses `xdg-desktop-portal` (`InputCapture` for server, `RemoteDesktop` + `libei` for client). Approve the desktop portal consent dialog when prompted.
-- **File Drag on Wayland**: Because Wayland compositors isolate cross-client drag sessions, Driftpad automatically uses the built-in **Edge Drop Shelf** fallback.
+The macOS code exists but is untested on hardware and there is no installer; build from source to try it. It will need **Accessibility** and **Input Monitoring** under System Settings → Privacy & Security. Treat macOS support as experimental until it has been verified on real hardware.

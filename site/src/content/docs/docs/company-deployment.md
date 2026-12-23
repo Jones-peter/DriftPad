@@ -1,9 +1,9 @@
 ---
 title: Company Deployment & Managed Policy
-description: "Free, offline enterprise controls: policy.json, Windows Registry GPO, device allow-lists, and BLAKE3 audit logs."
+description: "Offline managed controls: policy.json, Windows Registry GPO, device allow-lists, and BLAKE3-chained audit logs."
 ---
 
-All company controls in Driftpad are **free, open source, and 100% offline**.
+Managed controls are offline: a local policy file or Windows registry policy, enforced by the app. Note the current limits before planning a rollout — builds are unsigned, Windows is the reference platform, and sessions are one-to-one with approval on every connection (policy does not bypass that approval).
 
 ## Managed Policy File (`policy.json`)
 
@@ -45,7 +45,7 @@ On Windows, Registry values under `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Driftpad
 
 ## Tamper-Evident Audit Log Export
 
-Driftpad appends security and transfer metadata (`policy_loaded`, `pairing_window_opened`, `peer_paired`, `peer_connected`, `peer_revoked`, and `file_transfer` with sanitized name, byte size, and BLAKE3 digest) to `audit.jsonl`, chaining every entry with BLAKE3. Keystrokes, clipboard contents, and file contents are **never** logged.
+DriftPad appends security and transfer metadata (policy, connection, revocation and file-transfer events with sanitized name, byte size, and BLAKE3 digest) to `audit.jsonl`, chaining every entry with BLAKE3. Keystrokes, clipboard contents, and file contents are **never** logged.
 
 ```bash
 driftpad policy
@@ -55,9 +55,9 @@ driftpad audit-export audit-report.json
 ## Silent Installers
 
 ```powershell
-# Windows MSI silent install
-msiexec /i Driftpad_x64_en-US.msi /qn
+# Windows MSI silent install (use the downloaded file name)
+msiexec /i Driftpad.msi /qn
 
 # Windows NSIS silent install
-Driftpad_x64-setup.exe /S
+Driftpad-setup.exe /S
 ```

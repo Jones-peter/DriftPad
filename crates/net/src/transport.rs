@@ -21,8 +21,9 @@ use quinn::{Endpoint, IdleTimeout, TransportConfig};
 use crate::error::NetError;
 use crate::identity::{CertFingerprint, DeviceIdentity};
 use crate::pairing::{
-    handle_pairing_request_as_server, pair_as_client, pair_as_server, pair_as_server_with_prefix,
-    peer_cert_fingerprint, request_pairing_as_client,
+    export_tls_binding, handle_pairing_request_as_server, pair_as_client, pair_as_server,
+    pair_as_server_with_prefix, pairing_confirmation_code, peer_cert_fingerprint,
+    request_pairing_as_client,
 };
 use crate::trust::{
     DriftpadClientCertVerifier, DriftpadServerCertVerifier, PairingGate, TrustStore, TrustedPeer,
@@ -264,6 +265,9 @@ impl QuicEndpoint {
     }
 
     /// Connects to an already-pinned peer at `remote_addr` and opens prioritized Control Stream A.
+    /// The host must still approve this connection (grant from the
+    /// immediately preceding pairing approval, or a fresh prompt);
+    /// refusal surfaces when the caller exchanges `Hello`.
     ///
     /// # Errors
     /// Returns [`NetError::UntrustedPeer`] or [`NetError::Quic`] if the peer is unpinned or revoked.
@@ -294,10 +298,95 @@ impl QuicEndpoint {
         Ok(PeerConnection::new(conn, peer_fp, send, recv))
     }
 
+    /// Authorises one inbound pinned session: one-to-one busy check
+    /// plus host consent. Pinning verifies identity only — it never
+    /// skips approval. The only prompt-free path is consuming the
+    /// single-use grant created when the host approved the pairing
+    /// request that immediately preceded this session. A direct
+    /// pinned attempt (auto-reconnect, old client) prompts here, with
+    /// a post-decline cooldown so reconnect loops cannot prompt-spam.
+    /// When consent prompts are disabled on this gate (headless/test
+    /// endpoints) the busy rule still applies.
+    async fn authorize_pinned_session(
+        identity: &DeviceIdentity,
+        trust_store: &TrustStore,
+        pairing_gate: &PairingGate,
+        conn: &quinn::Connection,
+        peer_fp: &CertFingerprint,
+    ) -> Result<(), NetError> {
+        let fp_hex = peer_fp.to_hex();
+        if pairing_gate.consume_session_grant(&fp_hex) {
+            return if pairing_gate.claim_inbound_session(&fp_hex) {
+                Ok(())
+            } else {
+                Err(NetError::SessionBusy)
+            };
+        }
+        if pairing_gate.consent_enabled() {
+            if pairing_gate.session_prompt_cooldown_active(&fp_hex) {
+                return Err(NetError::PairingFailed(
+                    "host did not approve this connection (prompt cooldown)",
+                ));
+            }
+            // Busy is checked before prompting: never ask the host to
+            // approve a session that cannot be accepted anyway. The
+            // claim after accept re-checks (another session may have
+            // claimed the slot while the prompt was up); a reconnect
+            // of the same inbound peer is not busy.
+            if pairing_gate.session_busy_for_inbound(&fp_hex) {
+                return Err(NetError::SessionBusy);
+            }
+            let peer_name = trust_store
+                .list_peers()
+                .into_iter()
+                .find(|peer| peer.fingerprint == *peer_fp)
+                .map_or_else(|| "Paired computer".to_owned(), |peer| peer.display_name);
+            let confirmation_code = export_tls_binding(conn).map_or_else(
+                |_| "------".to_owned(),
+                |binding| {
+                    pairing_confirmation_code(peer_fp, &identity.fingerprint(), &binding, &[0; 16])
+                },
+            );
+            let (request_id, decision_rx) = pairing_gate
+                .begin_consent_request(
+                    peer_name,
+                    fp_hex.clone(),
+                    conn.remote_address().to_string(),
+                    confirmation_code,
+                    "session",
+                )
+                .map_err(|_| NetError::SessionBusy)?;
+            let decision = tokio::time::timeout(pairing_gate.consent_timeout(), decision_rx).await;
+            match decision {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    pairing_gate.record_session_prompt_declined(&fp_hex);
+                    return Err(NetError::PairingFailed("connection declined by host user"));
+                }
+                Ok(Err(_)) | Err(_) => {
+                    pairing_gate.cancel_consent(request_id);
+                    pairing_gate.record_session_prompt_declined(&fp_hex);
+                    return Err(NetError::PairingFailed(
+                        "connection approval timed out on host",
+                    ));
+                }
+            }
+        }
+        if pairing_gate.claim_inbound_session(&fp_hex) {
+            Ok(())
+        } else {
+            Err(NetError::SessionBusy)
+        }
+    }
+
     /// Accepts one incoming pinned mTLS peer connection and its prioritized Control Stream A.
+    /// Host consent and the one-to-one busy rule apply (see
+    /// `authorize_pinned_session`).
     ///
     /// # Errors
-    /// Returns [`NetError::UntrustedPeer`] if the peer certificate is not pinned or was revoked.
+    /// Returns [`NetError::UntrustedPeer`] if the peer certificate is not pinned or was revoked,
+    /// [`NetError::SessionBusy`] while another session is connected, or
+    /// [`NetError::PairingFailed`] when the host declines the prompt.
     pub async fn accept_pinned(&self) -> Result<PeerConnection, NetError> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Err(NetError::Quic("endpoint closed".to_owned()));
@@ -310,58 +399,143 @@ impl QuicEndpoint {
             conn.close(2u32.into(), b"untrusted");
             return Err(NetError::UntrustedPeer);
         }
-        let (send, mut recv) = conn
-            .accept_bi()
+        let (send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
             .await
+            .map_err(|_| NetError::Quic("accept control stream timed out".to_owned()))?
             .map_err(|e| NetError::Quic(format!("accept control stream failed: {e}")))?;
         let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
         let mut preface = [0u8; 2];
-        recv.read_exact(&mut preface)
+        tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut preface))
             .await
+            .map_err(|_| NetError::Quic("control stream preface timed out".to_owned()))?
             .map_err(|e| NetError::Quic(format!("control stream preface read failed: {e}")))?;
         if &preface != CONTROL_STREAM_PREFACE {
             return Err(NetError::Quic("invalid control stream preface".to_owned()));
         }
+        if let Err(err) = Self::authorize_pinned_session(
+            &self.identity,
+            &self.trust_store,
+            &self.pairing_gate,
+            &conn,
+            &peer_fp,
+        )
+        .await
+        {
+            close_for_authorize_error(&conn, &err);
+            return Err(err);
+        }
         Ok(PeerConnection::new(conn, peer_fp, send, recv))
     }
 
-    /// Accepts one incoming QUIC connection and routes it either to active SPAKE2 pairing
-    /// or to an already-pinned mTLS peer session.
+    /// Accepts the next incoming QUIC connection without yet routing
+    /// it. The caller spawns [`PendingIncoming::resolve`] so a pending
+    /// consent prompt (up to 30 s) never blocks accepting — and
+    /// busy-rejecting — other connection attempts.
     ///
     /// # Errors
-    /// Returns [`NetError`] if the endpoint closes, pairing fails, or the peer is untrusted.
-    pub async fn accept_incoming_event(&self) -> Result<IncomingQuicEvent, NetError> {
+    /// Returns [`NetError`] if the endpoint closes or the handshake fails.
+    pub async fn accept_next_incoming(&self) -> Result<PendingIncoming, NetError> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Err(NetError::Quic("endpoint closed".to_owned()));
         };
         let conn = incoming
             .await
             .map_err(|e| NetError::Quic(format!("incoming QUIC handshake failed: {e}")))?;
+        Ok(PendingIncoming {
+            conn,
+            identity: self.identity.clone(),
+            trust_store: self.trust_store.clone(),
+            pairing_gate: self.pairing_gate.clone(),
+        })
+    }
+
+    /// Accepts one incoming QUIC connection and routes it either to
+    /// consent pairing, SPAKE2 pairing, or an approved pinned session.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if the endpoint closes, pairing fails, the
+    /// peer is untrusted, the host declines, or a session is busy.
+    pub async fn accept_incoming_event(&self) -> Result<IncomingQuicEvent, NetError> {
+        self.accept_next_incoming().await?.resolve().await
+    }
+
+    /// Closes the QUIC endpoint gracefully.
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+}
+
+/// One accepted QUIC connection awaiting routing (pairing vs pinned
+/// session). See [`QuicEndpoint::accept_next_incoming`].
+#[derive(Debug)]
+pub struct PendingIncoming {
+    conn: quinn::Connection,
+    identity: DeviceIdentity,
+    trust_store: TrustStore,
+    pairing_gate: PairingGate,
+}
+
+fn close_for_authorize_error(conn: &quinn::Connection, err: &NetError) {
+    match err {
+        NetError::SessionBusy => {
+            conn.close(3u32.into(), b"busy: already connected to another computer")
+        }
+        _ => conn.close(
+            4u32.into(),
+            b"consent_declined: host did not approve this connection",
+        ),
+    }
+}
+
+impl PendingIncoming {
+    /// Routes this connection by its first stream preface: `P2`
+    /// consent pairing (always prompts), `D1` pinned session (host
+    /// approval + one-to-one busy rule), or a legacy SPAKE2 hello
+    /// while a one-time code window is open.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] on pairing failure, untrusted peer, host
+    /// decline, busy session, or stream timeout.
+    pub async fn resolve(self) -> Result<IncomingQuicEvent, NetError> {
+        let conn = self.conn;
         let peer_fp = peer_cert_fingerprint(&conn)?;
-        let (send, mut recv) = conn
-            .accept_bi()
+        let (send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
             .await
+            .map_err(|_| NetError::Quic("accept initial stream timed out".to_owned()))?
             .map_err(|e| NetError::Quic(format!("accept initial stream failed: {e}")))?;
         let mut first_two = [0u8; 2];
-        recv.read_exact(&mut first_two)
+        tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut first_two))
             .await
+            .map_err(|_| NetError::Quic("initial stream preface timed out".to_owned()))?
             .map_err(|e| NetError::Quic(format!("initial stream preface read failed: {e}")))?;
 
         if &first_two == CONTROL_STREAM_PREFACE {
-            if self.trust_store.is_trusted(&peer_fp) {
-                let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
-                return Ok(IncomingQuicEvent::PinnedConnected(Box::new(
-                    PeerConnection::new(conn, peer_fp, send, recv),
-                )));
+            if !self.trust_store.is_trusted(&peer_fp) {
+                conn.close(2u32.into(), b"untrusted");
+                return Err(NetError::UntrustedPeer);
             }
-            conn.close(2u32.into(), b"untrusted");
-            return Err(NetError::UntrustedPeer);
+            if let Err(err) = QuicEndpoint::authorize_pinned_session(
+                &self.identity,
+                &self.trust_store,
+                &self.pairing_gate,
+                &conn,
+                &peer_fp,
+            )
+            .await
+            {
+                close_for_authorize_error(&conn, &err);
+                return Err(err);
+            }
+            let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
+            return Ok(IncomingQuicEvent::PinnedConnected(Box::new(
+                PeerConnection::new(conn, peer_fp, send, recv),
+            )));
         }
 
         if &first_two == PAIRING_STREAM_PREFACE {
-            // Consent pairing: host user must accept the prompt. This is the
-            // only way an unknown peer can pair without a one-time code;
-            // the broadcast 9-digit number is an identifier, never a secret.
+            // Consent pairing/connection approval: host user must
+            // accept the prompt, pinned or not. The broadcast 9-digit
+            // number is an identifier, never a secret.
             let result = handle_pairing_request_as_server(
                 &conn,
                 send,
@@ -420,11 +594,6 @@ impl QuicEndpoint {
 
         conn.close(2u32.into(), b"untrusted");
         Err(NetError::UntrustedPeer)
-    }
-
-    /// Closes the QUIC endpoint gracefully.
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
     }
 }
 

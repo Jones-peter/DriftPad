@@ -7,7 +7,7 @@ import {
   type PointerEvent,
 } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
-import { DeskIllustration, DeviceIllustration } from "../components/ui/Illustrations";
+import { DeviceIllustration } from "../components/ui/Illustrations";
 import {
   computeDipDimensions,
   findSharedSeams,
@@ -148,6 +148,14 @@ export function DeskPage({
           <h2 className="dp-page-heading">{t("desk.title")}</h2>
           <p className="dp-page-subtitle">{t("desk.subtitle")}</p>
         </div>
+        <div className="dp-row-right">
+          <ActionButton size="sm" onClick={onIdentify}>
+            {t("action.identify")}
+          </ActionButton>
+          <ActionButton size="sm" onClick={() => setPreviewCursor((v) => !v)}>
+            {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
+          </ActionButton>
+        </div>
       </div>
       <div className="dp-desk-wrap">
       <section
@@ -174,8 +182,8 @@ export function DeskPage({
               style={{
                 left: `${toPxX(mon.desk_x_dip)}px`,
                 top: `${toPxY(mon.desk_y_dip)}px`,
-                width: `${Math.max(118, widthDip * fit.scale)}px`,
-                height: `${Math.max(84, heightDip * fit.scale)}px`,
+                width: `${Math.max(104, widthDip * fit.scale)}px`,
+                height: `${Math.max(72, heightDip * fit.scale)}px`,
               }}
               onPointerDown={(e) => handleMonitorPointerDown(mon, e)}
               onPointerMove={handleMonitorPointerMove}
@@ -190,7 +198,7 @@ export function DeskPage({
               <span className="dp-monitor-illustration" aria-hidden="true">
                 <DeviceIllustration
                   tone={mon.is_local ? "self" : idx}
-                  size={92}
+                  size={88}
                   variant="monitor"
                 />
               </span>
@@ -242,7 +250,6 @@ export function DeskPage({
 
       <div className="dp-desk-toolbar">
         <span className="dp-desk-toolbar-label">
-          <DeskIllustration size={34} />
           <span>
             <strong>{seams.length}</strong> {t("desk.seamCount")}
           </span>
@@ -261,14 +268,6 @@ export function DeskPage({
             })
           )}
         </span>
-        <div className="dp-row-right">
-          <ActionButton size="sm" onClick={onIdentify}>
-            {t("action.identify")}
-          </ActionButton>
-          <ActionButton size="sm" onClick={() => setPreviewCursor((v) => !v)}>
-            {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
-          </ActionButton>
-        </div>
       </div>
       </div>
     </main>

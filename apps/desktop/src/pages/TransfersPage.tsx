@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
-import { GroupedIconBadge, GroupedRow, GroupedSection } from "../components/ui/GroupedSection";
-import { ComputerIcon, FolderIcon, TransferIcon } from "../components/ui/Icons";
-import { DeviceIllustration, TransferIllustration } from "../components/ui/Illustrations";
+import {
+  ChevronRightIcon,
+  ComputerIcon,
+  FolderIcon,
+  TransferIcon,
+} from "../components/ui/Icons";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import type { ToastKind } from "../components/ui/ToastStack";
 import {
@@ -16,6 +19,7 @@ import {
   subscribeWindowFileDrop,
   unshareItem,
   type LivePeerMetric,
+  type SharedItemInfo,
   type ShareState,
   type TrustedPeer,
 } from "../daemonClient";
@@ -32,7 +36,7 @@ export interface QueuedTransfer {
 }
 
 interface TransfersPageProps {
-  /** Controlling/controlled state, shown in the page header. */
+  /** Controlling/controlled state, shown as a slim strip in the header. */
   session: SessionRole;
   peers: TrustedPeer[];
   liveMetrics: LivePeerMetric[];
@@ -52,6 +56,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function itemMeta(item: SharedItemInfo): string {
+  const kind = item.is_dir
+    ? `Folder · ${item.file_count} file${item.file_count === 1 ? "" : "s"}`
+    : "File";
+  return `${kind} · ${formatBytes(item.size_bytes)}`;
+}
+
 /**
  * Dev-only network-sharing preview (?transfersMock=1) so the grouped
  * share UI can be screenshotted without a second machine.
@@ -60,7 +71,7 @@ function devShareMock(): ShareState | null {
   if (!import.meta.env.DEV || typeof window === "undefined") return null;
   if (new URLSearchParams(window.location.search).get("transfersMock") !== "1") return null;
   return {
-    local_name: "This computer",
+    local_name: "Jones-PC",
     connected_systems: 1,
     mine: [
       { id: "mock-share-1", name: "release-builds", size_bytes: 184_000_000, is_dir: true, file_count: 12 },
@@ -74,12 +85,19 @@ function devShareMock(): ShareState | null {
         items: [
           { id: "mock-remote-1", name: "photos-2026", size_bytes: 2_300_000_000, is_dir: true, file_count: 348 },
           { id: "mock-remote-2", name: "notes.md", size_bytes: 18_000, is_dir: false, file_count: 1 },
+          { id: "mock-remote-3", name: "setup-guide.pdf", size_bytes: 1_240_000, is_dir: false, file_count: 1 },
         ],
       },
     ],
   };
 }
 
+/**
+ * Network-folder style sharing (like a Windows network share): systems
+ * in a list, each expanding to its shared folders/files with a download
+ * action. Own shares live under this system, with a clean share
+ * selector. Direct send + activity stay as compact sections below.
+ */
 export function TransfersPage({
   session,
   peers,
@@ -105,11 +123,19 @@ export function TransfersPage({
   const [selectedPeerHex, setSelectedPeerHex] = useState<string>("");
   const [sendPathInput, setSendPathInput] = useState("");
   const [isDragOver, setIsDragOver] = useState(false);
-  // Network file sharing: share into the network, download on demand.
   const [shareState, setShareState] = useState<ShareState | null>(() => devShareMock());
   const [sharePathInput, setSharePathInput] = useState("");
   const [sharingBusy, setSharingBusy] = useState(false);
   const [downloadingIds, setDownloadingIds] = useState<ReadonlySet<string>>(new Set());
+  // Systems start expanded (network-folder style); track collapsed ones.
+  const [collapsedSystems, setCollapsedSystems] = useState<ReadonlySet<string>>(new Set());
+  const toggleSystem = (key: string) =>
+    setCollapsedSystems((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
 
   const refreshShares = useCallback(async () => {
     if (devShareMock()) return;
@@ -229,7 +255,7 @@ export function TransfersPage({
         onToast(
           "warn",
           "No connected computer",
-          "Connect a computer on the Home tab first before sending files.",
+          "Connect a computer on the Discover tab first before sending files.",
         );
         return;
       }
@@ -277,6 +303,63 @@ export function TransfersPage({
     }
   };
 
+  const sessionLine =
+    session.controlledBy.length > 0
+      ? `${t("transfers.connectedTo")} ${session.controlledBy.map((p) => p.name).join(", ")} · ${t("transfers.controlledHint")}`
+      : session.controlling.length > 0
+        ? `${t("home.controlling")} ${session.controlling.map((p) => p.name).join(", ")} · ${t("transfers.controllingHint")}`
+        : null;
+
+  const systemRow = (input: {
+    systemKey: string;
+    name: string;
+    status: string;
+    itemCount: number;
+    isSelf?: boolean;
+    children: React.ReactNode;
+  }) => {
+    const expanded = !collapsedSystems.has(input.systemKey);
+    return (
+      <div className="dp-net-system" key={input.systemKey}>
+        <button
+          type="button"
+          className="dp-net-system-head"
+          aria-expanded={expanded}
+          onClick={() => toggleSystem(input.systemKey)}
+        >
+          <span className={`dp-net-chevron${expanded ? " dp-net-chevron--open" : ""}`}>
+            <ChevronRightIcon size={14} />
+          </span>
+          <span className="dp-net-system-icon" aria-hidden="true">
+            <ComputerIcon size={16} />
+          </span>
+          <span className="dp-net-system-name">
+            {input.name}
+            {input.isSelf && <span className="dp-net-self-tag">{t("home.thisComputer")}</span>}
+          </span>
+          <span className="dp-net-system-meta">
+            <span className="dp-status-dot dp-status-dot--on" aria-hidden="true" />
+            {input.status} · {input.itemCount} shared
+          </span>
+        </button>
+        {expanded && <div className="dp-net-system-body">{input.children}</div>}
+      </div>
+    );
+  };
+
+  const shareItemRow = (item: SharedItemInfo, trailing: React.ReactNode) => (
+    <div className="dp-net-item" key={item.id}>
+      <span className={`dp-net-item-icon${item.is_dir ? " dp-net-item-icon--folder" : ""}`} aria-hidden="true">
+        {item.is_dir ? <FolderIcon size={15} /> : <TransferIcon size={15} />}
+      </span>
+      <span className="dp-net-item-text">
+        <strong>{item.name}</strong>
+        <span>{itemMeta(item)}</span>
+      </span>
+      <span className="dp-net-item-actions">{trailing}</span>
+    </div>
+  );
+
   return (
     <main className="dp-page">
       <div className="dp-page-header-row">
@@ -286,7 +369,7 @@ export function TransfersPage({
         </div>
         <div className="dp-row-right">
           <ActionButton size="sm" onClick={() => void openDownloadsFolder()}>
-            <FolderIcon size={14} />
+            <FolderIcon size={13} />
             <span>Open Downloads</span>
           </ActionButton>
           {transfers.length > 0 && (
@@ -297,160 +380,134 @@ export function TransfersPage({
         </div>
       </div>
 
-      {session.controlledBy.length > 0 ? (
-        <section className="dp-session-banner dp-session-banner--controlled" role="status">
-          <span className="dp-session-banner-avatar" aria-hidden="true">
-            <DeviceIllustration tone={1} size={58} />
-            <span className="dp-radar-dot dp-radar-dot--connected" />
-          </span>
-          <span className="dp-session-banner-text">
-            <strong>
-              {t("transfers.connectedTo")}{" "}
-              {session.controlledBy.map((peer) => peer.name).join(", ")}
-            </strong>
-            <span>{t("transfers.controlledHint")}</span>
-          </span>
-        </section>
-      ) : session.controlling.length > 0 ? (
-        <section className="dp-session-banner dp-session-banner--controlling" role="status">
-          <span className="dp-session-banner-avatar" aria-hidden="true">
-            <DeviceIllustration tone={0} size={58} />
-            <span className="dp-radar-dot dp-radar-dot--connected" />
-          </span>
-          <span className="dp-session-banner-text">
-            <strong>
-              {t("home.controlling")} {session.controlling.map((peer) => peer.name).join(", ")}
-            </strong>
-            <span>{t("transfers.controllingHint")}</span>
-          </span>
-        </section>
-      ) : null}
+      {sessionLine && (
+        <p className="dp-session-strip" role="status">
+          <span className="dp-status-dot dp-status-dot--on" aria-hidden="true" />
+          {sessionLine}
+        </p>
+      )}
 
-      <GroupedSection
-        title="Shared by me"
-        meta={
-          shareState
-            ? shareState.connected_systems > 0
-              ? `Visible to ${shareState.connected_systems} connected system${shareState.connected_systems === 1 ? "" : "s"}`
-              : "Connect a system to share with it"
-            : undefined
-        }
-        footer="Shared items appear under this system's name on every connected system. Anyone connected can download them; unshare anytime."
-      >
-        <div className="dp-row">
-          <div className="dp-field-row" style={{ width: "100%" }}>
-            <ActionButton
-              variant="primary"
-              disabled={sharingBusy}
-              onClick={() => void handleShareFiles()}
-            >
-              Share files...
-            </ActionButton>
-            <ActionButton disabled={sharingBusy} onClick={() => void handleShareFolder()}>
-              <FolderIcon size={14} />
-              <span>Share folder...</span>
-            </ActionButton>
-            <input
-              type="text"
-              className="dp-input dp-mono"
-              placeholder="Or paste a file or folder path to share"
-              value={sharePathInput}
-              onChange={(e) => setSharePathInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && sharePathInput.trim()) {
-                  void shareIntoNetwork([sharePathInput]);
-                  setSharePathInput("");
-                }
-              }}
-            />
-            <ActionButton
-              disabled={sharingBusy || !sharePathInput.trim()}
-              onClick={() => {
-                void shareIntoNetwork([sharePathInput]);
-                setSharePathInput("");
-              }}
-            >
-              Share path
-            </ActionButton>
-          </div>
+      {/* ---- Network: systems -> shared folders/files -> download ---- */}
+      <section className="dp-net" aria-label={t("transfers.network")}>
+        <div className="dp-net-head">
+          <h3>{t("transfers.network")}</h3>
+          <span>
+            {shareState
+              ? shareState.connected_systems > 0
+                ? `${shareState.connected_systems} connected system${shareState.connected_systems === 1 ? "" : "s"}`
+                : "No systems connected"
+              : "Loading…"}
+          </span>
         </div>
-        {!shareState || shareState.mine.length === 0 ? (
-          <div className="dp-empty-state">
-            Nothing shared yet. Share a file or folder and connected systems can download it
-            from here.
-          </div>
-        ) : (
-          shareState.mine.map((item) => (
-            <GroupedRow
-              key={item.id}
-              icon={
-                <GroupedIconBadge tone="teal">
-                  {item.is_dir ? <FolderIcon size={15} /> : <TransferIcon size={15} />}
-                </GroupedIconBadge>
-              }
-              title={item.name}
-              description={
-                <span>
-                  {item.is_dir
-                    ? `Folder · ${item.file_count} file${item.file_count === 1 ? "" : "s"} · `
-                    : "File · "}
-                  <span className="dp-mono">{formatBytes(item.size_bytes)}</span>
-                </span>
-              }
-              trailing={
-                <ActionButton size="sm" onClick={() => void handleUnshare(item.id, item.name)}>
-                  Unshare
-                </ActionButton>
-              }
-            />
-          ))
-        )}
-      </GroupedSection>
 
-      {shareState?.groups.map((group) => (
-        <GroupedSection
-          key={group.owner_peer_id_hex}
-          title={group.owner_name}
-          meta={group.via_relay ? "Connected via server" : "Connected"}
-        >
-          {group.items.length === 0 ? (
-            <div className="dp-empty-state">No shared items from {group.owner_name}.</div>
-          ) : (
-            group.items.map((item) => {
-              const downloadKey = `${group.owner_peer_id_hex}:${item.id}`;
-              const progress = transfers.find(
-                (tr) => tr.id === `share-dl-${group.owner_peer_id_hex}-${item.id}`,
-              );
-              const downloading = downloadingIds.has(downloadKey);
-              return (
-                <GroupedRow
-                  key={item.id}
-                  icon={
-                    <GroupedIconBadge tone="blue">
-                      {item.is_dir ? <FolderIcon size={15} /> : <TransferIcon size={15} />}
-                    </GroupedIconBadge>
-                  }
-                  title={item.name}
-                  description={
-                    <span>
-                      {item.is_dir
-                        ? `Folder · ${item.file_count} file${item.file_count === 1 ? "" : "s"} · `
-                        : "File · "}
-                      <span className="dp-mono">{formatBytes(item.size_bytes)}</span>
-                    </span>
-                  }
-                  trailing={
+        {systemRow({
+          systemKey: "self",
+          name: shareState?.local_name ?? t("home.thisComputer"),
+          status: t("transfers.sharedByMe"),
+          itemCount: shareState?.mine.length ?? 0,
+          isSelf: true,
+          children: (
+            <>
+              <div className="dp-share-bar">
+                <ActionButton
+                  variant="primary"
+                  size="sm"
+                  disabled={sharingBusy}
+                  onClick={() => void handleShareFiles()}
+                >
+                  Share files…
+                </ActionButton>
+                <ActionButton
+                  size="sm"
+                  disabled={sharingBusy}
+                  onClick={() => void handleShareFolder()}
+                >
+                  <FolderIcon size={13} />
+                  <span>Share folder…</span>
+                </ActionButton>
+                <input
+                  type="text"
+                  className="dp-input dp-mono dp-share-path"
+                  placeholder="Or paste a file or folder path"
+                  aria-label="Path to share"
+                  value={sharePathInput}
+                  onChange={(e) => setSharePathInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && sharePathInput.trim()) {
+                      void shareIntoNetwork([sharePathInput]);
+                      setSharePathInput("");
+                    }
+                  }}
+                />
+                <ActionButton
+                  size="sm"
+                  disabled={sharingBusy || !sharePathInput.trim()}
+                  onClick={() => {
+                    void shareIntoNetwork([sharePathInput]);
+                    setSharePathInput("");
+                  }}
+                >
+                  Share
+                </ActionButton>
+              </div>
+              {!shareState || shareState.mine.length === 0 ? (
+                <p className="dp-net-empty">
+                  Nothing shared yet. Share a file or folder and connected systems can
+                  download it from under this system's name.
+                </p>
+              ) : (
+                shareState.mine.map((item) =>
+                  shareItemRow(
+                    item,
+                    <ActionButton
+                      size="sm"
+                      onClick={() => void handleUnshare(item.id, item.name)}
+                    >
+                      Unshare
+                    </ActionButton>,
+                  ),
+                )
+              )}
+            </>
+          ),
+        })}
+
+        {shareState?.groups.map((group) =>
+          systemRow({
+            systemKey: group.owner_peer_id_hex,
+            name: group.owner_name,
+            status: group.via_relay ? "Connected via server" : "Connected",
+            itemCount: group.items.length,
+            children:
+              group.items.length === 0 ? (
+                <p className="dp-net-empty">No shared items from {group.owner_name}.</p>
+              ) : (
+                group.items.map((item) => {
+                  const downloadKey = `${group.owner_peer_id_hex}:${item.id}`;
+                  const progress = transfers.find(
+                    (tr) => tr.id === `share-dl-${group.owner_peer_id_hex}-${item.id}`,
+                  );
+                  const downloading = downloadingIds.has(downloadKey);
+                  return shareItemRow(
+                    item,
                     <>
                       {progress && progress.status !== "verified" && (
                         <>
-                          <div className="dp-progress-track" aria-label={`${progress.progress}%`}>
-                            <div
+                          <span
+                            className="dp-progress-track"
+                            role="progressbar"
+                            aria-valuenow={progress.progress}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-label={`${item.name} download`}
+                          >
+                            <span
                               className="dp-progress-fill"
                               style={{
                                 width: `${Math.min(100, Math.max(0, progress.progress))}%`,
                               }}
                             />
-                          </div>
+                          </span>
                           <StatusBadge tone={progress.status === "failed" ? "warn" : "neutral"}>
                             {progress.status === "failed" ? "Failed" : `${progress.progress}%`}
                           </StatusBadge>
@@ -467,166 +524,161 @@ export function TransfersPage({
                           void handleDownload(group.owner_peer_id_hex, item.id, item.name)
                         }
                       >
-                        {downloading ? "Downloading..." : "Download"}
+                        {downloading ? "Downloading…" : "Download"}
                       </ActionButton>
-                    </>
-                  }
-                />
-              );
-            })
-          )}
-        </GroupedSection>
-      ))}
+                    </>,
+                  );
+                })
+              ),
+          }),
+        )}
 
-      <GroupedSection title="Send directly to one computer">
-        {connectedPeers.length === 0 ? (
-          <GroupedRow
-            icon={
-              <GroupedIconBadge tone="slate">
-                <ComputerIcon size={15} />
-              </GroupedIconBadge>
-            }
-            title="No connected computers"
-            trailing={
-              <ActionButton variant="primary" size="sm" onClick={onGoHome}>
-                Go to Home
-              </ActionButton>
-            }
-          />
-        ) : (
-          <div className="dp-target-grid">
-            {connectedPeers.map(({ peer, metric }) => {
-              const selected = effectivePeer?.peer.peer_id_hex === peer.peer_id_hex;
-              return (
-                <button
-                  key={peer.peer_id_hex}
-                  type="button"
-                  className={`dp-target-pill ${selected ? "dp-target-pill--active" : ""}`}
-                  onClick={() => setSelectedPeerHex(peer.peer_id_hex)}
-                >
-                  <DeviceIllustration tone={metric.screen_number} size={56} />
-                  <div className="dp-row-text">
-                    <strong>{peer.display_name}</strong>
-                    <span className="dp-row-desc">
-                      {session.controlledBy.some((c) => c.peerIdHex === peer.peer_id_hex)
-                        ? "Controls this computer"
-                        : session.controlling.some((c) => c.peerIdHex === peer.peer_id_hex)
-                          ? "You control this computer"
-                          : "Connected"}{" "}
-                      · {metric.rtt_ms} ms
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
+        {shareState && shareState.groups.length === 0 && (
+          <div className="dp-net-nosystems">
+            <span>{t("transfers.noSystems")}</span>
+            <ActionButton variant="primary" size="sm" onClick={onGoHome}>
+              Go to Discover
+            </ActionButton>
           </div>
         )}
-      </GroupedSection>
+      </section>
 
-      <GroupedSection title="Direct send">
-        <div className={`dp-dropzone ${isDragOver ? "dp-dropzone--active" : ""}`}>
-          <TransferIllustration size={132} />
-          <div className="dp-dropzone-copy">
+      {/* ---- Direct send to the connected system ---- */}
+      <section className="dp-net" aria-label="Direct send">
+        <div className="dp-net-head">
+          <h3>Direct send</h3>
+          <span>
+            {effectivePeer
+              ? `To ${effectivePeer.peer.display_name} · ${effectivePeer.metric.rtt_ms} ms`
+              : "No connected computer"}
+          </span>
+        </div>
+        <div
+          className={`dp-dropzone${isDragOver ? " dp-dropzone--active" : ""}`}
+          aria-label="Drop files to send"
+        >
+          <TransferIcon size={16} />
+          <span className="dp-dropzone-copy">
             <strong>
               {isDragOver
                 ? "Drop files to start transfer"
                 : effectivePeer
                   ? `Drop files here to send to ${effectivePeer.peer.display_name}`
-                  : "Drop files here or choose files from your computer"}
+                  : "Connect a computer on Discover to send files directly"}
             </strong>
-          </div>
+          </span>
+          {connectedPeers.length > 1 && (
+            <select
+              className="dp-select dp-select--compact"
+              aria-label="Destination computer"
+              value={effectivePeerHex ?? ""}
+              onChange={(e) => setSelectedPeerHex(e.target.value)}
+            >
+              {connectedPeers.map(({ peer }) => (
+                <option key={peer.peer_id_hex} value={peer.peer_id_hex}>
+                  {peer.display_name}
+                </option>
+              ))}
+            </select>
+          )}
           <ActionButton
             variant="primary"
+            size="sm"
             disabled={!effectivePeer}
             onClick={() => void handleBrowseFiles()}
           >
-            Choose files...
+            Choose files…
           </ActionButton>
         </div>
-
-        <div className="dp-row">
-          <div className="dp-field-row" style={{ width: "100%" }}>
-            <input
-              type="text"
-              className="dp-input dp-mono"
-              placeholder="Paste a file or folder path"
-              value={sendPathInput}
-              onChange={(e) => setSendPathInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && sendPathInput.trim()) {
-                  void queuePaths([sendPathInput]);
-                  setSendPathInput("");
-                }
-              }}
-            />
-            <ActionButton
-              disabled={!effectivePeer || !sendPathInput.trim()}
-              onClick={() => {
+        <div className="dp-share-bar dp-share-bar--plain">
+          <input
+            type="text"
+            className="dp-input dp-mono dp-share-path"
+            placeholder="Paste a file or folder path to send"
+            aria-label="Path to send"
+            value={sendPathInput}
+            onChange={(e) => setSendPathInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && sendPathInput.trim()) {
                 void queuePaths([sendPathInput]);
                 setSendPathInput("");
-              }}
-            >
-              Send path
-            </ActionButton>
-          </div>
+              }
+            }}
+          />
+          <ActionButton
+            size="sm"
+            disabled={!effectivePeer || !sendPathInput.trim()}
+            onClick={() => {
+              void queuePaths([sendPathInput]);
+              setSendPathInput("");
+            }}
+          >
+            Send path
+          </ActionButton>
         </div>
-      </GroupedSection>
+      </section>
 
-      <GroupedSection
-        title="Transfer activity"
-        meta={`${transfers.length} item${transfers.length === 1 ? "" : "s"}`}
-      >
+      {/* ---- Activity ---- */}
+      <section className="dp-net" aria-label="Transfer activity">
+        <div className="dp-net-head">
+          <h3>Transfer activity</h3>
+          <span>
+            {transfers.length} item{transfers.length === 1 ? "" : "s"}
+          </span>
+        </div>
         {transfers.length === 0 ? (
-          <div className="dp-empty-state">{t("transfers.empty")}</div>
+          <p className="dp-net-empty dp-net-empty--block">{t("transfers.empty")}</p>
         ) : (
           transfers.map((tr) => (
-            <GroupedRow
-              key={tr.id}
-              icon={
-                <GroupedIconBadge tone={tr.status === "verified" ? "green" : "blue"}>
-                  <TransferIcon size={15} />
-                </GroupedIconBadge>
-              }
-              title={tr.name}
-              description={
+            <div className="dp-net-item" key={tr.id}>
+              <span className="dp-net-item-icon" aria-hidden="true">
+                <TransferIcon size={15} />
+              </span>
+              <span className="dp-net-item-text">
+                <strong>{tr.name}</strong>
                 <span>
-                  {tr.target} · <span className="dp-mono">{formatBytes(tr.sizeBytes)}</span>
+                  {tr.target} · {formatBytes(tr.sizeBytes)}
                 </span>
-              }
-              trailing={
-                <>
-                  <div className="dp-progress-track" aria-label={`${tr.progress}%`}>
-                    <div
-                      className="dp-progress-fill"
-                      style={{ width: `${Math.min(100, Math.max(0, tr.progress))}%` }}
-                    />
-                  </div>
-                  <StatusBadge
-                    tone={
-                      tr.status === "verified"
-                        ? "ok"
-                        : tr.status === "paused" || tr.status === "failed"
-                          ? "warn"
-                          : "neutral"
-                    }
-                  >
-                    {tr.status === "verified"
-                      ? "Verified"
-                      : tr.status === "failed"
-                        ? "Failed"
-                        : `${tr.progress}%`}
-                  </StatusBadge>
-                  {tr.status !== "verified" && tr.status !== "failed" && (
-                    <ActionButton size="sm" onClick={() => onToggleTransferPause(tr.id)}>
-                      {tr.status === "paused" ? "Resume" : "Pause"}
-                    </ActionButton>
-                  )}
-                </>
-              }
-            />
+              </span>
+              <span className="dp-net-item-actions">
+                <span
+                  className="dp-progress-track"
+                  role="progressbar"
+                  aria-valuenow={tr.progress}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={`${tr.name} progress`}
+                >
+                  <span
+                    className="dp-progress-fill"
+                    style={{ width: `${Math.min(100, Math.max(0, tr.progress))}%` }}
+                  />
+                </span>
+                <StatusBadge
+                  tone={
+                    tr.status === "verified"
+                      ? "ok"
+                      : tr.status === "paused" || tr.status === "failed"
+                        ? "warn"
+                        : "neutral"
+                  }
+                >
+                  {tr.status === "verified"
+                    ? "Verified"
+                    : tr.status === "failed"
+                      ? "Failed"
+                      : `${tr.progress}%`}
+                </StatusBadge>
+                {tr.status !== "verified" && tr.status !== "failed" && (
+                  <ActionButton size="sm" onClick={() => onToggleTransferPause(tr.id)}>
+                    {tr.status === "paused" ? "Resume" : "Pause"}
+                  </ActionButton>
+                )}
+              </span>
+            </div>
           ))
         )}
-      </GroupedSection>
+      </section>
     </main>
   );
 }

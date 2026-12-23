@@ -7,15 +7,16 @@ export default defineConfig({
   base: process.env.ASTRO_BASE || "/DriftPad",
   integrations: [
     starlight({
-      title: "Driftpad",
-      description: "Open-source software KVM for Windows, macOS, and Linux.",
+      title: "DriftPad",
+      description: "Open-source software KVM for two computers on one desk. Windows reference platform; Linux X11 backend; macOS untested.",
       logo: {
         src: "./public/logo.svg",
-        alt: "Driftpad",
+        alt: "DriftPad",
       },
       social: [
         { icon: "github", label: "GitHub", href: "https://github.com/Jones-peter/DriftPad" },
       ],
+      favicon: "/logo.svg",
       customCss: ["./src/styles/theme.css"],
       sidebar: [
         {
@@ -23,8 +24,8 @@ export default defineConfig({
           items: [
             { label: "Download & Install", slug: "docs/install" },
             { label: "Getting Started", slug: "docs/getting-started" },
-            { label: "Extended & Multi-Monitor Desks", slug: "docs/multi-monitor" },
-            { label: "OS Permissions & Service", slug: "docs/permissions" },
+            { label: "Multi-Monitor Desks", slug: "docs/multi-monitor" },
+            { label: "OS Permissions & Limits", slug: "docs/permissions" },
             { label: "Platform Support Matrix", slug: "docs/support-matrix" },
           ],
         },

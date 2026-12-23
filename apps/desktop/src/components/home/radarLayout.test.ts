@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { peerIdHexToConnectionNumber } from "../../daemonClient";
-import { buildRadarPeers, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
+import { buildRadarPeers, isOnlineRadarPeer, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
 
 const TRUSTED_HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
@@ -162,5 +162,17 @@ describe("placeRadarTiles", () => {
   it("returns null beyond six peers so the caller uses compact ring tiles", () => {
     expect(placeRadarTiles(["1", "2", "3", "4", "5", "6", "7"])).toBeNull();
     expect(placeRadarTiles([])).toBeNull();
+  });
+});
+
+describe("isOnlineRadarPeer", () => {
+  it("keeps only reachable peers on the radar", () => {
+    const base = { key: "k", name: "PC", connectionNumber: "", connectionDigits: "" };
+    expect(isOnlineRadarPeer({ ...base, status: "online" })).toBe(true);
+    expect(isOnlineRadarPeer({ ...base, status: "online-paired" })).toBe(true);
+    expect(isOnlineRadarPeer({ ...base, status: "connected" })).toBe(true);
+    expect(isOnlineRadarPeer({ ...base, status: "reconnecting" })).toBe(true);
+    expect(isOnlineRadarPeer({ ...base, status: "paired-offline" })).toBe(false);
+    expect(isOnlineRadarPeer({ ...base, status: "revoked" })).toBe(false);
   });
 });

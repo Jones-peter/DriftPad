@@ -4,7 +4,7 @@ import "@fontsource-variable/jetbrains-mono";
 
 const title = "DriftPad — one mouse and keyboard, across the desk";
 const description =
-  "DriftPad is an open-source software KVM. Share one mouse and keyboard between computers on your local network over encrypted QUIC (TLS 1.3, pinned keys), with clipboard sync and resumable, BLAKE3-verified file transfer. No account, no relay server.";
+  "DriftPad is an open-source software KVM for two computers on one desk. One computer connects, the other approves every connection. Mouse, keyboard and clipboard cross over encrypted QUIC on your local network, and files are shared to a network shelf for download on demand. No account, no relay server.";
 const rawBase = import.meta.env.BASE_URL || "/";
 const baseUrl = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 const releaseUrl = "https://github.com/Jones-peter/DriftPad/releases/tag/continuous";
@@ -959,12 +959,10 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         <a class="brand" href={baseUrl}>
           <img src={`${baseUrl}logo.svg`} alt="" width="26" height="26" />
           DriftPad
-          <span class="ver">CONTINUOUS BUILD</span>
         </a>
         <nav class="topnav" aria-label="Primary">
           <a href="#how">How it works</a>
           <a href="#features">Features</a>
-          <a href="#compare">Comparison</a>
           <a href="#limits">Limits</a>
           <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
           <a href={repoUrl}>GitHub</a>
@@ -987,18 +985,20 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <h1>Push the cursor through the edge of the screen<span class="dot">.</span></h1>
           <div class="hero-side">
             <p class="hero-lead">
-              DriftPad shares <strong>one mouse and keyboard between the computers already on
-              your desk</strong> — a workstation and a laptop, say. Move past the screen edge and
-              typing, clipboard and files follow. The link is encrypted QUIC on your own network;
-              nothing goes through anyone else's server, because there isn't one.
+              DriftPad shares <strong>one mouse and keyboard between two computers on one
+              desk</strong>. One side chooses <strong>Connect to systems</strong>; the other chooses
+              <strong>Get connected</strong> and approves the connection — every time. Then move
+              past the screen edge and typing and clipboard follow. Files go on a shared network
+              shelf to download when needed. The link is encrypted QUIC on your own network;
+              there is no account and no relay server.
             </p>
             <div class="actions">
               <a id="hero-dl-cta" class="btn" href={releaseUrl}>Download for Windows</a>
               <a class="text-link" href={`${baseUrl}docs/getting-started/`}>Read the docs first</a>
             </div>
             <p class="hero-note">
-              Continuous builds from GitHub Actions. Currently unsigned —<br />
-              SmartScreen will ask. Details under <a href="#limits">Limits</a>.
+              Builds are currently unsigned — SmartScreen will ask.<br />
+              Details under <a href="#limits">Limits</a>.
             </p>
           </div>
         </div>
@@ -1029,14 +1029,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <!-- dimension lines -->
               <g stroke="#62636A" stroke-width="1.25" font-family="JetBrains Mono Variable, monospace" font-size="12.5" fill="#62636A">
                 <path d="M110 92h400M110 84v16M510 84v16" fill="none" />
-                <text x="310" y="80" text-anchor="middle" stroke="none">3840×2160 · 200% SCALE</text>
+                <text x="310" y="80" text-anchor="middle" stroke="none">CONNECT — CONTROLS</text>
                 <path d="M650 124h360M650 116v16M1010 116v16" fill="none" />
-                <text x="830" y="112" text-anchor="middle" stroke="none">2560×1440 · 100% SCALE</text>
+                <text x="830" y="112" text-anchor="middle" stroke="none">GET CONNECTED — APPROVES</text>
               </g>
 
               <!-- machine A : workstation -->
               <g>
-                <rect x="110" y="118" width="400" height="252" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
+                <rect x="110" y="118" width="400" height="252" rx="14" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
                 <rect x="126" y="134" width="368" height="204" fill="#EAF3FF" stroke="#1C1C1E" stroke-width="1.25" />
                 <g stroke="#1C1C1E" stroke-width="1.25" fill="#FFFFFF">
                   <rect x="148" y="156" width="196" height="128" />
@@ -1051,12 +1051,12 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 </g>
                 <path d="M310 370v34M252 404h116" stroke="#1C1C1E" stroke-width="2" fill="none" />
                 <text x="110" y="448" font-family="JetBrains Mono Variable, monospace" font-size="13" font-weight="700" fill="#1C1C1E">A — WORKSTATION</text>
-                <text x="110" y="470" font-family="JetBrains Mono Variable, monospace" font-size="12.5" fill="#62636A">CONNECTION № 482 194 703</text>
+                <text x="110" y="470" font-family="JetBrains Mono Variable, monospace" font-size="12.5" fill="#62636A">ONE KEYBOARD + MOUSE HERE</text>
               </g>
 
               <!-- machine B : laptop -->
               <g>
-                <rect x="650" y="148" width="360" height="226" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
+                <rect x="650" y="148" width="360" height="226" rx="14" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
                 <rect x="665" y="163" width="330" height="180" fill="#F2F2EC" stroke="#1C1C1E" stroke-width="1.25" />
                 <g stroke="#1C1C1E" stroke-width="1.25" fill="#FFFFFF">
                   <rect x="688" y="186" width="168" height="112" />
@@ -1068,13 +1068,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 </g>
                 <g font-family="JetBrains Mono Variable, monospace" font-size="11.5" fill="#62636A">
                   <text x="884" y="200">CLIPBOARD</text>
-                  <text x="884" y="222" fill="#1E7A3C">SYNCED</text>
+                  <text x="884" y="222" fill="#1E7A3C">FOLLOWS</text>
                   <text x="884" y="258">LINK</text>
-                  <text x="884" y="280" fill="#1E7A3C">PINNED</text>
+                  <text x="884" y="280" fill="#1E7A3C">APPROVED</text>
                 </g>
                 <path d="M632 374h396l20 22H612z" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" stroke-linejoin="round" />
                 <text x="650" y="448" font-family="JetBrains Mono Variable, monospace" font-size="13" font-weight="700" fill="#1C1C1E">B — LAPTOP</text>
-                <text x="650" y="470" font-family="JetBrains Mono Variable, monospace" font-size="12.5" fill="#62636A">PAIRED · KEY PINNED ON APPROVAL</text>
+                <text x="650" y="470" font-family="JetBrains Mono Variable, monospace" font-size="12.5" fill="#62636A">APPROVAL REQUIRED EVERY CONNECTION</text>
               </g>
 
               <!-- crossing seam + cursor path -->
@@ -1095,6 +1095,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 <text x="742" y="78">CONTROL CHANGES MACHINE HERE</text>
               </g>
 
+              <!-- network shelf tray on the seam -->
+              <g>
+                <rect x="462" y="408" width="150" height="52" rx="10" fill="#FFFFFF" stroke="#0066CC" stroke-width="1.75" />
+                <path d="M482 438h110M496 438v-12h82v12" fill="none" stroke="#0066CC" stroke-width="2" stroke-linejoin="round" />
+                <path d="M537 416v16M529 426l8 8 8-8" fill="none" stroke="#0066CC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                <text x="537" y="482" text-anchor="middle" font-family="JetBrains Mono Variable, monospace" font-size="11.5" fill="#004999">SHARED NETWORK SHELF</text>
+              </g>
+
               <!-- desk line + hatch -->
               <line x1="70" y1="500" x2="1090" y2="500" stroke="#1C1C1E" stroke-width="2" />
               <rect x="70" y="502" width="1020" height="12" fill="url(#hatch1)" />
@@ -1113,7 +1121,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             </svg>
           </div>
           <figcaption>
-            <span><b>FIG. 01</b> — Example desk, front elevation. Mixed-DPI screens, one crossing seam.</span>
+            <span><b>FIG. 01</b> — Two computers, one desk. Connect to systems on one side, Get connected on the other.</span>
             <span class="right">DWG DP-01 · NOT TO SCALE</span>
           </figcaption>
         </figure>
@@ -1121,15 +1129,15 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         <div class="spec-strip">
           <div>
             <span class="k">Transport</span>
-            <span class="v">QUIC over UDP 24800<small>TLS 1.3, mutual, peer keys pinned after approval</small></span>
+            <span class="v">QUIC over UDP 24800<small>TLS 1.3, mutual, approval on every connection</small></span>
           </div>
           <div>
             <span class="k">Discovery</span>
             <span class="v">mDNS + broadcast 24801<small>Manual IP entry when the network blocks both</small></span>
           </div>
           <div>
-            <span class="k">File transfer</span>
-            <span class="v">Resumable, BLAKE3-checked<small>Low-priority stream, so the mouse never waits on a folder</small></span>
+            <span class="k">File sharing</span>
+            <span class="v">Network shelf, download on demand<small>Resumable and BLAKE3-checked; input never waits on a folder</small></span>
           </div>
           <div>
             <span class="k">Escape hatch</span>
@@ -1144,14 +1152,15 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <div class="rail">
             <span class="no">01</span>
             <span class="name">How it works</span>
-            <p>Four steps, once. After that it is just moving the mouse.</p>
+            <p>Pick a mode on each computer. Approval is part of every connection.</p>
           </div>
           <div>
-            <h2 class="title">Pair once. Then forget it's there.</h2>
+            <h2 class="title">Connect to systems on one side. Approve on the other.</h2>
             <p class="lede">
-              There is no account to create and no server to sign in to. Each computer generates
-              its own key locally, the two machines find each other on the LAN, and a person at
-              the other desk says yes. That approval is the whole trust model.
+              There is no account to create and no server to sign in to. DriftPad is one-to-one:
+              one computer controls, the other is controlled, and the controlled side approves
+              each connection before anything crosses. A computer already in a session is busy
+              and cannot take a second connection.
             </p>
             <div class="rows">
               <div class="row">
@@ -1169,12 +1178,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <div class="row">
                 <span class="n">1.2</span>
                 <div>
-                  <h3>The machines find each other</h3>
+                  <h3>Choose Connect to systems, or Get connected</h3>
                   <p>
-                    Nearby computers appear on the home screen's radar. Discovery is mDNS, with a
-                    lightweight broadcast beacon on UDP 24801 as fallback. On segmented office
-                    VLANs where both are blocked, type the other machine's IP and its 9-digit
-                    connection number instead — the address is cached for reconnects.
+                    On the computer with your mouse and keyboard, choose <strong>Connect to systems</strong>
+                    and pick the other computer from the nearby list — discovery is mDNS, with a
+                    broadcast beacon on UDP 24801 as fallback. On the computer to be controlled,
+                    choose <strong>Get connected</strong> and wait for the request. On networks
+                    where discovery is blocked, enter the other machine's IP and 9-digit
+                    connection number instead.
                   </p>
                 </div>
                 <span class="aside">mDNS<br />UDP 24801 beacon<br />manual IP fallback</span>
@@ -1182,15 +1193,16 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <div class="row">
                 <span class="n">1.3</span>
                 <div>
-                  <h3>Approve the pairing, in person</h3>
+                  <h3>Approve every connection, in person</h3>
                   <p>
-                    The 9-digit number only <em>identifies</em> a computer; it grants nothing. The
-                    other machine shows an approval prompt with a confirmation code that must
-                    match on both screens. Only then is its key pinned. Revoke any computer later
-                    with one click, or <code>driftpad revoke &lt;id&gt;</code>.
+                    The 9-digit number only <em>identifies</em> a computer; it grants nothing.
+                    Every connection — including from a computer you have connected to before —
+                    shows an approval prompt on the Get connected side. A new computer also
+                    shows a confirmation code that must match on both screens. Decline, and
+                    nothing connects.
                   </p>
                 </div>
-                <span class="aside">SPAKE2 pairing<br />Ed25519 identity<br />BLAKE3 key pinning</span>
+                <span class="aside">approval every time<br />Ed25519 identity<br />one-to-one; busy if connected</span>
               </div>
               <div class="row">
                 <span class="n">1.4</span>
@@ -1221,9 +1233,9 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <div>
             <h2 class="title">The cursor is the easy part.</h2>
             <p class="lede">
-              Most software KVMs stop at mouse and keyboard. DriftPad also carries the clipboard
-              and files, and ships the unglamorous parts — diagnostics, policy, audit — that
-              decide whether IT lets it stay installed.
+              DriftPad carries mouse, keyboard and clipboard between the two connected
+              computers, shares files through a network shelf, and includes diagnostics, policy
+              and audit tools for managed desks.
             </p>
 
             <div class="index">
@@ -1241,31 +1253,33 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <div class="index-row">
                 <h3>Clipboard</h3>
                 <p>
-                  Copy text or an image on one machine, paste on the other. Syncs across every
-                  connected computer, with per-machine direction controls for desks where one
-                  side is a work laptop that should receive but never send.
+                  Copy text or an image on one computer, paste on the other. Direction controls
+                  let a work laptop receive but never send, or turn clipboard sync off entirely.
                 </p>
-                <span class="detail">text + images<br />mesh sync<br />direction per machine</span>
+                <span class="detail">text + images<br />between the two connected computers<br />direction controls</span>
               </div>
               <div class="index-row">
-                <h3>Files &amp; folders</h3>
+                <h3>Network file sharing</h3>
                 <p>
-                  Send files or whole folders to a paired computer. Transfers stream into a
-                  <code>.driftpad.part</code> staging file and resume from the last verified byte
-                  if Wi-Fi drops; the real filename appears only after the full BLAKE3 hash
-                  matches. Received files are never auto-opened.
+                  Share a file or folder to the network shelf instead of sending it to one
+                  machine. The other connected computer sees the shared list — name and size
+                  only, never your local paths — and downloads what it needs, when it needs it.
+                  Downloads stream into a <code>.driftpad.part</code> staging file, resume after
+                  a Wi-Fi drop, and get their real name only after the BLAKE3 hash matches.
+                  Downloaded files are never auto-opened.
                 </p>
                 <span class="detail">stream priority −50<br />input +100 · clipboard +10<br />mouse never queues behind a folder</span>
               </div>
               <div class="index-row">
-                <h3>Pairing &amp; trust</h3>
+                <h3>Approval &amp; trust</h3>
                 <p>
-                  Every computer holds a local Ed25519 identity. Pairing needs a person at the
-                  other machine to approve and match a confirmation code; approved keys are
-                  pinned, revoked keys are rejected during the handshake. There is no password
+                  Every computer holds a local Ed25519 identity. A person at the Get connected
+                  computer must approve every connection — and, for a new computer, match a
+                  confirmation code. Being known from a previous session does not skip the
+                  prompt. There is no password
                   to share and no account to compromise.
                 </p>
-                <span class="detail">QUIC TLS 1.3 mTLS<br />SPAKE2 exchange<br />revoke in one click</span>
+                <span class="detail">QUIC TLS 1.3 mTLS<br />approval every connection<br />one-to-one; busy if connected</span>
               </div>
               <div class="index-row">
                 <h3>Doctor &amp; diagnostics</h3>
@@ -1316,13 +1330,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                         <rect x="56" y="86" width="176" height="118" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
                         <rect x="69" y="99" width="150" height="78" fill="#EAF3FF" stroke="#1C1C1E" stroke-width="1.25" />
                         <path d="M144 204v22M112 226h64" stroke="#1C1C1E" stroke-width="2" fill="none" />
-                        <text x="56" y="254" font-family="JetBrains Mono Variable, monospace" font-size="12.5" font-weight="700" fill="#1C1C1E">A — SENDS</text>
+                        <text x="56" y="254" font-family="JetBrains Mono Variable, monospace" font-size="12.5" font-weight="700" fill="#1C1C1E">A — SHARES</text>
                       </g>
                       <g>
                         <rect x="528" y="86" width="176" height="118" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
                         <rect x="541" y="99" width="150" height="78" fill="#F2F2EC" stroke="#1C1C1E" stroke-width="1.25" />
                         <path d="M616 204v22M584 226h64" stroke="#1C1C1E" stroke-width="2" fill="none" />
-                        <text x="528" y="254" font-family="JetBrains Mono Variable, monospace" font-size="12.5" font-weight="700" fill="#1C1C1E">B — RECEIVES</text>
+                        <text x="528" y="254" font-family="JetBrains Mono Variable, monospace" font-size="12.5" font-weight="700" fill="#1C1C1E">B — DOWNLOADS</text>
                       </g>
 
                       <!-- folder + path -->
@@ -1372,18 +1386,19 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                     </svg>
                   </div>
                   <figcaption>
-                    <span><b>FIG. 02</b> — Transfer staging and resume.</span>
+                    <span><b>FIG. 02</b> — Shared-shelf download: staging and resume.</span>
                     <span class="right">DWG DP-02</span>
                   </figcaption>
                 </figure>
                 <div class="plate-copy">
-                  <h3>A dropped connection shouldn't restart a 4 GB folder.</h3>
+                  <h3>Share it once. Download it when you need it.</h3>
                   <p>
-                    Files ride a deliberately low-priority QUIC stream (input is +100, clipboard
-                    +10, files −50), so a big transfer can't make the pointer stutter. If the link
-                    dies at 65%, the verified 65% stays on disk and the transfer picks up from
-                    there — the file only gets its real name once the BLAKE3 hash of the whole
-                    thing matches what was sent.
+                    Shared files sit on the network shelf until the other computer downloads
+                    them. Downloads ride a deliberately low-priority QUIC stream (input is +100,
+                    clipboard +10, files −50), so a big folder can't make the pointer stutter.
+                    If the link drops part-way, the verified bytes stay on disk and the download
+                    resumes from there; the file gets its real name only once its BLAKE3 hash
+                    matches.
                   </p>
                   <p class="mono-note">
                     staging&nbsp;&nbsp;.driftpad.part, beside the destination<br />
@@ -1439,13 +1454,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                       <g>
                         <rect x="168" y="84" width="304" height="392" fill="#FFFFFF" stroke="#1C1C1E" stroke-width="2" />
                         <path d="M168 124h304" stroke="#1C1C1E" stroke-width="1.25" />
-                        <text x="188" y="110" font-family="JetBrains Mono Variable, monospace" font-size="11.5" letter-spacing="1.5" fill="#62636A">PAIRING REQUEST</text>
+                        <text x="188" y="110" font-family="JetBrains Mono Variable, monospace" font-size="11.5" letter-spacing="1.5" fill="#62636A">CONNECTION REQUEST</text>
                         <circle cx="448" cy="104" r="4" fill="#0066CC" />
 
                         <path d="M320 148l30 11v24c0 22-13 37-30 46-17-9-30-24-30-46v-24z" fill="#EAF3FF" stroke="#0066CC" stroke-width="2" stroke-linejoin="round" />
                         <path d="M308 186l9 9 17-18" fill="none" stroke="#0066CC" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
 
-                        <text x="320" y="268" text-anchor="middle" font-size="19" font-weight="700" fill="#1C1C1E">Laptop wants to pair</text>
+                        <text x="320" y="268" text-anchor="middle" font-size="19" font-weight="700" fill="#1C1C1E">Laptop wants to connect</text>
                         <text x="320" y="292" text-anchor="middle" font-size="13.5" fill="#62636A">Check this code matches the other screen.</text>
 
                         <rect x="224" y="312" width="192" height="52" fill="#F6F6F2" stroke="#1C1C1E" stroke-width="1.5" />
@@ -1456,25 +1471,25 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                         <rect x="330" y="388" width="118" height="44" fill="#0066CC" stroke="#0066CC" stroke-width="1.75" />
                         <text x="389" y="416" text-anchor="middle" font-size="14.5" font-weight="650" fill="#FFFFFF">Approve</text>
 
-                        <text x="320" y="460" text-anchor="middle" font-family="JetBrains Mono Variable, monospace" font-size="10.5" fill="#62636A">ON APPROVE: KEY PINNED · ON DECLINE: NOTHING SAVED</text>
+                        <text x="320" y="460" text-anchor="middle" font-family="JetBrains Mono Variable, monospace" font-size="10.5" fill="#62636A">EVERY CONNECTION ASKS · DECLINE AND NOTHING CONNECTS</text>
                       </g>
 
                       <text x="320" y="530" text-anchor="middle" font-family="JetBrains Mono Variable, monospace" font-size="11.5" fill="#62636A">THE NUMBER IDENTIFIES. THE PERSON AUTHORISES.</text>
                     </svg>
                   </div>
                   <figcaption>
-                    <span><b>FIG. 03</b> — Pairing approval, as shown on the host.</span>
+                    <span><b>FIG. 03</b> — Connection approval, shown on the Get connected side.</span>
                     <span class="right">DWG DP-03</span>
                   </figcaption>
                 </figure>
                 <div class="plate-copy">
                   <h3>Knowing the number gets you a prompt, not access.</h3>
                   <p>
-                    Anyone on the LAN can see that a DriftPad machine exists — that's what
-                    discovery is for. Connecting is a different matter: a person sitting at that
-                    machine has to approve, with a code shown on both screens, before any key is
-                    pinned or a single keystroke moves. Pair only on networks you trust, and
-                    revoke anything you no longer recognise.
+                    Anyone on the LAN can see that a DriftPad computer exists — that is what
+                    discovery is for. Connecting is different: a person at the Get connected
+                    computer approves every connection, with a code shown on both screens,
+                    before a single keystroke moves. If that computer is already connected to
+                    someone else, it is busy and refuses.
                   </p>
                   <p class="mono-note">
                     identity&nbsp;&nbsp;Ed25519, generated on the machine<br />
@@ -1483,102 +1498,6 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   </p>
                 </div>
               </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============================ COMPARISON ============================ -->
-      <section id="compare" class="section wrap" style="padding-top: 0;">
-        <div class="section-grid">
-          <div class="rail">
-            <span class="no">03</span>
-            <span class="name">Comparison</span>
-            <p>Against the tools people actually use for this. Including where they win.</p>
-          </div>
-          <div>
-            <h2 class="title">How it stacks up, fairly.</h2>
-            <p class="lede">
-              DriftPad is young and its rivals are not. The table is the short version; the two
-              paragraphs under it are the part most landing pages leave out.
-            </p>
-            <div class="table-scroll">
-              <table class="compare">
-                <thead>
-                  <tr>
-                    <th scope="col"><span class="mono">Criterion</span></th>
-                    <th scope="col" class="us">DriftPad</th>
-                    <th scope="col">Synergy</th>
-                    <th scope="col">Input Leap / Barrier</th>
-                    <th scope="col">Mouse Without Borders</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <th scope="row">Price &amp; licence</th>
-                    <td class="us">Free, MIT / Apache-2.0</td>
-                    <td>Paid</td>
-                    <td>Free, GPL</td>
-                    <td>Free, Windows only</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Encryption</th>
-                    <td class="us">QUIC TLS 1.3, mutual, keys pinned on approval</td>
-                    <td>TLS on Pro tier</td>
-                    <td>TLS, optional</td>
-                    <td>AES with a shared key</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Pairing</th>
-                    <td class="us">Approve at the host, match a code, key pinned</td>
-                    <td>Config / fingerprint check</td>
-                    <td>Fingerprint check</td>
-                    <td>Shared security key</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">File transfer</th>
-                    <td class="us">Resumable folders, BLAKE3-verified</td>
-                    <td>Drag &amp; drop on Pro tier</td>
-                    <td>None</td>
-                    <td>Copy / paste files</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Clipboard</th>
-                    <td class="us">Text + images, direction per machine</td>
-                    <td>Text + images</td>
-                    <td>Text + images</td>
-                    <td>Text + images</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Managed policy</th>
-                    <td class="us">policy.json + Windows GPO, allow-lists, audit export</td>
-                    <td>Business plans</td>
-                    <td>None</td>
-                    <td>None</td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Platforms, honestly</th>
-                    <td class="us">Windows reference; Linux X11; macOS from source, untested</td>
-                    <td>Windows, macOS, Linux</td>
-                    <td>Windows, macOS, Linux</td>
-                    <td>Windows only</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div class="compare-note">
-              <p>
-                If you need macOS today, or a decade of edge cases already ironed out, Synergy and
-                Input Leap are the safer picks — both are mature, and Input Leap is free. If both
-                machines run Windows and you want the simplest thing that works, Mouse Without
-                Borders is hard to argue with.
-              </p>
-              <p>
-                DriftPad's bet is narrower: open source under a permissive licence, encrypted and
-                approval-gated by default rather than as a paid tier, file transfer that survives
-                a Wi-Fi drop, and policy controls an IT department can deploy offline. If that's
-                your desk, it's built for you. Check the <a class="text-link" href={`${baseUrl}docs/support-matrix/`}>support matrix</a> before rolling it out to a team.
-              </p>
             </div>
           </div>
         </div>
@@ -1617,9 +1536,21 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <div>
                     <h3>No dragging files across the edge</h3>
                     <p>
-                      Native cross-edge file drag is not implemented on any platform. Use
-                      send-files or the Drop Shelf instead; the transfer underneath is the same
-                      resumable, verified one.
+                      Native cross-edge file drag is not implemented on any platform. Share the
+                      file to the network shelf and download it on the other computer instead;
+                      the transfer underneath is the same resumable, verified one.
+                    </p>
+                  </div>
+                </div>
+                <div class="limit-row">
+                  <span class="tag design">By design</span>
+                  <div>
+                    <h3>One-to-one only</h3>
+                    <p>
+                      A session is exactly two computers: one in Connect to systems mode, one in Get
+                      connected mode. A computer already in a session is busy and will not
+                      accept another connection until it disconnects. There is no multi-computer
+                      desk or chaining.
                     </p>
                   </div>
                 </div>
@@ -1628,7 +1559,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <div>
                     <h3>Builds are unsigned</h3>
                     <p>
-                      Continuous builds come straight from GitHub Actions and carry no code-signing
+                      Current builds come straight from GitHub Actions and carry no code-signing
                       certificate, so SmartScreen (and Gatekeeper, for source builds) will warn on
                       first install. If that warning is a hard no in your environment, build from
                       source or wait for signed releases.
@@ -1642,8 +1573,8 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                     <p>
                       There is no internet relay and no cloud account, which also means no
                       controlling a machine in another building. Both computers must be reachable
-                      on the LAN, UDP 24800–24801 open between them. Pair only on networks you
-                      trust.
+                      on the LAN, UDP 24800–24801 open between them. Connect only on networks
+                      you trust, and approve only requests you expect.
                     </p>
                   </div>
                 </div>
@@ -1652,9 +1583,9 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <div>
                     <h3>Upgrade both sides together</h3>
                     <p>
-                      When pairing or protocol behaviour changes between builds, update every
-                      computer on the desk at the same time. Mixed versions may refuse to pair
-                      rather than guess.
+                      When connection or protocol behaviour changes between builds, update both
+                      computers at the same time. Mixed versions may refuse to connect rather
+                      than guess.
                     </p>
                   </div>
                 </div>
@@ -1673,8 +1604,17 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <summary>Is the 9-digit number a password?</summary>
                   <p>
                     No — it identifies the computer, the way a house number identifies a house.
-                    Connecting still requires someone at that computer to approve the prompt and
-                    match the confirmation code. See <a href={`${baseUrl}docs/pairing/`}>Pairing &amp; Trust Model</a>.
+                    Every connection still requires someone at that computer, in Get connected
+                    mode, to approve the prompt (and, for a new computer, match the
+                    confirmation code). See <a href={`${baseUrl}docs/pairing/`}>Pairing &amp; Trust Model</a>.
+                  </p>
+                </details>
+                <details>
+                  <summary>Can I connect three computers?</summary>
+                  <p>
+                    No. DriftPad is one-to-one: one computer in Connect to systems mode, one in Get
+                    connected mode. A computer already in a session shows as busy and refuses
+                    another connection until it disconnects.
                   </p>
                 </details>
                 <details>
@@ -1699,7 +1639,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <p>
                     Run <code>driftpad doctor</code> — it checks session capability, permissions,
                     ports and firewall guidance and names the failing one. Then <a href={`${baseUrl}docs/troubleshooting/`}>Troubleshooting</a>, which covers
-                    blocked multicast, UAC windows, and reconnecting after a revoke.
+                    blocked multicast, UAC windows, busy computers, and declined approvals.
                   </p>
                 </details>
                 <details>
@@ -1720,14 +1660,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       <section id="download" class="section wrap">
         <div class="section-grid">
           <div class="rail">
-            <span class="no">05</span>
+            <span class="no">04</span>
             <span class="name">Download</span>
-            <p>Install on every computer on the desk. Same network, then pair.</p>
+            <p>Install on both computers. Same network, then connect.</p>
           </div>
           <div>
-            <h2 class="title">Get the continuous build.</h2>
+            <h2 class="title">Download DriftPad.</h2>
             <p class="lede">
-              Installers are published to the <a class="text-link" href={releaseUrl}>continuous release on GitHub</a> straight from CI. Pick your platform below — every button lands on that release page,
+              Installers are published to the <a class="text-link" href={releaseUrl}>release page on GitHub</a> straight from CI. Pick your platform below — every button lands on that release page,
               where the current files live.
             </p>
 
@@ -1750,7 +1690,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               </div>
               <div class="dl-row" data-os="macos">
                 <div>
-                  <h3>macOS 13+</h3>
+                  <h3>macOS</h3>
                   <span class="status">No installer yet · untested on hardware</span>
                 </div>
                 <span class="formats">Build from source<br />see the install guide</span>
@@ -1759,8 +1699,9 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             </div>
 
             <p class="dl-note">
-              First run: open DriftPad on both computers, tap the nearby device (or enter its
-              9-digit number), approve the prompt on the other screen, and arrange the desk.
+              First run: open DriftPad on both computers. Choose <strong>Get connected</strong>
+              on the computer to be controlled and <strong>Connect to systems</strong> on the other, approve
+              the prompt, and arrange the desk.
               The <a href={`${baseUrl}docs/install/`}>install guide</a> and <a href={`${baseUrl}docs/getting-started/`}>getting started</a> walk through it,
               including the SmartScreen prompt on unsigned builds and the firewall rule the
               Windows installer registers.
@@ -1778,19 +1719,13 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             DriftPad
           </a>
           <p class="footer-small" style="margin: 0.7rem 0 0;">
-            Open-source software KVM · dual-licensed MIT OR Apache-2.0<br />
-            Set in Instrument Sans &amp; JetBrains Mono. Figures not to scale.
+            Developed by <a href="https://jonespeter.in">Jones Peter</a>
           </p>
         </div>
         <nav class="footer-links" aria-label="Footer">
-          <a href={`${baseUrl}docs/getting-started/`}>Getting started</a>
-          <a href={`${baseUrl}docs/install/`}>Install</a>
-          <a href={`${baseUrl}docs/support-matrix/`}>Support matrix</a>
-          <a href={`${baseUrl}docs/pairing/`}>Pairing &amp; trust</a>
-          <a href={`${baseUrl}docs/firewall/`}>Firewall &amp; ports</a>
-          <a href={`${baseUrl}docs/protocol-spec/`}>Protocol v1</a>
-          <a href={`${baseUrl}docs/company-deployment/`}>Company deployment</a>
+          <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
           <a href={repoUrl}>GitHub</a>
+          <a href={`${repoUrl}/blob/main/LICENSE-MIT`}>License (MIT / Apache-2.0)</a>
         </nav>
       </div>
     </footer>

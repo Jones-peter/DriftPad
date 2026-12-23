@@ -41,6 +41,16 @@ pub enum DaemonCommand {
     GetStatus,
     /// Returns complete UI snapshot (status, config, desk monitors, platform report, peers).
     GetUiSnapshot,
+    /// Records the UI's Discover mode (`"connect"` / `"get-connected"`).
+    /// Stored and advertised in the discovery beacon only: it never
+    /// auto-rejects inbound requests. Approval is required every time
+    /// regardless of mode, and a machine whose UI never set a mode
+    /// (headless, old UI, mode not yet pushed) must still be reachable
+    /// for approval — silently refusing would break that flow.
+    SetDiscoverMode {
+        /// `"connect"` (Connect to systems) or `"get-connected"`.
+        mode: String,
+    },
     /// Persists updated configuration and desk monitor arrangement.
     SaveConfig {
         /// Updated configuration.
@@ -218,6 +228,10 @@ pub enum IpcResponse {
         /// Uptime, peer counts, listener state, input counters.
         #[serde(default)]
         health: HealthStatus,
+        /// Discover mode last set by the UI (`"connect"` /
+        /// `"get-connected"`); `"connect"` until the UI pushes one.
+        #[serde(default = "default_discover_mode")]
+        discover_mode: String,
     },
     /// Local monitor list.
     Monitors {
@@ -274,6 +288,16 @@ pub enum IpcResponse {
     },
 }
 
+fn default_discover_mode() -> String {
+    "connect".to_owned()
+}
+
+/// Whether `mode` is a valid Discover mode identifier.
+#[must_use]
+pub fn is_valid_discover_mode(mode: &str) -> bool {
+    matches!(mode, "connect" | "get-connected")
+}
+
 /// Shared daemon state handled by the local IPC server.
 #[derive(Debug, Clone)]
 pub struct DaemonIpcState {
@@ -289,6 +313,11 @@ pub struct DaemonIpcState {
     quic_error: Arc<RwLock<Option<String>>>,
     started_at: Instant,
     input_counters: Arc<InputCounters>,
+    /// UI Discover mode (`"connect"` / `"get-connected"`), shared with
+    /// the LAN discovery beacon so peers can see it. Advisory only:
+    /// never used to accept or reject a connection (see
+    /// [`DaemonCommand::SetDiscoverMode`]).
+    discover_mode: Arc<RwLock<String>>,
 }
 
 impl DaemonIpcState {
@@ -333,6 +362,7 @@ impl DaemonIpcState {
             quic_error: Arc::new(RwLock::new(None)),
             started_at: Instant::now(),
             input_counters: Arc::new(InputCounters::new()),
+            discover_mode: Arc::new(RwLock::new(default_discover_mode())),
         }
     }
 
@@ -546,6 +576,36 @@ impl DaemonIpcState {
             .unwrap_or_else(|_| "Driftpad".to_owned())
     }
 
+    /// Current Discover mode (`"connect"` until the UI pushes one).
+    #[must_use]
+    pub fn discover_mode(&self) -> String {
+        self.discover_mode
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_discover_mode())
+    }
+
+    /// Stores the UI's Discover mode. Returns `false` for an unknown
+    /// mode (state unchanged). Advisory only — inbound requests are
+    /// never auto-rejected based on mode; every connection still
+    /// needs explicit host approval.
+    pub fn set_discover_mode(&self, mode: &str) -> bool {
+        if !is_valid_discover_mode(mode) {
+            return false;
+        }
+        if let Ok(mut guard) = self.discover_mode.write() {
+            *guard = mode.to_owned();
+        }
+        true
+    }
+
+    /// Shared handle to the Discover mode, for the discovery beacon
+    /// to advertise the live value without polling IPC state.
+    #[must_use]
+    pub fn discover_mode_handle(&self) -> Arc<RwLock<String>> {
+        Arc::clone(&self.discover_mode)
+    }
+
     /// Returns whether LAN mDNS discovery is enabled under current settings & policy.
     #[must_use]
     pub fn lan_discovery_enabled(&self) -> bool {
@@ -661,6 +721,20 @@ impl DaemonIpcState {
                     quic_listening: self.quic_listening.load(Ordering::Acquire),
                     quic_error,
                     health: self.health(),
+                    discover_mode: self.discover_mode(),
+                }
+            }
+            DaemonCommand::SetDiscoverMode { mode } => {
+                if self.set_discover_mode(&mode) {
+                    IpcResponse::Ok {
+                        message: format!("discover mode set to {mode}"),
+                    }
+                } else {
+                    IpcResponse::Error {
+                        message: format!(
+                            "unknown discover mode {mode:?} (expected \"connect\" or \"get-connected\")"
+                        ),
+                    }
                 }
             }
             DaemonCommand::SaveConfig { mut config } => {
@@ -923,7 +997,10 @@ fn merge_desk_monitors(
 
 #[cfg(test)]
 mod desk_merge_tests {
-    use super::merge_desk_monitors;
+    use super::{
+        DaemonPersistentConfig, IpcResponse, default_discover_mode, is_valid_discover_mode,
+        merge_desk_monitors, probe_current_session,
+    };
     use crate::config::DeskMonitorEntry;
     use std::collections::BTreeSet;
 
@@ -986,5 +1063,30 @@ mod desk_merge_tests {
         ];
         let merged = merge_desk_monitors(&existing, submitted, &BTreeSet::new());
         assert_eq!(merged.len(), 1, "only the local monitor survives");
+    }
+
+    #[test]
+    fn discover_mode_defaults_connect_and_rejects_unknown() {
+        assert_eq!(default_discover_mode(), "connect");
+        assert!(is_valid_discover_mode("connect"));
+        assert!(is_valid_discover_mode("get-connected"));
+        assert!(!is_valid_discover_mode("receive"));
+        assert!(!is_valid_discover_mode(""));
+        // Old snapshots without the field still deserialize.
+        let json = serde_json::json!({
+            "status": "ui_snapshot", "version": "1.0.0", "protocol_version": 1,
+            "state": "Local", "pairing_open": false, "active_pairing_code": null,
+            "config": DaemonPersistentConfig::default_with_detected_monitors(),
+            "platform_report": probe_current_session(), "peers": [],
+            "locked_settings": [], "policy_source": "none",
+            "connection_number": "000 000 000",
+            "local_lan_address": "127.0.0.1:24800",
+            "quic_listening": false, "quic_error": null
+        });
+        let resp: IpcResponse = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            resp,
+            IpcResponse::UiSnapshot { discover_mode, .. } if discover_mode == "connect"
+        ));
     }
 }

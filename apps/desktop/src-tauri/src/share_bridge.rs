@@ -180,11 +180,14 @@ impl ShareHub {
 
     /// Shares local files/folders into the network and announces the new
     /// list to every connected system.
+    /// Returns `(shared, failures)`: partial success is reported as
+    /// such instead of an error that hides the items that did share
+    /// (and were already announced).
     pub(crate) async fn share_paths(
         self: &Arc<Self>,
         paths: Vec<PathBuf>,
         app: &AppHandle,
-    ) -> Result<Vec<SharedItemInfo>, String> {
+    ) -> (Vec<SharedItemInfo>, Vec<String>) {
         self.remember_app(app);
         let mut shared = Vec::new();
         let mut failures = Vec::new();
@@ -204,11 +207,7 @@ impl ShareHub {
             self.announce_all().await;
             self.emit_changed();
         }
-        if failures.is_empty() {
-            Ok(shared)
-        } else {
-            Err(failures.join("; "))
-        }
+        (shared, failures)
     }
 
     /// Unshares one item and announces the shortened list everywhere.
@@ -501,6 +500,12 @@ impl ShareHub {
         };
         match message {
             ShareMessage::Announce { mut list } => {
+                // Only a currently connected+paired peer may announce
+                // (directly or as relaying server): a revoke that raced
+                // this stream must not resurrect its shares in cache.
+                if !self.is_connected_paired(&from_peer_id_hex, &state) {
+                    return;
+                }
                 let (local_id, _) = self.identity();
                 if list.owner_peer_id_hex == from_peer_id_hex {
                     // Direct announce: stamp identity from the connection.
@@ -519,14 +524,18 @@ impl ShareHub {
                     .unwrap_or(false);
                 if changed {
                     self.emit_changed();
-                }
-                // As server, relay a client's list to our other clients.
-                if !from_is_server_link && list.owner_peer_id_hex == from_peer_id_hex {
-                    self.relay_announce(list, &from_peer_id_hex);
+                    // As server, relay a client's list to our other
+                    // clients. Only on change: relaying stale/duplicate
+                    // announces could resurrect unshared items there.
+                    if !from_is_server_link && list.owner_peer_id_hex == from_peer_id_hex {
+                        self.relay_announce(list, &from_peer_id_hex);
+                    }
                 }
             }
             ShareMessage::RequestList => {
-                if let Some(list) = self.local_list().await {
+                if self.is_connected_paired(&from_peer_id_hex, &state)
+                    && let Some(list) = self.local_list().await
+                {
                     let _ =
                         write_share_message(&mut stream, &ShareMessage::Announce { list }).await;
                 }
@@ -562,6 +571,7 @@ impl ShareHub {
                         &requester_id,
                         &requester_label,
                         authorized,
+                        &from_peer_id_hex,
                         &app,
                         &state,
                         &pacer,
@@ -597,6 +607,7 @@ impl ShareHub {
         requester_id: &str,
         requester_label: &str,
         requester_authorized: bool,
+        check_peer_id: &str,
         app: &AppHandle,
         state: &DaemonIpcState,
         pacer: &Arc<TransferPacer>,
@@ -611,8 +622,12 @@ impl ShareHub {
             let mut registry = self.local.lock().await;
             registry.refresh(item_id).await.unwrap_or_default()
         };
+        // Re-check pairing after the refresh scan: a revoke/unshare
+        // that landed while hashing must stop this download.
+        let still_authorized =
+            requester_authorized && self.is_connected_paired(check_peer_id, state);
         if let Err(reason) =
-            authorize_download(requester_authorized, refreshed.is_some(), policy.direction)
+            authorize_download(still_authorized, refreshed.is_some(), policy.direction)
         {
             reject_download(&mut stream, reason).await;
             return;
@@ -860,6 +875,8 @@ impl ShareHub {
             || total_bytes != item.size_bytes
             || total_bytes > MAX_SHARE_TOTAL_BYTES
             || file_count > MAX_SHARE_FILES as u64
+            || file_count != item.file_count
+            || (!item.is_dir && file_count != 1)
         {
             return Err("Sharing system sent inconsistent item details.".to_owned());
         }

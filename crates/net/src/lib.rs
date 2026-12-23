@@ -20,12 +20,13 @@ pub use pairing::{
 pub use rate_limit::PairingRateLimiter;
 pub use transport::{
     IncomingQuicEvent, LatencySummary, PeerConnection, PeerDataChannel, PeerDataEvent,
-    PeerHotEvent, PeerInboundEvent, QuicBiStream, QuicEndpoint, SHARE_STREAM_PREFACE,
-    benchmark_loopback_quic,
+    PeerHotEvent, PeerInboundEvent, PendingIncoming, QuicBiStream, QuicEndpoint,
+    SHARE_STREAM_PREFACE, benchmark_loopback_quic,
 };
 pub use trust::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, PairingGate, PendingPairingRequest,
-    TrustStore, TrustedPeer, generate_pairing_code,
+    SESSION_GRANT_TTL_SECS, SESSION_PROMPT_COOLDOWN_SECS, SESSION_RESERVATION_TTL_SECS, TrustStore,
+    TrustedPeer, generate_pairing_code,
 };
 
 /// Default link heartbeat and pairing timing constraints.
