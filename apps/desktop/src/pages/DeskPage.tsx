@@ -142,7 +142,14 @@ export function DeskPage({
   const peerMonitors = monitors.filter((m) => !m.is_local);
 
   return (
-    <main className="dp-desk-wrap">
+    <main className="dp-page dp-desk-page">
+      <div className="dp-page-header-row">
+        <div>
+          <h2 className="dp-page-heading">{t("desk.title")}</h2>
+          <p className="dp-page-subtitle">{t("desk.subtitle")}</p>
+        </div>
+      </div>
+      <div className="dp-desk-wrap">
       <section
         ref={stageRef}
         className="dp-desk-stage"
@@ -183,7 +190,7 @@ export function DeskPage({
               <span className="dp-monitor-illustration" aria-hidden="true">
                 <DeviceIllustration
                   tone={mon.is_local ? "self" : idx}
-                  size={54}
+                  size={92}
                   variant="monitor"
                 />
               </span>
@@ -262,6 +269,7 @@ export function DeskPage({
             {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
           </ActionButton>
         </div>
+      </div>
       </div>
     </main>
   );

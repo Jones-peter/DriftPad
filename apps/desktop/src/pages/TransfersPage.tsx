@@ -52,6 +52,34 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+/**
+ * Dev-only network-sharing preview (?transfersMock=1) so the grouped
+ * share UI can be screenshotted without a second machine.
+ */
+function devShareMock(): ShareState | null {
+  if (!import.meta.env.DEV || typeof window === "undefined") return null;
+  if (new URLSearchParams(window.location.search).get("transfersMock") !== "1") return null;
+  return {
+    local_name: "This computer",
+    connected_systems: 1,
+    mine: [
+      { id: "mock-share-1", name: "release-builds", size_bytes: 184_000_000, is_dir: true, file_count: 12 },
+      { id: "mock-share-2", name: "brand-kit.fig", size_bytes: 9_400_000, is_dir: false, file_count: 1 },
+    ],
+    groups: [
+      {
+        owner_peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        owner_name: "Home PC",
+        via_relay: false,
+        items: [
+          { id: "mock-remote-1", name: "photos-2026", size_bytes: 2_300_000_000, is_dir: true, file_count: 348 },
+          { id: "mock-remote-2", name: "notes.md", size_bytes: 18_000, is_dir: false, file_count: 1 },
+        ],
+      },
+    ],
+  };
+}
+
 export function TransfersPage({
   session,
   peers,
@@ -78,12 +106,13 @@ export function TransfersPage({
   const [sendPathInput, setSendPathInput] = useState("");
   const [isDragOver, setIsDragOver] = useState(false);
   // Network file sharing: share into the network, download on demand.
-  const [shareState, setShareState] = useState<ShareState | null>(null);
+  const [shareState, setShareState] = useState<ShareState | null>(() => devShareMock());
   const [sharePathInput, setSharePathInput] = useState("");
   const [sharingBusy, setSharingBusy] = useState(false);
   const [downloadingIds, setDownloadingIds] = useState<ReadonlySet<string>>(new Set());
 
   const refreshShares = useCallback(async () => {
+    if (devShareMock()) return;
     try {
       setShareState(await fetchShareState());
     } catch {
@@ -252,9 +281,8 @@ export function TransfersPage({
     <main className="dp-page">
       <div className="dp-page-header-row">
         <div>
-          <h2 className="dp-page-heading" style={{ marginBottom: "0.15rem" }}>
-            {t("transfers.title")}
-          </h2>
+          <h2 className="dp-page-heading">{t("transfers.title")}</h2>
+          <p className="dp-page-subtitle">{t("transfers.subtitle")}</p>
         </div>
         <div className="dp-row-right">
           <ActionButton size="sm" onClick={() => void openDownloadsFolder()}>
@@ -272,7 +300,7 @@ export function TransfersPage({
       {session.controlledBy.length > 0 ? (
         <section className="dp-session-banner dp-session-banner--controlled" role="status">
           <span className="dp-session-banner-avatar" aria-hidden="true">
-            <DeviceIllustration tone={1} size={40} />
+            <DeviceIllustration tone={1} size={58} />
             <span className="dp-radar-dot dp-radar-dot--connected" />
           </span>
           <span className="dp-session-banner-text">
@@ -286,7 +314,7 @@ export function TransfersPage({
       ) : session.controlling.length > 0 ? (
         <section className="dp-session-banner dp-session-banner--controlling" role="status">
           <span className="dp-session-banner-avatar" aria-hidden="true">
-            <DeviceIllustration tone={0} size={40} />
+            <DeviceIllustration tone={0} size={58} />
             <span className="dp-radar-dot dp-radar-dot--connected" />
           </span>
           <span className="dp-session-banner-text">
@@ -476,14 +504,14 @@ export function TransfersPage({
                   className={`dp-target-pill ${selected ? "dp-target-pill--active" : ""}`}
                   onClick={() => setSelectedPeerHex(peer.peer_id_hex)}
                 >
-                  <DeviceIllustration tone={metric.screen_number} size={34} />
+                  <DeviceIllustration tone={metric.screen_number} size={56} />
                   <div className="dp-row-text">
                     <strong>{peer.display_name}</strong>
                     <span className="dp-row-desc">
                       {session.controlledBy.some((c) => c.peerIdHex === peer.peer_id_hex)
                         ? "Controls this computer"
                         : session.controlling.some((c) => c.peerIdHex === peer.peer_id_hex)
-                          ? `${t("home.thisComputerControlling")} this computer`
+                          ? "You control this computer"
                           : "Connected"}{" "}
                       · {metric.rtt_ms} ms
                     </span>
@@ -497,7 +525,7 @@ export function TransfersPage({
 
       <GroupedSection title="Direct send">
         <div className={`dp-dropzone ${isDragOver ? "dp-dropzone--active" : ""}`}>
-          <TransferIllustration size={88} />
+          <TransferIllustration size={132} />
           <div className="dp-dropzone-copy">
             <strong>
               {isDragOver

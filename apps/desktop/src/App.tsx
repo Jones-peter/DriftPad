@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AppHeader, type ActiveTab } from "./components/shell/AppHeader";
+import { AppSidebar, type ActiveTab } from "./components/shell/AppSidebar";
+import { MonitorBadgeIcon, ReturnHomeIcon } from "./components/ui/Icons";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
@@ -16,6 +17,7 @@ import {
   fetchPendingPairingRequest,
   fetchUiSnapshot,
   panicRelease,
+  peerIdHexToConnectionNumber,
   persistUiConfig,
   respondToPairingRequest,
   revokePeer,
@@ -35,6 +37,8 @@ import { HomePage } from "./pages/HomePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TransfersPage, type QueuedTransfer } from "./pages/TransfersPage";
 import { mergeDeskMonitors } from "./deskLayout";
+import { buildRadarPeers } from "./components/home/radarLayout";
+import { t } from "./i18n";
 import { deriveSessionRole } from "./sessionRole";
 
 /** Dev-only preview flags (?clientMock=1, ?pairingMock=1); never in production. */
@@ -79,6 +83,83 @@ function devClientMock() {
   };
 }
 
+/**
+ * Dev-only radar preview data (?radarMock=1): trusted + discovered +
+ * live peers so the Concept-2 home can be screenshotted without a
+ * second machine. Never present in production builds.
+ */
+function devRadarMock() {
+  if (!devPreviewFlag("radarMock")) return null;
+  const trusted = [
+    { peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90", display_name: "Home PC", paired_at_unix_s: 0, revoked: false },
+    { peer_id_hex: "11223344556677889900aabbccddeeff", display_name: "Office Desktop", paired_at_unix_s: 0, revoked: false },
+    { peer_id_hex: "ffeeddccbbaa00998877665544332211", display_name: "Old ThinkPad", paired_at_unix_s: 0, revoked: false },
+  ];
+  const discoveredFor = (peer: (typeof trusted)[number], lanAddress: string): DiscoveredLanPeer => {
+    const connectionNumber = peerIdHexToConnectionNumber(peer.peer_id_hex);
+    return {
+      connection_number: connectionNumber,
+      connection_digits: connectionNumber.replace(/\D/g, ""),
+      display_name: peer.display_name,
+      lan_address: lanAddress,
+      supports_consent_pairing: true,
+    };
+  };
+  const snapshot = createFallbackSnapshot();
+  snapshot.peers = trusted;
+  return {
+    snapshot,
+    discovered: [
+      discoveredFor(trusted[0] as (typeof trusted)[number], "192.168.1.24:24800"),
+      discoveredFor(trusted[1] as (typeof trusted)[number], "192.168.1.31:24800"),
+      {
+        connection_number: "731 905 442",
+        connection_digits: "731905442",
+        display_name: "Studio Laptop",
+        lan_address: "192.168.1.42:24800",
+        supports_consent_pairing: true,
+      },
+      {
+        connection_number: "208 664 917",
+        connection_digits: "208664917",
+        display_name: "Priya's MacBook",
+        lan_address: "192.168.1.57:24800",
+        supports_consent_pairing: true,
+      },
+    ] as DiscoveredLanPeer[],
+    metrics: [
+      {
+        peer_id_hex: (trusted[0] as (typeof trusted)[number]).peer_id_hex,
+        screen_number: 2,
+        connected: true,
+        rtt_ms: 4,
+        motion_coalesced: 0,
+        enter_acked: true,
+        injection_failures: 0,
+      },
+    ] as LivePeerMetric[],
+  };
+}
+
+/** Dev-only transfer activity preview (?transfersMock=1). */
+function devTransfersMock(): QueuedTransfer[] {
+  if (!devPreviewFlag("transfersMock")) return [];
+  return [
+    { id: "mock-1", name: "design-assets.zip", sizeBytes: 48_200_000, target: "Home PC", progress: 72, status: "queued" },
+    { id: "mock-2", name: "invoice-q4.pdf", sizeBytes: 312_000, target: "Home PC", progress: 100, status: "verified" },
+  ];
+}
+
+function formatOwnPlatform(os: string): string {
+  const known: Record<string, string> = {
+    windows: "Windows",
+    macos: "macOS",
+    darwin: "macOS",
+    linux: "Linux",
+  };
+  return known[os.toLowerCase()] ?? (os ? os[0]?.toUpperCase() + os.slice(1) : "");
+}
+
 export function App() {
   // Standalone desktop-wide Identify overlay window mode (?identify=N&name=...)
   const overlayParams =
@@ -100,12 +181,14 @@ export function App() {
 
 function MainApp() {
   const clientMock = useMemo(devClientMock, []);
+  const radarMock = useMemo(devRadarMock, []);
+  const devMock = clientMock ?? radarMock;
   const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(
-    () => clientMock?.snapshot ?? createFallbackSnapshot(),
+    () => devMock?.snapshot ?? createFallbackSnapshot(),
   );
-  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
-  const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>(clientMock?.metrics ?? []);
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>(radarMock?.discovered ?? []);
+  const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>(devMock?.metrics ?? []);
   const [transfersPaused, setTransfersPausedState] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     // Dev preview deep-link (?tab=transfers) for screenshots.
@@ -115,7 +198,7 @@ function MainApp() {
     return tab === "arrange" || tab === "transfers" || tab === "settings" ? tab : "home";
   });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
+  const [transfers, setTransfers] = useState<QueuedTransfer[]>(() => devTransfersMock());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pendingPairing, setPendingPairing] = useState<PendingPairingRequest | null>(() =>
     devPreviewFlag("pairingMock")
@@ -189,7 +272,7 @@ function MainApp() {
       minDelay,
     ]).then(([loaded, nearby, metrics, pending]) => {
       if (!active) return;
-      if (!clientMock) {
+      if (!devMock) {
         setSnapshot(loaded);
         configRef.current = loaded.config;
         setDiscoveredPeers(nearby);
@@ -208,7 +291,7 @@ function MainApp() {
     const pollId = window.setInterval(() => {
       // Refresh the snapshot too, so inbound pairings/connections show up on
       // the home radar (trusted-peer names, own status) without a manual action.
-      if (!clientMock) {
+      if (!devMock) {
         void fetchUiSnapshot().then((loaded) => {
           if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
         });
@@ -267,7 +350,7 @@ function MainApp() {
       window.clearInterval(pollId);
       if (unlistenTransfer) unlistenTransfer();
     };
-  }, [pushToast, mergeSnapshot, clientMock]);
+  }, [pushToast, mergeSnapshot, devMock]);
 
   const copyText = (key: string, value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
@@ -386,18 +469,68 @@ function MainApp() {
     ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
     : 0;
 
+  const deviceCount = buildRadarPeers({
+    discovered: discoveredPeers,
+    trusted: snapshot.peers,
+    metrics: liveMetrics,
+  }).length;
+
   return (
     <div className="dp-shell">
-      <AppHeader
+      <AppSidebar
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        onIdentify={triggerIdentify}
-        onPanicRelease={() => {
-          void panicRelease();
-          pushToast("info", "Control returned locally", "All remote keys and buttons were released.");
-        }}
-        panicHotkey={snapshot.config.settings.panic_hotkey}
+        deviceCount={deviceCount}
+        quicListening={snapshot.quic_listening}
+        lanAddress={snapshot.local_lan_address}
+        discoveryEnabled={snapshot.config.settings.lan_discovery_enabled}
+        ownName={snapshot.config.machine_name}
+        ownPlatform={formatOwnPlatform(snapshot.platform_report.os)}
+        connectionNumber={snapshot.connection_number}
+        ownNumberCopied={copiedKey === "conn"}
+        onCopyOwnNumber={() => copyText("conn", snapshot.connection_number)}
+        version={snapshot.version}
       />
+
+      <div className="dp-shell-main">
+      <div className="dp-topbar">
+        <span className="dp-topbar-status">
+          <span
+            className={`dp-status-dot ${snapshot.quic_listening ? "dp-status-dot--on" : "dp-status-dot--off"}`}
+            aria-hidden="true"
+          />
+          {session.controlledBy.length > 0
+            ? `${t("home.connectedTo")} ${session.controlledBy.map((peer) => peer.name).join(", ")}`
+            : session.controlling.length > 0
+              ? `${t("home.controlling")} ${session.controlling.map((peer) => peer.name).join(", ")}`
+              : snapshot.quic_listening
+                ? t("home.ready")
+                : t("status.offline")}
+        </span>
+        <div className="dp-topbar-actions">
+          <button
+            type="button"
+            className="dp-toolbar-btn"
+            title="Show screen numbers on every connected display"
+            onClick={triggerIdentify}
+          >
+            <MonitorBadgeIcon size={14} />
+            <span>{t("action.identify")}</span>
+          </button>
+          <button
+            type="button"
+            className="dp-toolbar-btn"
+            title={`Return cursor and keyboard to this computer (${snapshot.config.settings.panic_hotkey})`}
+            onClick={() => {
+              void panicRelease();
+              pushToast("info", "Control returned locally", "All remote keys and buttons were released.");
+            }}
+          >
+            <ReturnHomeIcon size={14} />
+            <span>{t("action.panicRelease")}</span>
+          </button>
+        </div>
+      </div>
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
@@ -409,7 +542,7 @@ function MainApp() {
             aria-modal="true"
             aria-label="Pairing request"
           >
-            <PairingIllustration size={76} />
+            <PairingIllustration size={96} />
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to pair</h2>
             <p className="dp-modal-sub">
               It will control this computer's mouse and keyboard.
@@ -550,6 +683,7 @@ function MainApp() {
         panicHotkey={snapshot.config.settings.panic_hotkey}
         version={snapshot.version}
       />
+      </div>
     </div>
   );
 }
