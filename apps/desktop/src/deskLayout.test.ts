@@ -95,6 +95,19 @@ describe("mergeDeskMonitors", () => {
     expect(merged).toHaveLength(3);
   });
 
+  it("adopts backend positions when a synced layout arrived", () => {
+    const current = [local, peerAt(1920, 0)]; // peer on the right here
+    // Peer rearranged: on its page we are on its right, so the synced
+    // layout puts the peer on our left. Stamp changed => backend wins.
+    const loaded = [local, peerAt(-1920, 0)];
+    const merged = mergeDeskMonitors(current, loaded, true);
+    expect(merged.find((m) => m.key === "peer:10")?.desk_x_dip).toBe(-1920);
+    // Without the stamp change the on-screen arrangement still wins.
+    expect(
+      mergeDeskMonitors(current, loaded).find((m) => m.key === "peer:10")?.desk_x_dip,
+    ).toBe(1920);
+  });
+
   it("drops monitors the backend no longer reports", () => {
     expect(mergeDeskMonitors([local, peerAt(1920, 0)], [local])).toHaveLength(1);
   });

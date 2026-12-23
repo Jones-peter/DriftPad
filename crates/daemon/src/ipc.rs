@@ -18,7 +18,14 @@ use driftpad_platform::{
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEventKind, AuditLogger};
-use crate::config::{DaemonPersistentConfig, RedactedDiagnostics, apply_managed_policy};
+use crate::config::{
+    DaemonPersistentConfig, DeskLayoutStamp, DeskMonitorEntry, RedactedDiagnostics,
+    apply_managed_policy,
+};
+use crate::desk_sync::{
+    DeskLayoutApplyOutcome, apply_desk_layout_update, build_desk_layout_update,
+    desk_positions_moved,
+};
 use crate::snapshot;
 use driftpad_core::{InputCounters, InputCountersSnapshot};
 
@@ -318,6 +325,11 @@ pub struct DaemonIpcState {
     /// never used to accept or reject a connection (see
     /// [`DaemonCommand::SetDiscoverMode`]).
     discover_mode: Arc<RwLock<String>>,
+    /// This machine's peer id hex (first 16 fingerprint bytes), the
+    /// origin identity for desk-layout sync stamps. Empty only if the
+    /// device identity could not be loaded, in which case sessions
+    /// cannot be established either.
+    local_peer_id_hex: String,
 }
 
 impl DaemonIpcState {
@@ -346,9 +358,14 @@ impl DaemonIpcState {
                 locked_settings: policy.locked_setting_keys(),
             });
         }
-        let connection_number = DeviceIdentity::load_or_generate(&data_dir, &loaded.machine_name)
+        let identity = DeviceIdentity::load_or_generate(&data_dir, &loaded.machine_name);
+        let connection_number = identity
+            .as_ref()
             .map(|id| id.fingerprint().connection_number())
             .unwrap_or_else(|_| "000 000 000".to_owned());
+        let local_peer_id_hex = identity
+            .map(|id| id.fingerprint().to_hex()[..32].to_owned())
+            .unwrap_or_default();
         Self {
             expected_token_hash: blake3::hash(token.as_bytes()),
             data_dir,
@@ -363,6 +380,7 @@ impl DaemonIpcState {
             started_at: Instant::now(),
             input_counters: Arc::new(InputCounters::new()),
             discover_mode: Arc::new(RwLock::new(default_discover_mode())),
+            local_peer_id_hex,
         }
     }
 
@@ -535,6 +553,106 @@ impl DaemonIpcState {
             .read()
             .map(|c| c.desk_monitors.clone())
             .unwrap_or_default()
+    }
+
+    /// This machine's peer id hex, for desk-layout sync stamps.
+    #[must_use]
+    pub fn local_peer_id_hex(&self) -> &str {
+        &self.local_peer_id_hex
+    }
+
+    /// Current desk-layout sync stamp.
+    #[must_use]
+    pub fn desk_layout_stamp(&self) -> DeskLayoutStamp {
+        self.config
+            .read()
+            .map(|c| c.desk_layout_stamp.clone())
+            .unwrap_or_default()
+    }
+
+    /// Builds the desk-layout update to send to the connected peer
+    /// (initial sync on connect, local-edit broadcast, stale reply).
+    #[must_use]
+    pub fn desk_layout_update_for(
+        &self,
+        remote_peer_id_hex: &str,
+    ) -> Option<driftpad_protocol::ControlFrame> {
+        let guard = self.config.read().ok()?;
+        build_desk_layout_update(
+            &guard.desk_monitors,
+            &guard.desk_layout_stamp,
+            &self.local_peer_id_hex,
+            remote_peer_id_hex,
+        )
+    }
+
+    /// Applies a desk layout received from the connected peer:
+    /// last-writer-wins, re-anchored to this machine's frame, and
+    /// persisted when applied. Never originates an update itself, so
+    /// applying cannot echo; the caller replies with
+    /// [`Self::desk_layout_update_for`] only on
+    /// [`DeskLayoutApplyOutcome::Stale`].
+    pub fn apply_remote_desk_layout(
+        &self,
+        sender_peer_id_hex: &str,
+        stamp: driftpad_protocol::DeskLayoutStamp,
+        placements: &[driftpad_protocol::DeskMonitorPlacement],
+    ) -> DeskLayoutApplyOutcome {
+        let Ok(mut guard) = self.config.write() else {
+            return DeskLayoutApplyOutcome::Ignored("config lock poisoned");
+        };
+        let outcome = apply_desk_layout_update(
+            &mut guard,
+            sender_peer_id_hex,
+            &self.local_peer_id_hex,
+            stamp,
+            placements,
+        );
+        if outcome == DeskLayoutApplyOutcome::Applied {
+            let _ = guard.save_to_dir(&self.data_dir);
+        }
+        outcome
+    }
+
+    /// Applies desk positions from a UI config save to this state
+    /// without touching other settings. The desktop shell calls this
+    /// after dispatching `SaveConfig` so the embedded state that owns
+    /// the live session sees the arrangement even when the save was
+    /// served by an external daemon process; when the save already
+    /// landed here it is a no-op. Returns `true` when this call
+    /// recorded a new local arrangement edit (stamp bumped).
+    pub fn apply_local_desk_positions(
+        &self,
+        submitted: &[DeskMonitorEntry],
+        submitted_stamp: &DeskLayoutStamp,
+    ) -> bool {
+        let Ok(mut guard) = self.config.write() else {
+            return false;
+        };
+        let trusted: std::collections::BTreeSet<String> = self
+            .trust_store
+            .list_peers()
+            .into_iter()
+            .filter(|p| !p.revoked)
+            .map(|p| p.peer_id_hex)
+            .collect();
+        let merged = merge_desk_monitors(&guard.desk_monitors, submitted.to_vec(), &trusted);
+        if is_stale_vs_remote(
+            &guard.desk_layout_stamp,
+            submitted_stamp,
+            &self.local_peer_id_hex,
+        ) {
+            return false;
+        }
+        if !desk_positions_moved(&guard.desk_monitors, &merged) {
+            return false;
+        }
+        guard.desk_monitors = merged;
+        guard.desk_layout_stamp = guard
+            .desk_layout_stamp
+            .next_local(&self.local_peer_id_hex, now_unix_ms());
+        let _ = guard.save_to_dir(&self.data_dir);
+        true
     }
 
     /// Returns a snapshot of the effective runtime settings (with organization policy applied).
@@ -755,8 +873,37 @@ impl DaemonIpcState {
                         .filter(|p| !p.revoked)
                         .map(|p| p.peer_id_hex)
                         .collect();
+                    let submitted_stamp = config.desk_layout_stamp.clone();
                     config.desk_monitors =
                         merge_desk_monitors(&guard.desk_monitors, config.desk_monitors, &trusted);
+                    // Desk sync stamp: the backend owns the stamp, the
+                    // UI only echoes the one its snapshot carried. A
+                    // save whose snapshot predates a layout synced
+                    // from the peer must not resurrect the old
+                    // positions (or re-broadcast them as a new edit);
+                    // a save that actually moved a monitor is a local
+                    // edit and bumps the stamp for broadcast.
+                    if is_stale_vs_remote(
+                        &guard.desk_layout_stamp,
+                        &submitted_stamp,
+                        &self.local_peer_id_hex,
+                    ) {
+                        for entry in &mut config.desk_monitors {
+                            if let Some(current) =
+                                guard.desk_monitors.iter().find(|m| m.key == entry.key)
+                            {
+                                entry.desk_x_dip = current.desk_x_dip;
+                                entry.desk_y_dip = current.desk_y_dip;
+                            }
+                        }
+                        config.desk_layout_stamp = guard.desk_layout_stamp.clone();
+                    } else if desk_positions_moved(&guard.desk_monitors, &config.desk_monitors) {
+                        config.desk_layout_stamp = guard
+                            .desk_layout_stamp
+                            .next_local(&self.local_peer_id_hex, now_unix_ms());
+                    } else {
+                        config.desk_layout_stamp = guard.desk_layout_stamp.clone();
+                    }
                     *guard = config.clone();
                 }
                 match config.save_to_dir(&self.data_dir) {
@@ -954,6 +1101,29 @@ pub async fn send_ipc_command(
     write_ipc_line(&mut stream, &payload).await?;
     let reply = read_ipc_line(&mut stream).await?;
     serde_json::from_str(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Whether a UI save is based on a snapshot taken before the peer's
+/// synced layout was applied: the stored stamp came from the peer and
+/// the submitted stamp is not that stamp. Such a save's desk
+/// positions are stale, however recently the user touched settings.
+/// A stamp from this machine never makes a save stale: consecutive
+/// debounced saves during one drag each carry the pre-drag stamp.
+fn is_stale_vs_remote(
+    current: &DeskLayoutStamp,
+    submitted: &DeskLayoutStamp,
+    local_peer_id_hex: &str,
+) -> bool {
+    !local_peer_id_hex.is_empty()
+        && !current.origin_peer_id_hex.is_empty()
+        && current.origin_peer_id_hex != local_peer_id_hex
+        && submitted != current
 }
 
 /// Merges a UI-submitted desk arrangement into the backend's desk list.

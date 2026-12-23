@@ -116,7 +116,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       }
 
       .topbar-in {
-        height: 54px;
+        height: 68px;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -126,15 +126,21 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       .brand {
         display: inline-flex;
         align-items: center;
-        gap: 0.6rem;
+        gap: 0.75rem;
         text-decoration: none;
         font-weight: 700;
         letter-spacing: -0.02em;
-        font-size: 1.02rem;
+        font-size: 1.28rem;
+        line-height: 1;
       }
 
+      /* Explicit size: the width/height attributes alone were the only
+         sizing, so the mark rendered at 34px in a 54px bar. */
       .brand img {
         display: block;
+        width: 48px;
+        height: 48px;
+        flex: none;
       }
 
       .brand .ver {
@@ -322,6 +328,50 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         color: var(--muted);
       }
 
+      /* mascot (cursor robot) — hero + how-it-works rail */
+      .hero-mascot-row {
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        margin-top: 1.15rem;
+      }
+      .hero-mascot-row .hero-note {
+        margin-top: 0;
+      }
+      .rail-mascot {
+        margin-top: 1.4rem;
+      }
+      .dp-mascot-svg {
+        flex-shrink: 0;
+        display: block;
+      }
+      .dp-mascot-bob {
+        animation: dp-mascot-bob 3.2s ease-in-out infinite;
+      }
+      .dp-mascot-wave {
+        transform-box: fill-box;
+        transform-origin: 85% 90%;
+        animation: dp-mascot-wave 1.6s ease-in-out infinite;
+      }
+      .dp-mascot-pulse {
+        animation: dp-mascot-pulse 1.8s ease-in-out infinite;
+      }
+      @keyframes dp-mascot-bob {
+        0%, 100% { transform: translateY(0); }
+        50% { transform: translateY(-2px); }
+      }
+      @keyframes dp-mascot-wave {
+        0%, 100% { transform: rotate(-5deg); }
+        50% { transform: rotate(7deg); }
+      }
+      @keyframes dp-mascot-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dp-mascot-bob, .dp-mascot-wave, .dp-mascot-pulse { animation: none; }
+      }
+
       @media (max-width: 920px) {
         .hero h1 {
           grid-column: 1 / 13;
@@ -474,7 +524,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       @media (min-width: 921px) {
         .rail {
           position: sticky;
-          top: 86px;
+          top: 92px;
           align-self: start;
         }
       }
@@ -917,8 +967,17 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         display: flex;
         flex-wrap: wrap;
         gap: 1.2rem 3rem;
-        align-items: baseline;
+        align-items: center;
         justify-content: space-between;
+      }
+
+      .footer-in .brand {
+        font-size: 1.18rem;
+      }
+
+      .footer-in .brand img {
+        width: 44px;
+        height: 44px;
       }
 
       .footer-links {
@@ -957,7 +1016,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
     <header class="topbar">
       <div class="wrap topbar-in">
         <a class="brand" href={baseUrl}>
-          <img src={`${baseUrl}logo.svg`} alt="" width="26" height="26" />
+          <img src={`${baseUrl}logo.svg`} alt="" width="48" height="48" />
           DriftPad
         </a>
         <nav class="topnav" aria-label="Primary">
@@ -996,10 +1055,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               <a id="hero-dl-cta" class="btn" href={releaseUrl}>Download for Windows</a>
               <a class="text-link" href={`${baseUrl}docs/getting-started/`}>Read the docs first</a>
             </div>
-            <p class="hero-note">
-              Builds are currently unsigned — SmartScreen will ask.<br />
-              Details under <a href="#limits">Limits</a>.
-            </p>
+            <div class="hero-mascot-row">
+              <!-- Mascot: connected pose, mirrors apps/desktop Mascot.tsx -->
+              <svg width="88" height="88" viewBox="0 0 120 120" fill="none" role="img" aria-label="DriftPad mascot, a friendly cursor robot, waving" class="dp-mascot-svg"><defs><clipPath id="dp-mascot-clip-R0"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z"></path></clipPath><linearGradient id="dp-mascot-sweep-R0" x1="55" y1="50" x2="95" y2="95" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00a6ff"></stop><stop offset="1" stop-color="#0b63f6"></stop></linearGradient><linearGradient id="dp-mascot-face-R0" x1="42" y1="23" x2="84" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1d4ed8"></stop><stop offset="1" stop-color="#071f4d"></stop></linearGradient></defs><ellipse cx="60" cy="112.5" rx="33" ry="4" fill="#dbeafe"></ellipse><g fill="none" stroke="#7db8ff" stroke-linecap="round"><path d="M8 92 Q20 104 38 105" stroke-width="3.4" opacity="0.8"></path><path d="M14 82 Q24 92 38 94" stroke-width="2.6" opacity="0.5"></path></g><g class="dp-mascot-bob"><rect x="45" y="82" width="7.5" height="11" rx="3" fill="#071f4d"></rect><rect x="68" y="82" width="7.5" height="11" rx="3" fill="#071f4d"></rect><path d="M32 109 L36 93 Q36.8 90 40 90 L55 90 Q58.2 90 58.8 93 L60 103 Q60.6 109 56 109 Z" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round"></path><path d="M47.5 104 v-8 M43.6 99.6 L47.5 95.8 L51.4 99.6" fill="none" stroke="#071f4d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path><path d="M62 109 L63.2 93 Q63.6 90 66.8 90 L81 90 Q84 90 85.4 93 L88.4 103 Q89.6 109 85.5 109 Z" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round"></path><path d="M68.5 99.5 h8.5 M73.4 95.9 L77.4 99.5 L73.4 103.1" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path><g class="dp-mascot-wave"><path d="M37 56 Q27 48 23 39" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round"></path><g><circle cx="22" cy="36" r="7.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6"></circle><path d="M18.625 31.875 q1.5 4.125 0 7.875 M24.625 31.5 q1.5 4.5 0 8.25" fill="none" stroke="#071f4d" stroke-width="1.6" stroke-linecap="round" opacity="0.35"></path></g></g><g><path d="M87 55 Q96 48 99 40" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round"></path><g><circle cx="100" cy="37" r="6.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6"></circle><path d="M97.075 33.425 q1.3 3.575 0 6.825 M102.275 33.1 q1.3 3.9 0 7.15" fill="none" stroke="#071f4d" stroke-width="1.6" stroke-linecap="round" opacity="0.35"></path></g></g><path d="M46.5 12 Q44 8 42.5 6.5" fill="none" stroke="#071f4d" stroke-width="3.2" stroke-linecap="round"></path><circle cx="41.5" cy="6" r="5.2" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6"></circle><circle cx="39.8" cy="4.4" r="1.5" fill="#ffffff"></circle><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#ffffff"></path><g clip-path="url(#dp-mascot-clip-R0)"><ellipse cx="40" cy="45" rx="13" ry="34" fill="#e6f2ff"></ellipse><path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="url(#dp-mascot-sweep-R0)"></path><path d="M50 96 Q64 68 90 48" fill="none" stroke="#7db8ff" stroke-width="2.6" opacity="0.8"></path></g><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="none" stroke="#071f4d" stroke-width="3" stroke-linejoin="round"></path><g><rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d"></rect><rect x="42" y="23" width="42" height="33" rx="11" fill="url(#dp-mascot-face-R0)" opacity="0.35"></rect><ellipse cx="48.5" cy="47" rx="3.4" ry="2" fill="#7db8ff" opacity="0.55"></ellipse><ellipse cx="78.5" cy="47" rx="3.4" ry="2" fill="#7db8ff" opacity="0.55"></ellipse><path d="M49.5 41 Q54.5 34.5 59.5 41" fill="none" stroke="#7db8ff" stroke-width="3" stroke-linecap="round"></path><path d="M67.5 41 Q72.5 34.5 77.5 41" fill="none" stroke="#7db8ff" stroke-width="3" stroke-linecap="round"></path><path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"></path></g></g><g fill="none" stroke="#7db8ff" stroke-width="2.8" stroke-linecap="round" class="dp-mascot-pulse"><path d="M50 2.5 a10 10 0 0 1 7 6"></path><path d="M55 0.8 a15 15 0 0 1 10 9" opacity="0.55"></path></g></svg>
+              <p class="hero-note">
+                Builds are currently unsigned — SmartScreen will ask.<br />
+                Details under <a href="#limits">Limits</a>.
+              </p>
+            </div>
           </div>
         </div>
 
@@ -1153,6 +1216,10 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
             <span class="no">01</span>
             <span class="name">How it works</span>
             <p>Pick a mode on each computer. Approval is part of every connection.</p>
+            <div class="rail-mascot">
+              <!-- Mascot: approval pose, mirrors apps/desktop Mascot.tsx -->
+              <svg width="76" height="76" viewBox="0 0 120 120" fill="none" role="img" aria-label="DriftPad mascot asking for connection approval" class="dp-mascot-svg"><defs><clipPath id="dp-mascot-clip-R0"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z"></path></clipPath><linearGradient id="dp-mascot-sweep-R0" x1="55" y1="50" x2="95" y2="95" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00a6ff"></stop><stop offset="1" stop-color="#0b63f6"></stop></linearGradient><linearGradient id="dp-mascot-face-R0" x1="42" y1="23" x2="84" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1d4ed8"></stop><stop offset="1" stop-color="#071f4d"></stop></linearGradient></defs><ellipse cx="60" cy="112.5" rx="33" ry="4" fill="#dbeafe"></ellipse><g class="dp-mascot-bob"><rect x="45" y="82" width="7.5" height="11" rx="3" fill="#071f4d"></rect><rect x="68" y="82" width="7.5" height="11" rx="3" fill="#071f4d"></rect><path d="M32 109 L36 93 Q36.8 90 40 90 L55 90 Q58.2 90 58.8 93 L60 103 Q60.6 109 56 109 Z" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round"></path><path d="M47.5 104 v-8 M43.6 99.6 L47.5 95.8 L51.4 99.6" fill="none" stroke="#071f4d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path><path d="M62 109 L63.2 93 Q63.6 90 66.8 90 L81 90 Q84 90 85.4 93 L88.4 103 Q89.6 109 85.5 109 Z" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round"></path><path d="M68.5 99.5 h8.5 M73.4 95.9 L77.4 99.5 L73.4 103.1" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path><g class="dp-mascot-wave"><path d="M37 56 Q27 48 23 39" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round"></path><g><circle cx="22" cy="36" r="7.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6"></circle><path d="M18.625 31.875 q1.5 4.125 0 7.875 M24.625 31.5 q1.5 4.5 0 8.25" fill="none" stroke="#071f4d" stroke-width="1.6" stroke-linecap="round" opacity="0.35"></path></g></g><g><path d="M87 57 Q95 63 96.5 70" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round"></path><g><circle cx="97" cy="72" r="6.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6"></circle><path d="M94.075 68.425 q1.3 3.575 0 6.825 M99.275 68.1 q1.3 3.9 0 7.15" fill="none" stroke="#071f4d" stroke-width="1.6" stroke-linecap="round" opacity="0.35"></path></g></g><path d="M46.5 12 Q44 8 42.5 6.5" fill="none" stroke="#071f4d" stroke-width="3.2" stroke-linecap="round"></path><circle cx="41.5" cy="6" r="5.2" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6"></circle><circle cx="39.8" cy="4.4" r="1.5" fill="#ffffff"></circle><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#ffffff"></path><g clip-path="url(#dp-mascot-clip-R0)"><ellipse cx="40" cy="45" rx="13" ry="34" fill="#e6f2ff"></ellipse><path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="url(#dp-mascot-sweep-R0)"></path><path d="M50 96 Q64 68 90 48" fill="none" stroke="#7db8ff" stroke-width="2.6" opacity="0.8"></path></g><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="none" stroke="#071f4d" stroke-width="3" stroke-linejoin="round"></path><g><rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d"></rect><rect x="42" y="23" width="42" height="33" rx="11" fill="url(#dp-mascot-face-R0)" opacity="0.35"></rect><g><ellipse cx="54.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff"></ellipse><circle cx="54.5" cy="39.5" r="3.1" fill="#0b63f6"></circle><circle cx="54.5" cy="39.5" r="1.7" fill="#071f4d"></circle><circle cx="53.5" cy="37.8" r="1" fill="#ffffff"></circle></g><g><ellipse cx="72.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff"></ellipse><circle cx="72.5" cy="39.5" r="3.1" fill="#0b63f6"></circle><circle cx="72.5" cy="39.5" r="1.7" fill="#071f4d"></circle><circle cx="71.5" cy="37.8" r="1" fill="#ffffff"></circle></g><path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"></path></g></g><g><circle cx="103" cy="17" r="9.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6"></circle><text x="103" y="22.5" text-anchor="middle" font-size="13" font-weight="800" fill="#0b63f6" font-family="inherit">?</text><path d="M96 24 L91 29 L99 28 Z" fill="#ffffff" stroke="#071f4d" stroke-width="2" stroke-linejoin="round"></path></g></svg>
+            </div>
           </div>
           <div>
             <h2 class="title">Connect to systems on one side. Approve on the other.</h2>
@@ -1715,7 +1782,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       <div class="wrap footer-in">
         <div>
           <a class="brand" href={baseUrl}>
-            <img src={`${baseUrl}logo.svg`} alt="" width="22" height="22" />
+            <img src={`${baseUrl}logo.svg`} alt="" width="44" height="44" />
             DriftPad
           </a>
           <p class="footer-small" style="margin: 0.7rem 0 0;">

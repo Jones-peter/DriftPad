@@ -7,7 +7,6 @@ import {
   isRadarReadyPeer,
   type RadarPeer,
 } from "../components/home/radarLayout";
-import { DriftpadLogo } from "../components/DriftpadLogo";
 import { ActionButton } from "../components/ui/ActionButton";
 import {
   ArrowRightIcon,
@@ -20,14 +19,13 @@ import {
   SearchIcon,
 } from "../components/ui/Icons";
 import { DeviceIllustration, deviceVariantFor } from "../components/ui/Illustrations";
+import { Mascot } from "../components/ui/Mascot";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import type { ToastKind } from "../components/ui/ToastStack";
-import {
-  isSessionRequest,
-  type DiscoveredLanPeer,
-  type LivePeerMetric,
-  type PendingPairingRequest,
-  type UiSnapshotData,
+import type {
+  DiscoveredLanPeer,
+  LivePeerMetric,
+  UiSnapshotData,
 } from "../daemonClient";
 import { resolveEffectiveMode, type DiscoverMode } from "../discoverMode";
 import { t } from "../i18n";
@@ -48,11 +46,8 @@ interface HomePageProps {
   /** Stored Discover mode (Connect / Get connected); session overrides it. */
   mode: DiscoverMode;
   onModeChange: (mode: DiscoverMode) => void;
-  /** Inbound connection request awaiting approval, if any. */
-  pendingPairing: PendingPairingRequest | null;
-  pairingSecondsLeft: number;
-  pairingResponding: boolean;
-  onRespondPairing: (accept: boolean) => void;
+  // Inbound connection requests are NOT rendered here: App.tsx shows
+  // the approval modal over every page and mode, Get connected included.
 }
 
 type DeviceFilter = "all" | "online" | "offline";
@@ -81,10 +76,6 @@ export function HomePage({
   onToast,
   mode,
   onModeChange,
-  pendingPairing,
-  pairingSecondsLeft,
-  pairingResponding,
-  onRespondPairing,
 }: HomePageProps) {
   const [remoteNumberInput, setRemoteNumberInput] = useState("");
   const [manualIpInput, setManualIpInput] = useState("");
@@ -110,7 +101,6 @@ export function HomePage({
     ? connectingKey.slice("device:".length)
     : null;
   const onlineCount = radarPeers.filter(isOnlineRadarPeer).length;
-  const readyCount = radarPeers.filter(isRadarReadyPeer).length;
 
   const visiblePeers = useMemo(() => {
     const query = deviceQuery.trim().toLowerCase();
@@ -163,8 +153,8 @@ export function HomePage({
       ? null
       : (radarPeers.find((peer) => peer.key === confirmPeerKey) ?? null);
 
-  // The confirmation only stands while that system is still ready to
-  // pair and we are free to connect; discovery polls may change both.
+  // The confirmation only stands while that system is still online and
+  // connectable and we are free to connect; discovery polls may change both.
   useEffect(() => {
     if (confirmPeerKey === null) return;
     if (!confirmPeer || !isRadarReadyPeer(confirmPeer) || isControlling) {
@@ -245,12 +235,13 @@ export function HomePage({
         if (peer.supportsConsentPairing === false) {
           return t("home.radarUpdateRequired");
         }
-        // Known not-ready (advertising Connect mode) and busy-while-we-
-        // control peers are side-list only; say why, not just "Online".
-        if (peer.discoverMode === "connect") return t("home.radarNotReady");
-        return sessionBusy
-          ? `${t("home.radarOnline")} · ${t("home.busy")}`
-          : t("home.radarReady");
+        // Online whatever mode it advertises. Busy (in a session with
+        // another computer, or we already control one) says why it
+        // cannot be connected to right now, not just "Online".
+        if (peer.busy || sessionBusy) {
+          return `${t("home.radarOnline")} · ${t("home.busy")}`;
+        }
+        return t("home.radarReady");
       case "revoked":
         return t("home.radarRevoked");
       default:
@@ -273,7 +264,7 @@ export function HomePage({
       <main className="dp-home dp-home--client">
         <section className="dp-client-card" role="status">
           <span className="dp-client-art" aria-hidden="true">
-            <DeviceIllustration tone={1} size={72} variant="monitor" />
+            <Mascot pose="connected" size={84} />
             <span className="dp-status-dot dp-status-dot--on dp-client-dot" />
           </span>
           <h2 className="dp-client-title">
@@ -345,10 +336,11 @@ export function HomePage({
     </div>
   );
 
-  // ---- Get connected: own number + waiting + approval requests.
+  // ---- Get connected: own number + waiting. Incoming requests
+  // always pop up as the App.tsx approval modal — no side panel/list.
   if (effectiveMode === "get-connected") {
     return (
-      <main className="dp-home">
+      <main className="dp-home dp-home--getconnected">
         <div className="dp-home-centre">
           {modeToggle}
           {snapshot.quic_error && (
@@ -358,7 +350,7 @@ export function HomePage({
           )}
           <section className="dp-getconnected" aria-label={t("home.modeGetConnected")}>
             <span className="dp-getconnected-logo" aria-hidden="true">
-              <DriftpadLogo size={40} />
+              <Mascot pose={snapshot.quic_listening ? "idle" : "error"} size={76} />
             </span>
             <h2 className="dp-getconnected-name">{snapshot.config.machine_name}</h2>
             <p className="dp-getconnected-sub">
@@ -390,72 +382,6 @@ export function HomePage({
             )}
           </section>
         </div>
-
-        <aside className="dp-devices-panel" aria-label={t("home.incomingRequests")}>
-          <div className="dp-devices-head">
-            <h3 className="dp-devices-title">{t("home.incomingRequests")}</h3>
-            <span className="dp-devices-online-pill">
-              {pendingPairing ? 1 : 0}
-            </span>
-          </div>
-          {pendingPairing ? (
-            <div className="dp-request-card" role="alertdialog" aria-label={t("home.incomingRequests")}>
-              <span className="dp-request-art" aria-hidden="true">
-                <DeviceIllustration tone={0} size={44} variant="laptop" />
-              </span>
-              <strong className="dp-request-name">
-                {pendingPairing.peer_name} {t("home.requestWants")}
-              </strong>
-              {pendingPairing.remote_address && (
-                <span className="dp-request-meta dp-mono">{pendingPairing.remote_address}</span>
-              )}
-              {isSessionRequest(pendingPairing) ? (
-                // Already-paired peer: approval every time, but the
-                // initiator shows no code to compare — don't ask.
-                <span className="dp-request-meta">
-                  {t("home.requestPairedDevice")} {t("home.requestExpires")}{" "}
-                  {pairingSecondsLeft}s.
-                </span>
-              ) : (
-                <>
-                  <span className="dp-request-code">
-                    <span>Confirmation code</span>
-                    <strong className="dp-mono">{pendingPairing.confirmation_code}</strong>
-                  </span>
-                  <span className="dp-request-meta">
-                    {t("home.requestNewDevice")} {t("home.requestExpires")}{" "}
-                    {pairingSecondsLeft}s.
-                  </span>
-                </>
-              )}
-              <span className="dp-request-actions">
-                <ActionButton
-                  size="sm"
-                  disabled={pairingResponding}
-                  onClick={() => onRespondPairing(false)}
-                >
-                  {t("action.reject")}
-                </ActionButton>
-                <ActionButton
-                  variant="primary"
-                  size="sm"
-                  disabled={pairingResponding}
-                  onClick={() => onRespondPairing(true)}
-                >
-                  {t("action.accept")}
-                </ActionButton>
-              </span>
-            </div>
-          ) : (
-            <div className="dp-devices-empty">
-              <p>{t("home.noRequests")}</p>
-            </div>
-          )}
-          <div className="dp-side-note">
-            <LockIcon size={14} />
-            <span>{t("home.secureCardBody")}. Every connection needs your approval.</span>
-          </div>
-        </aside>
       </main>
     );
   }
@@ -484,7 +410,7 @@ export function HomePage({
 
         <div className="dp-home-strip" role="status">
           <span>
-            <RadarIcon size={13} /> {readyCount} {t("home.readyToPair")} ·{" "}
+            <RadarIcon size={13} /> {onlineCount} {t("home.devicesOnline")} ·{" "}
             {t("home.onlineOnlyHint")}
           </span>
           <span className="dp-mono">
@@ -531,7 +457,7 @@ export function HomePage({
 
         {radarPeers.length === 0 ? (
           <div className="dp-devices-empty">
-            <DeviceIllustration tone={4} size={56} variant="monitor" muted />
+            <Mascot pose="searching" size={64} />
             <p>{t("home.devicesEmpty")}</p>
           </div>
         ) : visiblePeers.length === 0 ? (
@@ -546,9 +472,15 @@ export function HomePage({
               // One-to-one: while controlling one system, every other
               // connect is busy until disconnect.
               const sessionBusy = isControlling && !live;
+              // Offline systems cannot be connected to: their Connect
+              // button stays visible but disabled until discovery (or a
+              // live session) sees them online again. Same for a peer
+              // busy in a session with another computer.
               const canConnect =
                 !live &&
                 !sessionBusy &&
+                isOnlineRadarPeer(peer) &&
+                peer.busy !== true &&
                 peer.supportsConsentPairing !== false &&
                 peer.connectionNumber.length > 0;
               const menuOpen =
@@ -623,11 +555,21 @@ export function HomePage({
                     <ActionButton
                       size="sm"
                       disabled
-                      title={sessionBusy ? t("home.busyHint") : undefined}
+                      title={
+                        peer.busy || (sessionBusy && isOnlineRadarPeer(peer))
+                          ? t("home.busyHint")
+                          : !isOnlineRadarPeer(peer)
+                            ? t("home.radarOffline")
+                            : peer.supportsConsentPairing === false
+                              ? t("home.radarUpdateHint")
+                              : undefined
+                      }
                     >
-                      {sessionBusy && isOnlineRadarPeer(peer)
+                      {peer.busy || (sessionBusy && isOnlineRadarPeer(peer))
                         ? t("home.busy")
-                        : t("home.unavailable")}
+                        : peer.status === "revoked"
+                          ? t("home.radarRepair")
+                          : t("action.connect")}
                     </ActionButton>
                   )}
 

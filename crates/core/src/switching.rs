@@ -218,11 +218,92 @@ impl SwitchGate {
     pub const fn key_route(&self, peer_link_up: bool) -> KeyRoute {
         route_key(self.remote.is_some(), peer_link_up)
     }
+
+    /// Capture-loop milliseconds at which the current remote entry
+    /// began (`None` when local).
+    #[must_use]
+    pub fn entered_at_ms(&self) -> Option<u64> {
+        self.remote.as_ref().map(|entry| entry.entered_at_ms)
+    }
+
+    /// Decides what to do with one captured input event (key, button,
+    /// wheel) given the suppression stamp it carried at capture time.
+    /// See [`StampDecision`].
+    #[must_use]
+    pub fn stamp_decision(&self, suppressed: bool, now_ms: u64) -> StampDecision {
+        let Some(entry) = &self.remote else {
+            return StampDecision::Local;
+        };
+        if suppressed {
+            return StampDecision::Forward;
+        }
+        if now_ms.saturating_sub(entry.entered_at_ms) < UNSUPPRESSED_RACE_GRACE_MS {
+            StampDecision::DropCrossingRace
+        } else {
+            StampDecision::ForwardUnsuppressed
+        }
+    }
+}
+
+/// How long after entering a remote screen an *unsuppressed* captured
+/// event is still assumed to be the crossing race (pressed just
+/// before crossing, typed locally, drained after) rather than proof
+/// that local suppression is broken. The capture loop drains at
+/// least every 25 ms, so 300 ms is generous for the race and short
+/// enough that a genuinely broken suppression (dead hook, desynced
+/// suppression flag) starts forwarding — and gets repaired — within
+/// the first few keystrokes instead of silently eating typing until
+/// the user returns local and crosses again.
+pub const UNSUPPRESSED_RACE_GRACE_MS: u64 = 300;
+
+/// Verdict for one captured input event under the gate, combining
+/// the gate state with the event's capture-time suppression stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampDecision {
+    /// Cursor is local: the event already applied on this machine;
+    /// never forward it.
+    Local,
+    /// Cursor is remote and the event was suppressed locally:
+    /// forward it; it can only take effect on the remote.
+    Forward,
+    /// Cursor is remote but the event was *not* suppressed, inside
+    /// the post-entry race grace: it almost certainly typed locally
+    /// just before crossing, so forwarding would double-type. Drop
+    /// it (counted), but still re-assert suppression in case this
+    /// was the first sign of a broken hook.
+    DropCrossingRace,
+    /// Cursor is remote, the event was not suppressed, and the race
+    /// grace has passed: local suppression is broken/desynced (the
+    /// event typed into whatever local app is focused — invisible
+    /// when no text field is focused, which reads as "typing does
+    /// nothing on the remote"). Forward it so typing works on the
+    /// remote regardless of local focus, and re-assert suppression
+    /// + probe the hook so subsequent events are suppressed again.
+    ForwardUnsuppressed,
+}
+
+/// Reconciles OS suppression with the gate: returns the suppression
+/// state the capture backend must be driven to, or `None` if it
+/// already matches. The gate is the single source of truth — remote
+/// always means suppressed, local always means not — so any desync
+/// (session-lock handler flipping the OS flag directly, a lost
+/// toggle, a backend restart) is repaired on the next capture-loop
+/// iteration instead of persisting until the next crossing.
+#[must_use]
+pub const fn suppression_reconcile(is_remote: bool, is_suppressed: bool) -> Option<bool> {
+    if is_remote == is_suppressed {
+        None
+    } else {
+        Some(is_remote)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EdgeHitDecision, LOCAL_RECROSS_GRACE_MS, RETURN_EDGE_GRACE_MS, SwitchGate};
+    use super::{
+        EdgeHitDecision, LOCAL_RECROSS_GRACE_MS, RETURN_EDGE_GRACE_MS, StampDecision, SwitchGate,
+        UNSUPPRESSED_RACE_GRACE_MS, suppression_reconcile,
+    };
     use crate::KeyRoute;
     use driftpad_protocol::{MonitorId, ScreenEdge};
 
@@ -353,5 +434,54 @@ mod tests {
         assert_eq!(gate.last_local_pos(), Some((MonitorId(1), 10, 10)));
         assert_eq!(gate.active_peer(), Some("c"));
         assert_eq!(gate.entry_seq(), 3);
+    }
+
+    #[test]
+    fn stamp_decision_forwards_suppressed_and_local_never_forwards() {
+        let gate = SwitchGate::new();
+        assert_eq!(gate.stamp_decision(true, 0), StampDecision::Local);
+        assert_eq!(gate.stamp_decision(false, 0), StampDecision::Local);
+        assert_eq!(gate.entered_at_ms(), None);
+        let gate = entered_gate();
+        assert_eq!(gate.entered_at_ms(), Some(10_000));
+        assert_eq!(gate.stamp_decision(true, 10_000), StampDecision::Forward);
+        assert_eq!(gate.stamp_decision(true, 999_000), StampDecision::Forward);
+    }
+
+    #[test]
+    fn unsuppressed_while_remote_drops_only_inside_race_grace() {
+        let gate = entered_gate();
+        // Pressed just before crossing, drained just after: typed
+        // locally already, forwarding would double-type.
+        assert_eq!(
+            gate.stamp_decision(false, 10_000),
+            StampDecision::DropCrossingRace
+        );
+        assert_eq!(
+            gate.stamp_decision(false, 10_000 + UNSUPPRESSED_RACE_GRACE_MS - 1),
+            StampDecision::DropCrossingRace
+        );
+        // Sustained unsuppressed typing while remote is broken
+        // suppression, not a race: forward so the remote keyboard
+        // works regardless of which local app/text field is focused.
+        assert_eq!(
+            gate.stamp_decision(false, 10_000 + UNSUPPRESSED_RACE_GRACE_MS),
+            StampDecision::ForwardUnsuppressed
+        );
+        assert_eq!(
+            gate.stamp_decision(false, 60_000),
+            StampDecision::ForwardUnsuppressed
+        );
+    }
+
+    #[test]
+    fn suppression_reconcile_repairs_any_gate_desync() {
+        assert_eq!(suppression_reconcile(true, true), None);
+        assert_eq!(suppression_reconcile(false, false), None);
+        // Remote but OS suppression off (lock handler flipped it,
+        // toggle lost): drive it back on immediately.
+        assert_eq!(suppression_reconcile(true, false), Some(true));
+        // Local but still suppressed (would eat local typing): off.
+        assert_eq!(suppression_reconcile(false, true), Some(false));
     }
 }

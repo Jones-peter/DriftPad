@@ -6,6 +6,7 @@ import {
   FolderIcon,
   TransferIcon,
 } from "../components/ui/Icons";
+import { Mascot } from "../components/ui/Mascot";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import type { ToastKind } from "../components/ui/ToastStack";
 import {
@@ -627,7 +628,18 @@ export function TransfersPage({
           </span>
         </div>
         {transfers.length === 0 ? (
-          <p className="dp-net-empty dp-net-empty--block">{t("transfers.empty")}</p>
+          <div
+            className="dp-net-empty dp-net-empty--block"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: "0.35rem",
+            }}
+          >
+            <Mascot pose="transfer" size={64} />
+            <p style={{ margin: 0 }}>{t("transfers.empty")}</p>
+          </div>
         ) : (
           transfers.map((tr) => (
             <div className="dp-net-item" key={tr.id}>

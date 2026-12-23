@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod config;
+pub mod desk_sync;
 pub mod ipc;
 pub mod logging;
 
@@ -10,9 +11,10 @@ use driftpad_protocol::ProtocolVersion;
 
 pub use audit::{AuditEventKind, AuditLogger, AuditRecord};
 pub use config::{
-    AppSettings, DaemonPersistentConfig, DeskMonitorEntry, RedactedDiagnostics,
+    AppSettings, DaemonPersistentConfig, DeskLayoutStamp, DeskMonitorEntry, RedactedDiagnostics,
     apply_managed_policy, check_config_file,
 };
+pub use desk_sync::{DeskLayoutApplyOutcome, build_desk_layout_update};
 pub use ipc::{
     DaemonCommand, DaemonIpcState, HealthStatus, IpcEnvelope, IpcResponse, MonitorSummary,
     send_ipc_command, serve_one_ipc_request,

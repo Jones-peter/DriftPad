@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { peerIdHexToConnectionNumber } from "../../daemonClient";
-import { buildRadarPeers, isOnlineRadarPeer, isRadarReadyPeer, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
+import { buildRadarPeers, isOnlineRadarPeer, isRadarReadyPeer, isRadarVisiblePeer, monogramFor, placeRadarPeers, placeRadarTiles } from "./radarLayout";
 
 const TRUSTED_HEX = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
@@ -174,10 +174,12 @@ describe("isOnlineRadarPeer", () => {
     expect(isOnlineRadarPeer({ ...base, status: "reconnecting" })).toBe(true);
     expect(isOnlineRadarPeer({ ...base, status: "paired-offline" })).toBe(false);
     expect(isOnlineRadarPeer({ ...base, status: "revoked" })).toBe(false);
+    // Revoked is a trust state: seen by discovery right now = online.
+    expect(isOnlineRadarPeer({ ...base, status: "revoked", discovered: true })).toBe(true);
   });
 });
 
-describe("isRadarReadyPeer", () => {
+describe("isRadarVisiblePeer / isRadarReadyPeer", () => {
   const ready = {
     key: "731905442",
     name: "Studio Laptop",
@@ -187,34 +189,100 @@ describe("isRadarReadyPeer", () => {
     supportsConsentPairing: true,
   };
 
-  it("shows online and online-paired systems that can approve pairing", () => {
-    expect(isRadarReadyPeer(ready)).toBe(true);
-    expect(isRadarReadyPeer({ ...ready, status: "online-paired" })).toBe(true);
-    // Unreported Discover mode (old client / mDNS) is not held against it.
-    expect(isRadarReadyPeer({ ...ready, discoverMode: undefined })).toBe(true);
-    expect(isRadarReadyPeer({ ...ready, discoverMode: "get-connected" })).toBe(true);
+  it("shows every online system on the radar, whatever mode it advertises", () => {
+    expect(isRadarVisiblePeer(ready)).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, discoverMode: "connect" })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, discoverMode: "get-connected" })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, discoverMode: undefined })).toBe(true);
+    // Connected / reconnecting / busy / revoked-seen / update-required
+    // are online too: visible as disabled tiles, not hidden.
+    expect(isRadarVisiblePeer({ ...ready, status: "connected" })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, status: "reconnecting" })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, busy: true })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, status: "revoked", discovered: true })).toBe(true);
+    expect(isRadarVisiblePeer({ ...ready, supportsConsentPairing: false })).toBe(true);
+    // Only offline systems stay off the radar.
+    expect(isRadarVisiblePeer({ ...ready, status: "paired-offline" })).toBe(false);
+    expect(isRadarVisiblePeer({ ...ready, status: "revoked" })).toBe(false);
   });
 
-  it("keeps offline, busy/connected, revoked and update-required off the radar", () => {
+  it("makes an online system connectable regardless of its Discover mode", () => {
+    expect(isRadarReadyPeer(ready)).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, status: "online-paired" })).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, discoverMode: "connect" })).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, discoverMode: "get-connected" })).toBe(true);
+    expect(isRadarReadyPeer({ ...ready, discoverMode: undefined })).toBe(true);
+  });
+
+  it("keeps offline, connected, busy, revoked and update-required not connectable", () => {
     expect(isRadarReadyPeer({ ...ready, status: "paired-offline" })).toBe(false);
     expect(isRadarReadyPeer({ ...ready, status: "connected" })).toBe(false);
     expect(isRadarReadyPeer({ ...ready, status: "reconnecting" })).toBe(false);
-    expect(isRadarReadyPeer({ ...ready, status: "revoked" })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, busy: true })).toBe(false);
+    expect(isRadarReadyPeer({ ...ready, status: "revoked", discovered: true })).toBe(false);
     expect(isRadarReadyPeer({ ...ready, supportsConsentPairing: false })).toBe(false);
     expect(isRadarReadyPeer({ ...ready, connectionNumber: "" })).toBe(false);
   });
 
-  it("keeps a system advertising Connect mode in the side list only", () => {
-    expect(isRadarReadyPeer({ ...ready, discoverMode: "connect" })).toBe(false);
-  });
-
-  it("carries the advertised Discover mode through buildRadarPeers", () => {
+  it("carries advertised mode and busy through buildRadarPeers", () => {
     const peers = buildRadarPeers({
-      discovered: [{ ...discoveredFor("Waiting PC"), discover_mode: "get-connected" }],
+      discovered: [
+        { ...discoveredFor("Connect-Mode PC"), discover_mode: "connect" },
+        {
+          connection_number: "208 664 917",
+          connection_digits: "208664917",
+          display_name: "Busy PC",
+          lan_address: "192.168.1.57:24800",
+          supports_consent_pairing: true,
+          discover_mode: "get-connected",
+          busy: true,
+        },
+      ],
       trusted: [],
       metrics: [],
     });
-    expect(peers[0]?.discoverMode).toBe("get-connected");
-    expect(peers[0] && isRadarReadyPeer(peers[0])).toBe(true);
+    const connectMode = peers.find((p) => p.name === "Connect-Mode PC");
+    const busy = peers.find((p) => p.name === "Busy PC");
+    expect(connectMode?.discoverMode).toBe("connect");
+    expect(connectMode?.discovered).toBe(true);
+    expect(connectMode && isRadarVisiblePeer(connectMode)).toBe(true);
+    expect(connectMode && isRadarReadyPeer(connectMode)).toBe(true);
+    expect(busy?.busy).toBe(true);
+    expect(busy && isRadarVisiblePeer(busy)).toBe(true);
+    expect(busy && isRadarReadyPeer(busy)).toBe(false);
+  });
+
+  it("marks a discovered revoked peer online and a live peer not busy-elsewhere", () => {
+    const peers = buildRadarPeers({
+      discovered: [{ ...discoveredFor("Revoked PC"), busy: true }],
+      trusted: [
+        { peer_id_hex: TRUSTED_HEX, display_name: "Revoked PC", paired_at_unix_s: 1, revoked: true },
+      ],
+      metrics: [],
+    });
+    expect(peers[0]?.status).toBe("revoked");
+    expect(peers[0] && isOnlineRadarPeer(peers[0])).toBe(true);
+    expect(peers[0] && isRadarVisiblePeer(peers[0])).toBe(true);
+
+    const live = buildRadarPeers({
+      discovered: [{ ...discoveredFor("Home PC"), busy: true }],
+      trusted: [
+        { peer_id_hex: TRUSTED_HEX, display_name: "Home PC", paired_at_unix_s: 1, revoked: false },
+      ],
+      metrics: [
+        {
+          peer_id_hex: TRUSTED_HEX,
+          screen_number: 2,
+          connected: true,
+          rtt_ms: 4,
+          motion_coalesced: 0,
+          enter_acked: true,
+          injection_failures: 0,
+        },
+      ],
+    });
+    expect(live[0]?.status).toBe("connected");
+    expect(live[0]?.busy).toBe(false);
+    expect(live[0] && isRadarVisiblePeer(live[0])).toBe(true);
   });
 });

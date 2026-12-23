@@ -120,6 +120,52 @@ pub struct DeskMonitorEntry {
     pub online: bool,
 }
 
+/// Last-writer-wins version stamp of the desk arrangement, persisted
+/// with the layout it describes so sync survives restarts and
+/// reconnects. Mirrors `driftpad_protocol::DeskLayoutStamp` with the
+/// origin as hex (the form peer ids take everywhere in config).
+/// The zero stamp (`updated_at_unix_ms == 0`, empty origin) means the
+/// user has never arranged the desk: positions are defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskLayoutStamp {
+    /// Wall-clock time of the last arrangement edit (Unix ms), bumped
+    /// past any applied peer stamp (hybrid logical clock).
+    #[serde(default)]
+    pub updated_at_unix_ms: u64,
+    /// Hex peer id of the machine where the edit was made; empty for
+    /// a never-arranged (default) layout.
+    #[serde(default)]
+    pub origin_peer_id_hex: String,
+    /// Per-origin edit sequence number.
+    #[serde(default)]
+    pub seq: u64,
+}
+
+impl DeskLayoutStamp {
+    /// `true` when no user has ever arranged this desk.
+    #[must_use]
+    pub fn is_never_arranged(&self) -> bool {
+        self.updated_at_unix_ms == 0 && self.origin_peer_id_hex.is_empty()
+    }
+
+    /// Stamp for a new local edit: hybrid logical clock, so it beats
+    /// the current stamp even if that stamp came from a peer whose
+    /// clock is ahead of ours (or the edit lands in the same
+    /// millisecond as the previous one).
+    #[must_use]
+    pub fn next_local(&self, origin_peer_id_hex: &str, now_unix_ms: u64) -> Self {
+        Self {
+            updated_at_unix_ms: now_unix_ms.max(self.updated_at_unix_ms.saturating_add(1)),
+            origin_peer_id_hex: origin_peer_id_hex.to_owned(),
+            seq: if self.origin_peer_id_hex == origin_peer_id_hex {
+                self.seq.saturating_add(1)
+            } else {
+                1
+            },
+        }
+    }
+}
+
 /// Detects the local computer's OS hostname without external network calls.
 #[must_use]
 pub fn detect_machine_name() -> String {
@@ -145,6 +191,10 @@ pub struct DaemonPersistentConfig {
     pub machine_name: String,
     /// Arranged monitors on the virtual desk.
     pub desk_monitors: Vec<DeskMonitorEntry>,
+    /// Version stamp of `desk_monitors` for live sync with the
+    /// connected peer (last-writer-wins; see `desk_sync` module).
+    #[serde(default)]
+    pub desk_layout_stamp: DeskLayoutStamp,
     /// User preferences across all 7 categories.
     pub settings: AppSettings,
 }
@@ -213,6 +263,7 @@ impl DaemonPersistentConfig {
             role: "server".to_owned(),
             machine_name: host_name,
             desk_monitors,
+            desk_layout_stamp: DeskLayoutStamp::default(),
             settings: AppSettings::default(),
         }
     }

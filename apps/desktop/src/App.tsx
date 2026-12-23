@@ -5,7 +5,7 @@ import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
 import { ActionButton } from "./components/ui/ActionButton";
-import { PairingIllustration } from "./components/ui/Illustrations";
+import { Mascot } from "./components/ui/Mascot";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import {
   connectByConnectionNumber,
@@ -103,7 +103,11 @@ function devRadarMock() {
     { peer_id_hex: "11223344556677889900aabbccddeeff", display_name: "Office Desktop", paired_at_unix_s: 0, revoked: false },
     { peer_id_hex: "ffeeddccbbaa00998877665544332211", display_name: "Old ThinkPad", paired_at_unix_s: 0, revoked: false },
   ];
-  const discoveredFor = (peer: (typeof trusted)[number], lanAddress: string): DiscoveredLanPeer => {
+  const discoveredFor = (
+    peer: (typeof trusted)[number],
+    lanAddress: string,
+    discoverMode: string,
+  ): DiscoveredLanPeer => {
     const connectionNumber = peerIdHexToConnectionNumber(peer.peer_id_hex);
     return {
       connection_number: connectionNumber,
@@ -111,6 +115,7 @@ function devRadarMock() {
       display_name: peer.display_name,
       lan_address: lanAddress,
       supports_consent_pairing: true,
+      discover_mode: discoverMode,
     };
   };
   const snapshot = createFallbackSnapshot();
@@ -118,21 +123,27 @@ function devRadarMock() {
   return {
     snapshot,
     discovered: [
-      discoveredFor(trusted[0] as (typeof trusted)[number], "192.168.1.24:24800"),
-      discoveredFor(trusted[1] as (typeof trusted)[number], "192.168.1.31:24800"),
+      // Connected to us: still shown on the radar (disabled tile).
+      discoveredFor(trusted[0] as (typeof trusted)[number], "192.168.1.24:24800", "get-connected"),
+      discoveredFor(trusted[1] as (typeof trusted)[number], "192.168.1.31:24800", "get-connected"),
       {
+        // Online in Connect mode: must show on the radar too.
         connection_number: "731 905 442",
         connection_digits: "731905442",
         display_name: "Studio Laptop",
         lan_address: "192.168.1.42:24800",
         supports_consent_pairing: true,
+        discover_mode: "connect",
       },
       {
+        // Online but busy in a session elsewhere: visible, not connectable.
         connection_number: "208 664 917",
         connection_digits: "208664917",
         display_name: "Priya's MacBook",
         lan_address: "192.168.1.57:24800",
         supports_consent_pairing: true,
+        discover_mode: "get-connected",
+        busy: true,
       },
     ] as DiscoveredLanPeer[],
     metrics: [
@@ -289,6 +300,10 @@ function MainApp() {
   // Config editing/persistence bookkeeping (see updateConfig/mergeSnapshot).
   const configRef = useRef<DaemonPersistentConfig>(snapshot.config);
   const lastConfigEditRef = useRef(0);
+  // Last local desk drag/nudge, separately from settings edits: a
+  // layout synced from the peer must not fight an in-progress drag,
+  // but a settings edit must not block it either.
+  const lastDeskEditRef = useRef(0);
   const persistTimerRef = useRef<number | undefined>(undefined);
   const hydratedRef = useRef(false);
 
@@ -318,11 +333,31 @@ function MainApp() {
       return loaded;
     }
     const recentlyEdited = Date.now() - lastConfigEditRef.current < 4000;
+    // Desk live sync: a changed layout stamp means the backend layout
+    // is newer than the one on screen (synced from the connected
+    // computer, or our own saved edit) and its positions win — unless
+    // the user is dragging right now, in which case keep the local
+    // positions and the old stamp so a later poll retries adoption
+    // (the drag's own save bumps the stamp past the peer's anyway).
+    const prevStamp = prev.config.desk_layout_stamp;
+    const loadedStamp = loaded.config.desk_layout_stamp;
+    const stampChanged =
+      (prevStamp?.updated_at_unix_ms ?? 0) !== (loadedStamp?.updated_at_unix_ms ?? 0) ||
+      (prevStamp?.origin_peer_id_hex ?? "") !== (loadedStamp?.origin_peer_id_hex ?? "") ||
+      (prevStamp?.seq ?? 0) !== (loadedStamp?.seq ?? 0);
+    const deskRecentlyEdited = Date.now() - lastDeskEditRef.current < 1500;
+    const backendPositionsWin = stampChanged && !deskRecentlyEdited;
     const mergedConfig: DaemonPersistentConfig = {
       ...loaded.config,
       machine_name: recentlyEdited ? prev.config.machine_name : loaded.config.machine_name,
       settings: recentlyEdited ? prev.config.settings : loaded.config.settings,
-      desk_monitors: mergeDeskMonitors(prev.config.desk_monitors, loaded.config.desk_monitors),
+      desk_monitors: mergeDeskMonitors(
+        prev.config.desk_monitors,
+        loaded.config.desk_monitors,
+        backendPositionsWin,
+      ),
+      desk_layout_stamp:
+        stampChanged && deskRecentlyEdited ? prevStamp : loadedStamp,
     };
     configRef.current = mergedConfig;
     return { ...loaded, config: mergedConfig };
@@ -606,12 +641,9 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      {pendingPairing &&
-        !(
-          activeTab === "home" &&
-          discoverMode === "get-connected" &&
-          session.controlledBy.length === 0
-        ) && (
+      {/* Approval modal everywhere: every page, every mode — including
+          Get connected, which has no side requests panel/list. */}
+      {pendingPairing && (
         <div className="dp-modal-backdrop">
           <div
             className="dp-modal"
@@ -619,7 +651,7 @@ function MainApp() {
             aria-modal="true"
             aria-label="Connection request"
           >
-            <PairingIllustration size={64} />
+            <Mascot pose="approval" size={72} />
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
             <p className="dp-modal-sub">
               {isSessionRequest(pendingPairing)
@@ -704,19 +736,16 @@ function MainApp() {
             onToast={pushToast}
             mode={discoverMode}
             onModeChange={changeDiscoverMode}
-            pendingPairing={pendingPairing}
-            pairingSecondsLeft={pairingSecondsLeft}
-            pairingResponding={pairingResponding}
-            onRespondPairing={(accept) => void respondToPendingPairing(accept)}
           />
         )}
 
         {activeTab === "arrange" && (
           <DeskPage
             monitors={snapshot.config.desk_monitors}
-            onMonitorsChange={(next) =>
-              updateConfig((cfg) => ({ ...cfg, desk_monitors: next }))
-            }
+            onMonitorsChange={(next) => {
+              lastDeskEditRef.current = Date.now();
+              updateConfig((cfg) => ({ ...cfg, desk_monitors: next }));
+            }}
             onMonitorsCommit={flushConfigPersist}
             onIdentify={triggerIdentify}
           />

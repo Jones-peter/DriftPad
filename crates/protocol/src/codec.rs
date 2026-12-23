@@ -2,9 +2,9 @@
 
 use crate::messages::{
     CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_MAGIC, DATAGRAM_WIRE_LEN,
-    FAST_CONTROL_BUF_LEN, FastControlMsg, GoodbyeReason, MAX_CONTROL_FRAME_BYTES,
-    MAX_MONITORS_PER_PEER, MAX_MOUSE_BUTTONS, MAX_PEER_NAME_BYTES, MonitorId, MonitorSpec,
-    MotionDatagram, PeerId, ProtocolError, ScreenEdge,
+    DeskLayoutStamp, DeskMonitorPlacement, FAST_CONTROL_BUF_LEN, FastControlMsg, GoodbyeReason,
+    MAX_CONTROL_FRAME_BYTES, MAX_DESK_PLACEMENTS, MAX_MONITORS_PER_PEER, MAX_MOUSE_BUTTONS,
+    MAX_PEER_NAME_BYTES, MonitorId, MonitorSpec, MotionDatagram, PeerId, ProtocolError, ScreenEdge,
 };
 use crate::{HidUsage, PROTOCOL_VERSION, ProtocolVersion};
 
@@ -20,8 +20,10 @@ const TAG_HEARTBEAT: u8 = 0x09;
 const TAG_RELEASE_ALL: u8 = 0x0A;
 const TAG_IDENTIFY: u8 = 0x0B;
 const TAG_GOODBYE: u8 = 0x0C;
+const TAG_DESK_LAYOUT_UPDATE: u8 = 0x0D;
 
 const MONITOR_WIRE_LEN: usize = 22;
+const DESK_PLACEMENT_WIRE_LEN: usize = 28;
 
 impl MotionDatagram {
     /// Encodes this motion datagram into an exact 32-byte stack array with zero heap allocation.
@@ -187,7 +189,8 @@ pub fn encode_fast_msg(
 
 /// Encodes any fixed-size hot-path [`ControlFrame`] directly onto the stack with zero heap allocation.
 ///
-/// Returns `Ok(None)` for cold variable-length handshake/config frames (`Hello`, `MonitorLayoutUpdate`).
+/// Returns `Ok(None)` for cold variable-length handshake/config frames
+/// (`Hello`, `MonitorLayoutUpdate`, `DeskLayoutUpdate`).
 ///
 /// # Errors
 /// Returns [`ProtocolError`] if the frame contains invalid field values.
@@ -196,7 +199,9 @@ pub fn encode_fast_control(
     out: &mut [u8; FAST_CONTROL_BUF_LEN],
 ) -> Result<Option<usize>, ProtocolError> {
     let fast = match *frame {
-        ControlFrame::Hello { .. } | ControlFrame::MonitorLayoutUpdate { .. } => return Ok(None),
+        ControlFrame::Hello { .. }
+        | ControlFrame::MonitorLayoutUpdate { .. }
+        | ControlFrame::DeskLayoutUpdate { .. } => return Ok(None),
         ControlFrame::EnterScreen {
             entry_seq,
             monitor_id,
@@ -255,6 +260,28 @@ fn push_monitor(out: &mut Vec<u8>, spec: &MonitorSpec) -> Result<(), ProtocolErr
     out.extend_from_slice(&spec.phys_width.to_le_bytes());
     out.extend_from_slice(&spec.phys_height.to_le_bytes());
     out.extend_from_slice(&spec.scale_percent.to_le_bytes());
+    Ok(())
+}
+
+/// Shared encode/decode validation for desk layout placements:
+/// non-empty, bounded, coordinates in range, no duplicate monitor.
+fn validate_desk_placements(placements: &[DeskMonitorPlacement]) -> Result<(), ProtocolError> {
+    if placements.is_empty() {
+        return Err(ProtocolError::InvalidDeskLayout("no placements"));
+    }
+    if placements.len() > MAX_DESK_PLACEMENTS {
+        return Err(ProtocolError::TooManyDeskPlacements {
+            count: placements.len(),
+        });
+    }
+    for (idx, placement) in placements.iter().enumerate() {
+        placement.validate()?;
+        if placements[..idx].iter().any(|prev| {
+            prev.owner_peer_id == placement.owner_peer_id && prev.monitor_id == placement.monitor_id
+        }) {
+            return Err(ProtocolError::InvalidDeskLayout("duplicate placement"));
+        }
+    }
     Ok(())
 }
 
@@ -321,6 +348,26 @@ pub fn encode_control_vec(frame: &ControlFrame) -> Result<Vec<u8>, ProtocolError
             out.push(monitors.len() as u8);
             for monitor in monitors {
                 push_monitor(&mut out, monitor)?;
+            }
+            Ok(out)
+        }
+        ControlFrame::DeskLayoutUpdate { stamp, placements } => {
+            validate_desk_placements(placements)?;
+            // tag + stamp (8 + 16 + 8) + count + placements
+            let payload_len = 1 + 32 + 1 + placements.len() * DESK_PLACEMENT_WIRE_LEN;
+            let mut out = Vec::with_capacity(CONTROL_HEADER_LEN + payload_len);
+            out.extend_from_slice(&CONTROL_MAGIC);
+            out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            out.push(TAG_DESK_LAYOUT_UPDATE);
+            out.extend_from_slice(&stamp.updated_at_unix_ms.to_le_bytes());
+            out.extend_from_slice(&stamp.origin_peer_id.0);
+            out.extend_from_slice(&stamp.seq.to_le_bytes());
+            out.push(placements.len() as u8);
+            for placement in placements {
+                out.extend_from_slice(&placement.owner_peer_id.0);
+                out.extend_from_slice(&placement.monitor_id.0.to_le_bytes());
+                out.extend_from_slice(&placement.desk_x_dip.to_le_bytes());
+                out.extend_from_slice(&placement.desk_y_dip.to_le_bytes());
             }
             Ok(out)
         }
@@ -531,6 +578,40 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlFrame, ProtocolEr
         TAG_GOODBYE => ControlFrame::Goodbye {
             reason: GoodbyeReason::from_u8(cur.read_u8()?)?,
         },
+        TAG_DESK_LAYOUT_UPDATE => {
+            let updated_at_unix_ms = cur.read_u64()?;
+            let origin_raw = cur.read_bytes(16)?;
+            let mut origin_arr = [0u8; 16];
+            origin_arr.copy_from_slice(origin_raw);
+            let seq = cur.read_u64()?;
+            let placement_count = usize::from(cur.read_u8()?);
+            if placement_count > MAX_DESK_PLACEMENTS {
+                return Err(ProtocolError::TooManyDeskPlacements {
+                    count: placement_count,
+                });
+            }
+            let mut placements = Vec::with_capacity(placement_count);
+            for _ in 0..placement_count {
+                let owner_raw = cur.read_bytes(16)?;
+                let mut owner_arr = [0u8; 16];
+                owner_arr.copy_from_slice(owner_raw);
+                placements.push(DeskMonitorPlacement {
+                    owner_peer_id: PeerId(owner_arr),
+                    monitor_id: MonitorId(cur.read_u32()?),
+                    desk_x_dip: cur.read_i32()?,
+                    desk_y_dip: cur.read_i32()?,
+                });
+            }
+            validate_desk_placements(&placements)?;
+            ControlFrame::DeskLayoutUpdate {
+                stamp: DeskLayoutStamp {
+                    updated_at_unix_ms,
+                    origin_peer_id: PeerId(origin_arr),
+                    seq,
+                },
+                placements,
+            }
+        }
         other => return Err(ProtocolError::UnknownFrameTag(other)),
     };
 
@@ -633,9 +714,10 @@ mod tests {
         ControlStreamDecoder, decode_control_payload, encode_control_vec, encode_fast_control,
     };
     use crate::messages::{
-        CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_WIRE_LEN, FAST_CONTROL_BUF_LEN,
-        GoodbyeReason, MAX_CONTROL_FRAME_BYTES, MonitorId, MonitorSpec, MotionDatagram, PeerId,
-        ProtocolError, ScreenEdge,
+        CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_WIRE_LEN, DeskLayoutStamp,
+        DeskMonitorPlacement, FAST_CONTROL_BUF_LEN, GoodbyeReason, MAX_CONTROL_FRAME_BYTES,
+        MAX_DESK_COORD_DIP, MonitorId, MonitorSpec, MotionDatagram, PeerId, ProtocolError,
+        ScreenEdge,
     };
     use crate::{HidUsage, ProtocolVersion};
 
@@ -752,6 +834,61 @@ mod tests {
         let mut out = Vec::new();
         decoder.feed(&bytes, |f| out.push(f)).unwrap();
         assert_eq!(out, vec![hello]);
+    }
+
+    #[test]
+    fn desk_layout_update_roundtrips_and_validates() {
+        let frame = ControlFrame::DeskLayoutUpdate {
+            stamp: DeskLayoutStamp {
+                updated_at_unix_ms: 1_700_000_000_000,
+                origin_peer_id: PeerId([0xAA; 16]),
+                seq: 7,
+            },
+            placements: vec![
+                DeskMonitorPlacement {
+                    owner_peer_id: PeerId([0xAA; 16]),
+                    monitor_id: MonitorId(1),
+                    desk_x_dip: 0,
+                    desk_y_dip: 0,
+                },
+                DeskMonitorPlacement {
+                    owner_peer_id: PeerId([0xBB; 16]),
+                    monitor_id: MonitorId(10),
+                    desk_x_dip: -1920,
+                    desk_y_dip: 1080,
+                },
+            ],
+        };
+        // Cold variable-length frame: never on the fast stack path.
+        let mut stack = [0u8; FAST_CONTROL_BUF_LEN];
+        assert_eq!(encode_fast_control(&frame, &mut stack).unwrap(), None);
+        let bytes = encode_control_vec(&frame).unwrap();
+        let mut decoder = ControlStreamDecoder::new();
+        let mut out = Vec::new();
+        decoder.feed(&bytes, |f| out.push(f)).unwrap();
+        assert_eq!(out, vec![frame]);
+
+        let placement = |owner: u8, x: i32| DeskMonitorPlacement {
+            owner_peer_id: PeerId([owner; 16]),
+            monitor_id: MonitorId(1),
+            desk_x_dip: x,
+            desk_y_dip: 0,
+        };
+        let stamp = DeskLayoutStamp {
+            updated_at_unix_ms: 1,
+            origin_peer_id: PeerId([0xAA; 16]),
+            seq: 1,
+        };
+        // Empty, duplicate, and out-of-range placements are rejected
+        // on encode; decode shares the same validation.
+        for placements in [
+            vec![],
+            vec![placement(0xAA, 0), placement(0xAA, 1920)],
+            vec![placement(0xAA, MAX_DESK_COORD_DIP + 1)],
+        ] {
+            let bad = ControlFrame::DeskLayoutUpdate { stamp, placements };
+            assert!(encode_control_vec(&bad).is_err());
+        }
     }
 
     #[test]

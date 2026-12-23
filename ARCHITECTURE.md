@@ -161,6 +161,21 @@ Transfers shares files/folders *into the network*, not to one chosen peer:
   `crates/core/src/layout.rs::resolve_crossing`: the arranged side
   (left/right/top/bottom) decides the entry edge, the return crossing
   uses the mating edge, and only the overlapping seam segment crosses.
+- Desk arrangement syncs live between the connected pair (round 6):
+  `ControlFrame::DeskLayoutUpdate` carries both machines' monitor
+  positions in the sender's desk frame plus a last-writer-wins stamp
+  (`updated_at_unix_ms`, origin peer, seq; hybrid-logical-clock bump
+  on local edit, persisted as `desk_layout_stamp` in config). Sent on
+  connect/reconnect and after every local arrangement save, in both
+  directions (the controlled side registers the controller's
+  monitors and can rearrange too). The receiver re-anchors by pure
+  translation on its own first local monitor — relative geometry is
+  preserved, so "B right of A" shows as "A left of B" — and applying
+  never re-broadcasts; a stale update is answered with the newer
+  layout so simultaneous edits converge. Pure logic + tests:
+  `crates/daemon/src/desk_sync.rs`. Mixed-version caveat: pre-round-6
+  peers reject the unknown control tag and drop the link, so both
+  machines should run the same build.
 - Keyboard capture on Windows is `WH_KEYBOARD_LL` only, while mouse
   motion also arrives via Raw Input — so Windows silently removing the
   low-level hook (`LowLevelHooksTimeout`) kills the remote keyboard

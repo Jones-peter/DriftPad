@@ -265,6 +265,10 @@ impl<D: QuartzDriver> InputCaptureBackend for MacOsCaptureBackend<D> {
         Ok(())
     }
 
+    fn is_suppressed(&self) -> bool {
+        self.suppressing
+    }
+
     fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError> {
         if self.driver.permissions().secure_event_input {
             if !self.secure_input_notified {

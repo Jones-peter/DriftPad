@@ -1,8 +1,9 @@
 //! Property-based fuzz and round-trip tests for untrusted protocol decoding.
 
 use driftpad_protocol::{
-    ControlFrame, ControlStreamDecoder, HidUsage, MonitorId, MonitorSpec, MotionDatagram, PeerId,
-    ProtocolVersion, ScreenEdge, decode_control_payload, encode_control_vec,
+    ControlFrame, ControlStreamDecoder, DeskLayoutStamp, DeskMonitorPlacement, HidUsage, MonitorId,
+    MonitorSpec, MotionDatagram, PeerId, ProtocolVersion, ScreenEdge, decode_control_payload,
+    encode_control_vec,
 };
 use proptest::prelude::*;
 
@@ -100,6 +101,37 @@ fn arb_control_frame() -> impl Strategy<Value = ControlFrame> {
         (any::<u64>(), any::<u64>())
             .prop_map(|(sent_ms, echo_ms)| ControlFrame::Heartbeat { sent_ms, echo_ms }),
         Just(ControlFrame::ReleaseAll),
+        (
+            any::<u64>(),
+            any::<[u8; 16]>(),
+            any::<u64>(),
+            // Distinct owners keep placements duplicate-free.
+            prop::collection::vec(
+                (
+                    any::<u32>(),
+                    -100_000i32..=100_000i32,
+                    -100_000i32..=100_000i32
+                ),
+                1..=4,
+            ),
+        )
+            .prop_map(|(ts, origin, seq, raw)| ControlFrame::DeskLayoutUpdate {
+                stamp: DeskLayoutStamp {
+                    updated_at_unix_ms: ts,
+                    origin_peer_id: PeerId(origin),
+                    seq,
+                },
+                placements: raw
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (monitor_id, x, y))| DeskMonitorPlacement {
+                        owner_peer_id: PeerId([idx as u8; 16]),
+                        monitor_id: MonitorId(monitor_id),
+                        desk_x_dip: x,
+                        desk_y_dip: y,
+                    })
+                    .collect(),
+            }),
     ]
 }
 

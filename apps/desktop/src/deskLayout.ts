@@ -333,11 +333,19 @@ export function fitDeskCanvas(
  * user arranged here win. Without this, the 1.5s snapshot poll — and
  * the backend re-registering a reconnected peer on the right — would
  * silently undo the user's arrangement.
+ *
+ * Exception: `backendPositionsWin` when the backend layout stamp
+ * changed since the snapshot on screen — a layout synced live from
+ * the connected computer (or our own just-saved edit) must replace
+ * the positions here, or the peer's arrangement would never appear.
+ * The caller suppresses that while the user is mid-drag locally.
  */
 export function mergeDeskMonitors(
   current: DeskMonitorEntry[],
   loaded: DeskMonitorEntry[],
+  backendPositionsWin = false,
 ): DeskMonitorEntry[] {
+  if (backendPositionsWin) return loaded;
   const currentByKey = new Map(current.map((m) => [m.key, m]));
   return loaded.map((m) => {
     const existing = currentByKey.get(m.key);

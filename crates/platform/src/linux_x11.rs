@@ -212,6 +212,10 @@ impl InputCaptureBackend for X11CaptureBackend {
         Ok(())
     }
 
+    fn is_suppressed(&self) -> bool {
+        self.suppressing
+    }
+
     fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError> {
         loop {
             let Some(ev) = self

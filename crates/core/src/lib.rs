@@ -15,7 +15,8 @@ pub use layout::{
     resolve_crossing,
 };
 pub use switching::{
-    EdgeHitDecision, LOCAL_RECROSS_GRACE_MS, RETURN_EDGE_GRACE_MS, RemoteEntry, SwitchGate,
+    EdgeHitDecision, LOCAL_RECROSS_GRACE_MS, RETURN_EDGE_GRACE_MS, RemoteEntry, StampDecision,
+    SwitchGate, UNSUPPRESSED_RACE_GRACE_MS, suppression_reconcile,
 };
 
 /// USB HID usage for Escape.

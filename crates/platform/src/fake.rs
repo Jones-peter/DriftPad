@@ -154,6 +154,10 @@ impl InputCaptureBackend for FakePlatform {
         Ok(())
     }
 
+    fn is_suppressed(&self) -> bool {
+        self.suppressing
+    }
+
     fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError> {
         Ok(self.pending_events.pop_front())
     }
