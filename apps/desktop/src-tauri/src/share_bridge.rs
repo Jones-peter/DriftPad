@@ -609,10 +609,7 @@ impl ShareHub {
         let revision_before = self.local.lock().await.revision();
         let refreshed = {
             let mut registry = self.local.lock().await;
-            match registry.refresh(item_id).await {
-                Ok(info) => info,
-                Err(_) => None,
-            }
+            registry.refresh(item_id).await.unwrap_or_default()
         };
         if let Err(reason) =
             authorize_download(requester_authorized, refreshed.is_some(), policy.direction)

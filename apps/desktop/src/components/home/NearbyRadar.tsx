@@ -235,7 +235,7 @@ export function NearbyRadar({
               <span className="dp-tile-art" aria-hidden="true">
                 <DeviceIllustration
                   tone={avatarToneFor(peer.key)}
-                  size={compact ? 84 : 118}
+                  size={compact ? 64 : 88}
                   variant={deviceVariantFor(peer.name, peer.key)}
                   muted={offline}
                 />

@@ -1188,13 +1188,13 @@ button {
   position: absolute;
   z-index: 2;
   transform: translate(-50%, -50%);
-  width: min(204px, 30%);
+  width: min(156px, 26%);
   appearance: none;
   border: 1px solid rgba(16, 35, 72, 0.07);
   background: var(--dp-surface);
   border-radius: 20px;
   box-shadow: var(--dp-shadow-tile);
-  padding: 0.8rem 1rem 0.9rem;
+  padding: 0.6rem 0.75rem 0.7rem;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -1282,6 +1282,8 @@ button.dp-radar-tile:active:not(:disabled) {
   color: var(--dp-accent);
 }
 .dp-tile-number {
+  white-space: nowrap;
+  font-size: 0.74rem;
   color: var(--dp-muted);
   letter-spacing: 0.04em;
 }
@@ -1306,8 +1308,8 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
   flex-wrap: wrap;
 }
 .dp-radar-stage--compact .dp-radar-tile {
-  width: min(168px, 27%);
-  padding: 0.65rem 0.8rem 0.75rem;
+  width: min(132px, 23%);
+  padding: 0.5rem 0.65rem 0.6rem;
   border-radius: 17px;
 }
 .dp-radar-empty {
