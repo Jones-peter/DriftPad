@@ -18,6 +18,7 @@ import {
   ShieldIcon,
   SlidersIcon,
 } from "../components/ui/Icons";
+import { DeviceIllustration } from "../components/ui/Illustrations";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -413,7 +414,7 @@ export function SettingsPage({
 
         <div className="dp-ios-profile">
           <span className="dp-ios-avatar">
-            <ComputerIcon size={18} />
+            <DeviceIllustration tone="self" size={34} variant="monitor" />
           </span>
           <div className="dp-ios-profile-meta">
             <span className="dp-ios-profile-name">{snapshot.config.machine_name}</span>
@@ -487,7 +488,7 @@ export function SettingsPage({
                 </GroupedIconBadge>
               }
               title={t("home.connectionNumber")}
-              description="Permanent 9-digit LAN address for this computer."
+              description="This computer's 9-digit number."
               trailing={
                 <>
                   <span className="dp-mono">{snapshot.connection_number}</span>
@@ -536,7 +537,7 @@ export function SettingsPage({
                 </GroupedIconBadge>
               }
               title="Link health"
-              description={`Allow inbound UDP ${snapshot.config.settings.listen_port} (QUIC) + UDP 24801 (discovery) in the OS firewall. Full checks: run 'driftpad doctor'.`}
+              description={`Firewall: allow UDP ${snapshot.config.settings.listen_port} + 24801.`}
               trailing={
                 <span className="dp-mono">
                   up {snapshot.health.uptime_secs}s · {snapshot.health.paired_peers} paired

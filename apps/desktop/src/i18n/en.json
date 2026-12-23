@@ -83,5 +83,10 @@
   "settings.cat.security": "Security",
   "settings.cat.appearance": "Appearance",
   "settings.cat.diagnostics": "Diagnostics",
-  "error.invalidNumber": "Enter a 9-digit connection number (for example 482 194 703)."
+  "error.invalidNumber": "Enter a 9-digit connection number (for example 482 194 703).",
+  "home.ready": "Ready",
+  "home.connectByNumber": "Enter connection number",
+  "home.manualIpToggle": "IP address",
+  "home.savedDevices": "Saved devices",
+  "home.moreActions": "More actions"
 }
