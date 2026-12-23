@@ -1,4 +1,4 @@
-//! Industrial multi-peer QUIC ServerHub & Client runtime:
+//! Industrial multi-peer QUIC `ServerHub` & Client runtime:
 //! 1. Latest-only motion slot separate from ordered control (stale cumulative
 //!    motion is replaced, never replayed; 250/s coalescing cap, zero idle latency)
 //! 2. Exponential-backoff auto-reconnect supervisor + silence fail-safe watchdog + live RTT;
@@ -72,8 +72,8 @@ pub(crate) struct LivePeerMetric {
     pub motion_coalesced: u64,
     /// Whether the latest `EnterScreen` to this peer has been acked.
     pub enter_acked: bool,
-    /// Cumulative native injection failures on this machine (SendInput +
-    /// SetCursorPos); nonzero while controlling a peer means Windows is
+    /// Cumulative native injection failures on this machine (`SendInput` +
+    /// `SetCursorPos`); nonzero while controlling a peer means Windows is
     /// blocking synthetic input (e.g. elevated target window).
     pub injection_failures: u64,
 }
@@ -240,11 +240,8 @@ fn parse_policy_direction(dir: &str) -> TransferPolicyDirection {
 fn transfer_policy_from_settings(settings: &AppSettings) -> TransferPolicy {
     TransferPolicy {
         direction: parse_policy_direction(&settings.file_transfer_direction),
-        max_file_bytes: if settings.max_file_mb == 0 {
-            None
-        } else {
-            Some(u64::from(settings.max_file_mb).saturating_mul(1024 * 1024))
-        },
+        max_file_bytes: (settings.max_file_mb != 0)
+            .then(|| u64::from(settings.max_file_mb).saturating_mul(1024 * 1024)),
         blocked_extensions: settings.blocked_extensions.clone(),
     }
 }
@@ -464,18 +461,14 @@ impl ServerHub {
 
                 if let Some(payload) = maybe_payload {
                     let digest = hash_clipboard_payload(&payload);
-                    let changed = hub
-                        .last_clipboard_hash
-                        .lock()
-                        .map(|mut prev| {
-                            if *prev == Some(digest) {
-                                false
-                            } else {
-                                *prev = Some(digest);
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
+                    let changed = hub.last_clipboard_hash.lock().is_ok_and(|mut prev| {
+                        if *prev == Some(digest) {
+                            false
+                        } else {
+                            *prev = Some(digest);
+                            true
+                        }
+                    });
                     if changed {
                         hub.broadcast_clipboard(&payload, None);
                     }
@@ -625,7 +618,8 @@ impl ServerHub {
                         } else if pending.tracker.due_retry(now_ms) {
                             pending.tracker.mark_retried(now_ms);
                             resend = true;
-                            if pending.tracker.retries() == 1 || pending.tracker.retries() % 20 == 0
+                            if pending.tracker.retries() == 1
+                                || pending.tracker.retries().is_multiple_of(20)
                             {
                                 log_line(
                                     LogLevel::Warn,
@@ -1077,10 +1071,10 @@ impl ServerHub {
         self.ensure_clipboard_watcher(state.clone());
 
         let hub_bg = self.clone();
-        let pid_bg = peer_id_hex.clone();
+        let pid_bg = peer_id_hex;
         let edge_tx = self.edge_hit_tx.clone();
         let remote_label = remote_name.clone();
-        let state_bg = state.clone();
+        let state_bg = state;
 
         tauri::async_runtime::spawn(async move {
             let mut active_ep = Some(endpoint);
@@ -1672,7 +1666,7 @@ pub(crate) async fn run_client_session(
         let dc = data_chan.clone();
         let clip_rx = Arc::clone(&clip_backend);
         let hash_rx = Arc::clone(&last_clip_hash);
-        let dst_dir = downloads_dir.clone();
+        let dst_dir = downloads_dir;
         let app_rx_base = app.clone();
         let state_rx = state.clone();
         tauri::async_runtime::spawn(async move {
@@ -1787,8 +1781,8 @@ pub(crate) async fn run_client_session(
                         if !MotionDatagram::is_newer_seq(d.seq, last_seq) {
                             continue;
                         }
-                        let dx = (d.acc_x - prev_x).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                        let dy = (d.acc_y - prev_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                        let dx = (d.acc_x - prev_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        let dy = (d.acc_y - prev_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                         let sdx = d.acc_scroll_x.wrapping_sub(prev_sx);
                         let sdy = d.acc_scroll_y.wrapping_sub(prev_sy);
                         last_seq = d.seq;
@@ -1814,11 +1808,8 @@ pub(crate) async fn run_client_session(
                             }
                             continue;
                         }
-                        let move_result = if dx != 0 || dy != 0 {
-                            Some(injector.move_cursor_delta(dx, dy))
-                        } else {
-                            None
-                        };
+                        let move_result =
+                            (dx != 0 || dy != 0).then(|| injector.move_cursor_delta(dx, dy));
                         if let Some(Err(err)) = &move_result {
                             inject_failures = inject_failures.saturating_add(1);
                             if is_log_worthy_count(inject_failures) {
@@ -2024,17 +2015,14 @@ pub(crate) async fn run_client_session(
                     .and_then(|mut g| g.as_mut().and_then(|c| c.poll_change().ok().flatten()));
                 if let Some(payload) = maybe_payload {
                     let digest = hash_clipboard_payload(&payload);
-                    let changed = last_clip_hash
-                        .lock()
-                        .map(|mut prev| {
-                            if *prev == Some(digest) {
-                                false
-                            } else {
-                                *prev = Some(digest);
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
+                    let changed = last_clip_hash.lock().is_ok_and(|mut prev| {
+                        if *prev == Some(digest) {
+                            false
+                        } else {
+                            *prev = Some(digest);
+                            true
+                        }
+                    });
                     if changed {
                         let dc = data_chan.clone();
                         tauri::async_runtime::spawn(async move {

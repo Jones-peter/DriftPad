@@ -184,8 +184,8 @@ async fn connect_by_connection_number(
             (c, pid)
         }
         Err(_) => match ep.connect_and_request_pairing(remote_addr).await {
-            Ok((peer, confirmation_code)) => {
-                let _ = confirmation_code; // shown on the host prompt; see pairing docs
+            // The confirmation code is shown on the host prompt; see pairing docs.
+            Ok((peer, _confirmation_code)) => {
                 let _ = trust.save_to_dir(data_dir);
                 bridge.embedded_state.set_role_server();
                 let _ = bridge
@@ -507,8 +507,8 @@ pub fn run() -> Result<(), tauri::Error> {
             }
         })
         .setup(move |app| {
-            let listener_state = quic_state.clone();
-            let discovered_handle = Arc::clone(&shared_discovered);
+            let listener_state = quic_state;
+            let discovered_handle = shared_discovered;
             let client_app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let data_dir = listener_state.data_dir().to_path_buf();
@@ -557,7 +557,7 @@ pub fn run() -> Result<(), tauri::Error> {
                             if let Ok(src) = src_map.read()
                                 && let Ok(mut dst) = dst_map.write()
                             {
-                                *dst = src.clone();
+                                dst.clone_from(&src);
                             }
                         }
                     });
