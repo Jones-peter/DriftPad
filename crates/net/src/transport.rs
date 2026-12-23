@@ -21,7 +21,8 @@ use quinn::{Endpoint, IdleTimeout, TransportConfig};
 use crate::error::NetError;
 use crate::identity::{CertFingerprint, DeviceIdentity};
 use crate::pairing::{
-    pair_as_client, pair_as_server, pair_as_server_with_prefix, peer_cert_fingerprint,
+    handle_pairing_request_as_server, pair_as_client, pair_as_server, pair_as_server_with_prefix,
+    peer_cert_fingerprint, request_pairing_as_client,
 };
 use crate::trust::{
     DriftpadClientCertVerifier, DriftpadServerCertVerifier, PairingGate, TrustStore, TrustedPeer,
@@ -31,6 +32,8 @@ use crate::trust::{
 const ALPN_DRIFTPAD: &[u8] = b"driftpad/1";
 const CONTROL_STREAM_PREFACE: &[u8; 2] = b"D1";
 const FILE_STREAM_PREFACE: &[u8; 2] = b"F1";
+/// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
+const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
 const CLIPBOARD_STREAM_PRIORITY: i32 = 10;
 const FILE_STREAM_PRIORITY: i32 = -50;
@@ -50,8 +53,8 @@ pub struct LatencySummary {
 
 fn build_transport_config() -> Result<Arc<TransportConfig>, NetError> {
     let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(250)));
-    let idle = IdleTimeout::try_from(Duration::from_millis(1_500))
+    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    let idle = IdleTimeout::try_from(Duration::from_secs(10))
         .map_err(|e| NetError::Quic(format!("invalid idle timeout: {e}")))?;
     transport.max_idle_timeout(Some(idle));
     transport.datagram_receive_buffer_size(Some(65_536));
@@ -190,6 +193,38 @@ impl QuicEndpoint {
         }
     }
 
+    /// Connects to `remote_addr` and requests pairing; the host user must
+    /// explicitly accept the prompt on their machine (30 s). Returns the
+    /// pinned peer and the confirmation code shown on the host.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] on decline/timeout/rate-limit or connection failure.
+    pub async fn connect_and_request_pairing(
+        &self,
+        remote_addr: SocketAddr,
+    ) -> Result<(TrustedPeer, String), NetError> {
+        let pairing_cfg = build_client_config(&self.identity, self.trust_store.clone(), true)?;
+        let connecting = self
+            .endpoint
+            .connect_with(pairing_cfg, remote_addr, "driftpad.local")
+            .map_err(|e| NetError::Quic(format!("connect_with failed: {e}")))?;
+        let conn = connecting
+            .await
+            .map_err(|e| NetError::Quic(format!("QUIC pairing handshake failed: {e}")))?;
+        let result =
+            request_pairing_as_client(&conn, &self.identity, &self.trust_store).await;
+        conn.close(0u32.into(), b"pairing_done");
+        match result {
+            Ok((peer, _)) if !self.trust_store.is_allowed_by_policy(&peer.fingerprint) => {
+                let _ = self.trust_store.revoke_fingerprint(&peer.fingerprint);
+                Err(NetError::PairingFailed(
+                    "peer key is not in organization allow-list",
+                ))
+            }
+            other => other,
+        }
+    }
+
     /// Accepts one incoming QUIC connection and runs server-side channel-bound SPAKE2 pairing.
     ///
     /// # Errors
@@ -314,7 +349,40 @@ impl QuicEndpoint {
             return Err(NetError::UntrustedPeer);
         }
 
+        if &first_two == PAIRING_STREAM_PREFACE {
+            // Consent pairing: host user must accept the prompt. This is the
+            // only way an unknown peer can pair without a one-time code;
+            // the broadcast 9-digit number is an identifier, never a secret.
+            let result = handle_pairing_request_as_server(
+                &conn,
+                send,
+                recv,
+                &self.identity,
+                &self.trust_store,
+                &self.pairing_gate,
+            )
+            .await;
+            return match result {
+                Ok(peer) if !self.trust_store.is_allowed_by_policy(&peer.fingerprint) => {
+                    let _ = self.trust_store.revoke_fingerprint(&peer.fingerprint);
+                    conn.close(1u32.into(), b"policy_denied");
+                    Err(NetError::PairingFailed(
+                        "peer key is not in organization allow-list",
+                    ))
+                }
+                Ok(peer) => Ok(IncomingQuicEvent::Paired(peer)),
+                Err(err) => {
+                    conn.close(1u32.into(), b"pairing_failed");
+                    Err(err)
+                }
+            };
+        }
+
         if self.pairing_gate.is_open() {
+            // Legacy raw SPAKE2 hello, honoured only while the host has a
+            // one-time 6-digit window open. Old clients using the broadcast
+            // 9-digit number as the password are rejected here (no window,
+            // or wrong code) and must upgrade to consent pairing.
             let result = pair_as_server_with_prefix(
                 &conn,
                 send,

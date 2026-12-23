@@ -11,23 +11,23 @@ fn default_file_transfer_direction() -> String {
     "bidirectional".to_owned()
 }
 
-/// User-configurable Driftpad settings across all 7 UI categories.
+fn default_pointer_gain_percent() -> u32 {
+    driftpad_platform::DEFAULT_POINTER_GAIN_PERCENT
+}
+
+/// User-configurable Driftpad settings. Every field here must change
+/// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Corner dead-zone in logical DIPs (default `8`).
     pub corner_dead_zone_dip: i32,
-    /// Optional edge switch delay in milliseconds (`0` = instant).
-    pub switch_delay_ms: u32,
-    /// Require double-tapping a screen edge before switching.
-    pub double_tap_edge: bool,
-    /// Lock cursor to the current screen.
-    pub lock_cursor_to_screen: bool,
-    /// Prevent accidental switching while a fullscreen app or game is active.
-    pub fullscreen_protection: bool,
-    /// Translate Ctrl <-> Cmd shortcuts between Windows/Linux and macOS.
-    pub translate_ctrl_cmd: bool,
     /// Invert scroll direction on remote clients.
     pub natural_scroll: bool,
+    /// Remote pointer gain in percent (`175` = 1.75x raw counts to pixels,
+    /// clamped to 25..=400 when applied). Raw mouse counts are unaccelerated,
+    /// so 100 feels much slower than the local Windows pointer.
+    #[serde(default = "default_pointer_gain_percent")]
+    pub pointer_gain_percent: u32,
     /// Clipboard sync direction (`bidirectional`, `send_only`, `receive_only`, `off`).
     pub clipboard_direction: String,
     /// Maximum clipboard payload size in MiB.
@@ -47,26 +47,17 @@ pub struct AppSettings {
     pub lan_discovery_enabled: bool,
     /// Automatically reconnect to paired peers after sleep or brief network drops.
     pub auto_reconnect: bool,
-    /// Human-readable local panic hotkey label.
+    /// Display label for the fixed panic hotkey (Ctrl+Alt+Shift+Esc,
+    /// hardcoded in the session bridge; not user-rebindable).
     pub panic_hotkey: String,
-    /// UI theme (`dark` or `light`).
-    pub theme: String,
-    /// Launch Driftpad automatically at sign-in.
-    pub autostart: bool,
-    /// Show cursor "find me" ripple on edge crossing.
-    pub cursor_ripple: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             corner_dead_zone_dip: 8,
-            switch_delay_ms: 0,
-            double_tap_edge: false,
-            lock_cursor_to_screen: false,
-            fullscreen_protection: true,
-            translate_ctrl_cmd: true,
             natural_scroll: false,
+            pointer_gain_percent: default_pointer_gain_percent(),
             clipboard_direction: "bidirectional".to_owned(),
             clipboard_max_mb: 32,
             file_transfer_direction: default_file_transfer_direction(),
@@ -76,9 +67,6 @@ impl Default for AppSettings {
             lan_discovery_enabled: true,
             auto_reconnect: true,
             panic_hotkey: "Ctrl+Alt+Shift+Esc".to_owned(),
-            theme: "light".to_owned(),
-            autostart: false,
-            cursor_ripple: true,
         }
     }
 }
@@ -149,13 +137,10 @@ pub fn detect_machine_name() -> String {
 /// Persistent daemon configuration saved to `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonPersistentConfig {
-    /// Schema version (`2` enforces light-theme default migration from v0.1.0 configs).
     #[serde(default)]
     pub config_schema: u32,
     /// Operating role (`"server"` or `"client"` — derived automatically on connect).
     pub role: String,
-    /// Whether the user has completed the sub-60s onboarding wizard.
-    pub onboarding_completed: bool,
     /// Local computer display name.
     pub machine_name: String,
     /// Arranged monitors on the virtual desk.
@@ -226,7 +211,6 @@ impl DaemonPersistentConfig {
         Self {
             config_schema: 3,
             role: "server".to_owned(),
-            onboarding_completed: true,
             machine_name: host_name,
             desk_monitors,
             settings: AppSettings::default(),
@@ -242,7 +226,6 @@ impl DaemonPersistentConfig {
         {
             let mut changed = false;
             if parsed.config_schema < 2 {
-                parsed.settings.theme = "light".to_owned();
                 changed = true;
             }
             if parsed.config_schema < 3 || parsed.machine_name == "This computer" {
@@ -279,6 +262,75 @@ impl DaemonPersistentConfig {
     }
 }
 
+/// Result of validating `dir/config.json` without mutating anything
+/// (used by `driftpad doctor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCheck {
+    /// No config file yet; defaults will be generated on first run.
+    Missing,
+    /// Config parses and passes sanity checks.
+    Ok {
+        /// Schema version found in the file.
+        config_schema: u32,
+        /// Configured QUIC UDP listen port.
+        listen_port: u16,
+    },
+    /// Config exists but is unusable; payload is the human-readable reason.
+    Invalid(String),
+}
+
+/// Validates `dir/config.json` read-only: JSON shape plus field sanity
+/// (non-zero listen port, known direction strings, bounded dead zone).
+#[must_use]
+pub fn check_config_file(dir: &Path) -> ConfigCheck {
+    let path = dir.join("config.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return ConfigCheck::Missing,
+        Err(err) => return ConfigCheck::Invalid(format!("cannot read config.json: {err}")),
+    };
+    let parsed: DaemonPersistentConfig = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => return ConfigCheck::Invalid(format!("config.json does not parse: {err}")),
+    };
+    let s = &parsed.settings;
+    if s.listen_port == 0 {
+        return ConfigCheck::Invalid("settings.listen_port must not be 0".to_owned());
+    }
+    for (name, value) in [
+        ("clipboard_direction", &s.clipboard_direction),
+        ("file_transfer_direction", &s.file_transfer_direction),
+    ] {
+        if !matches!(
+            value.as_str(),
+            "bidirectional" | "send_only" | "receive_only" | "off"
+        ) {
+            return ConfigCheck::Invalid(format!("settings.{name} has unknown value {value:?}"));
+        }
+    }
+    if !(driftpad_platform::MIN_POINTER_GAIN_PERCENT
+        ..=driftpad_platform::MAX_POINTER_GAIN_PERCENT)
+        .contains(&s.pointer_gain_percent)
+    {
+        return ConfigCheck::Invalid(format!(
+            "settings.pointer_gain_percent {} is outside {}..={}",
+            s.pointer_gain_percent,
+            driftpad_platform::MIN_POINTER_GAIN_PERCENT,
+            driftpad_platform::MAX_POINTER_GAIN_PERCENT
+        ));
+    }
+    if !(0..=48).contains(&s.corner_dead_zone_dip) {
+        return ConfigCheck::Invalid(format!(
+            "settings.corner_dead_zone_dip {} is outside 0..=48",
+            s.corner_dead_zone_dip
+        ));
+    }
+    ConfigCheck::Ok {
+        config_schema: parsed.config_schema,
+        listen_port: s.listen_port,
+    }
+}
+
 /// Redacted diagnostics bundle containing zero keys, clipboard data, or file contents.
 #[derive(Debug, Clone, Serialize)]
 pub struct RedactedDiagnostics {
@@ -296,4 +348,127 @@ pub struct RedactedDiagnostics {
     pub platform: PlatformSupportReport,
     /// Non-sensitive settings flags.
     pub settings: AppSettings,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{AppSettings, ConfigCheck, DaemonPersistentConfig, check_config_file};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("driftpad-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_settings_are_sane() {
+        let s = AppSettings::default();
+        assert_eq!(s.listen_port, 24800);
+        assert_eq!(s.clipboard_direction, "bidirectional");
+        assert!(s.lan_discovery_enabled && s.auto_reconnect);
+    }
+
+    #[test]
+    fn config_round_trips_through_json_and_disk() {
+        let dir = temp_dir("roundtrip");
+        let mut cfg = DaemonPersistentConfig::default_with_detected_monitors();
+        cfg.machine_name = "TestBox".to_owned();
+        cfg.settings.natural_scroll = true;
+        cfg.save_to_dir(&dir).unwrap();
+        let loaded = DaemonPersistentConfig::load_or_default(&dir);
+        assert_eq!(loaded.machine_name, "TestBox");
+        assert!(loaded.settings.natural_scroll);
+        assert_eq!(
+            check_config_file(&dir),
+            ConfigCheck::Ok {
+                config_schema: cfg.config_schema,
+                listen_port: 24800
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_with_removed_fields_still_parses() {
+        // Older builds wrote onboarding_completed / placebo settings;
+        // serde must ignore unknown fields instead of resetting config.
+        let dir = temp_dir("legacy");
+        let cfg = DaemonPersistentConfig::default_with_detected_monitors();
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value["onboarding_completed"] = serde_json::json!(true);
+        value["settings"]["theme"] = serde_json::json!("dark");
+        value["settings"]["autostart"] = serde_json::json!(true);
+        std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
+        assert!(matches!(check_config_file(&dir), ConfigCheck::Ok { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_config_file_reports_missing_and_invalid() {
+        let dir = temp_dir("invalid");
+        assert_eq!(check_config_file(&dir), ConfigCheck::Missing);
+        std::fs::write(dir.join("config.json"), "{not json").unwrap();
+        assert!(matches!(check_config_file(&dir), ConfigCheck::Invalid(_)));
+
+        let mut cfg = DaemonPersistentConfig::default_with_detected_monitors();
+        cfg.settings.listen_port = 0;
+        cfg.save_to_dir(&dir).unwrap();
+        assert!(matches!(check_config_file(&dir), ConfigCheck::Invalid(_)));
+
+        cfg.settings.listen_port = 24800;
+        cfg.settings.clipboard_direction = "sideways".to_owned();
+        cfg.save_to_dir(&dir).unwrap();
+        assert!(matches!(check_config_file(&dir), ConfigCheck::Invalid(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_settings_json_uses_field_defaults() {
+        // file_transfer_direction / max_file_mb / blocked_extensions are
+        // serde-defaulted so pre-existing configs missing them still load.
+        let dir = temp_dir("partial");
+        let cfg = DaemonPersistentConfig::default_with_detected_monitors();
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        let settings = value["settings"].as_object_mut().unwrap();
+        settings.remove("file_transfer_direction");
+        settings.remove("max_file_mb");
+        settings.remove("blocked_extensions");
+        std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
+        let loaded = DaemonPersistentConfig::load_or_default(&dir);
+        assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
+        assert_eq!(loaded.settings.max_file_mb, 0);
+        assert!(loaded.settings.blocked_extensions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pointer_gain_tests {
+    use super::AppSettings;
+
+    #[test]
+    fn pointer_gain_defaults_and_old_configs_still_load() {
+        assert_eq!(AppSettings::default().pointer_gain_percent, 175);
+        // Config written before pointer_gain_percent existed.
+        let old = r#"{
+            "corner_dead_zone_dip": 8,
+            "natural_scroll": false,
+            "clipboard_direction": "bidirectional",
+            "clipboard_max_mb": 32,
+            "listen_port": 24800,
+            "lan_discovery_enabled": true,
+            "auto_reconnect": true,
+            "panic_hotkey": "Ctrl+Alt+Shift+Esc"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(old).expect("old config parses");
+        assert_eq!(parsed.pointer_gain_percent, 175);
+        let mut custom = AppSettings::default();
+        custom.pointer_gain_percent = 250;
+        let round_trip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).expect("serialize"))
+                .expect("round trip parses");
+        assert_eq!(round_trip.pointer_gain_percent, 250);
+    }
 }

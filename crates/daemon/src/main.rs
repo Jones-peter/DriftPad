@@ -2,7 +2,9 @@
 
 use std::process::ExitCode;
 
-use driftpad_daemon::{DaemonIpcState, serve_one_ipc_request, snapshot};
+use driftpad_daemon::{
+    DaemonIpcState, LogLevel, init_logging_for_data_dir, log_line, serve_one_ipc_request, snapshot,
+};
 use driftpad_net::{PairingGate, TrustStore};
 use driftpad_platform::{
     IpcEndpointConfig, LocalIpcListener, default_data_dir, probe_service_privilege,
@@ -55,18 +57,26 @@ async fn main() -> ExitCode {
 
 async fn run_daemon() -> ExitCode {
     let data_dir = default_data_dir();
+    // Structured file logging: <data_dir>/logs/driftpad.log, size-rotated,
+    // level via DRIFTPAD_LOG (default info). See crates/daemon/src/logging.rs.
+    init_logging_for_data_dir(&data_dir);
+    log_line(
+        LogLevel::Info,
+        "driftpadd",
+        &format!("starting (data_dir={})", data_dir.display()),
+    );
     let config = IpcEndpointConfig::default_for_user();
     let token = match config.load_or_create_token() {
         Ok(tok) => tok,
         Err(err) => {
-            eprintln!("failed to initialize local IPC token: {err}");
+            log_line(LogLevel::Error, "driftpadd", &format!("failed to initialize local IPC token: {err}"));
             return ExitCode::FAILURE;
         }
     };
     let trust_store = match TrustStore::load_from_dir(&data_dir) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("failed to load trust store: {err}");
+            log_line(LogLevel::Error, "driftpadd", &format!("failed to load trust store: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -74,21 +84,21 @@ async fn run_daemon() -> ExitCode {
     let mut listener = match LocalIpcListener::bind(&config) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("failed to bind local IPC listener: {err}");
+            log_line(LogLevel::Error, "driftpadd", &format!("failed to bind local IPC listener: {err}"));
             return ExitCode::FAILURE;
         }
     };
 
-    println!("driftpadd listening on local IPC ({})", config.address);
+    log_line(LogLevel::Info, "driftpadd", &format!("listening on local IPC ({})", config.address));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                println!("driftpadd shutting down cleanly");
+                log_line(LogLevel::Info, "driftpadd", "shutting down cleanly (ctrl-c)");
                 return ExitCode::SUCCESS;
             }
             res = serve_one_ipc_request(&mut listener, &state) => {
                 if let Err(err) = res {
-                    eprintln!("IPC request error: {err}");
+                    log_line(LogLevel::Warn, "driftpadd", &format!("IPC request error: {err}"));
                 }
             }
         }

@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use driftpad_net::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DeviceIdentity, PairingGate, TrustStore, TrustedPeer,
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{AuditEventKind, AuditLogger};
 use crate::config::{DaemonPersistentConfig, RedactedDiagnostics, apply_managed_policy};
 use crate::snapshot;
+use driftpad_core::{InputCounters, InputCountersSnapshot};
 
 /// Authenticated IPC request envelope sent over Named Pipe / Unix Domain Socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +82,45 @@ pub enum DaemonCommand {
     },
 }
 
+
+/// Health/status snapshot surfaced over IPC, CLI `status`, and the UI.
+///
+/// RTT is per-peer and lives in the desktop bridge's live metrics; this
+/// struct carries the daemon-side facts: uptime, peer counts, listener
+/// state, and cumulative input counters (zero until the session bridge
+/// increments the shared [`InputCounters`] — see ARCHITECTURE.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HealthStatus {
+    /// Seconds since this daemon/IPC state was created.
+    pub uptime_secs: u64,
+    /// Paired (non-revoked) peers in the trust store.
+    pub paired_peers: usize,
+    /// Revoked peers retained in the trust store.
+    pub revoked_peers: usize,
+    /// Whether the QUIC UDP listener is bound (desktop-embedded mode).
+    pub quic_listening: bool,
+    /// Cumulative motion datagrams forwarded.
+    pub input_motion_datagrams: u64,
+    /// Cumulative key events forwarded.
+    pub input_key_events: u64,
+    /// Cumulative mouse button events forwarded.
+    pub input_button_events: u64,
+    /// Cumulative ordered control messages forwarded.
+    pub input_control_messages: u64,
+}
+
+impl From<InputCountersSnapshot> for HealthStatus {
+    fn from(c: InputCountersSnapshot) -> Self {
+        Self {
+            input_motion_datagrams: c.motion_datagrams,
+            input_key_events: c.key_events,
+            input_button_events: c.button_events,
+            input_control_messages: c.control_messages,
+            ..Self::default()
+        }
+    }
+}
+
 /// Serializable monitor summary returned over local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSummary {
@@ -118,6 +158,9 @@ pub enum IpcResponse {
         state: String,
         /// Whether a one-time pairing window is currently open.
         pairing_open: bool,
+        /// Uptime, peer counts, listener state, input counters.
+        #[serde(default)]
+        health: HealthStatus,
     },
     /// Complete Desktop UI snapshot.
     UiSnapshot {
@@ -149,6 +192,9 @@ pub enum IpcResponse {
         quic_listening: bool,
         /// Optional diagnostic error if binding the QUIC UDP port failed.
         quic_error: Option<String>,
+        /// Uptime, peer counts, listener state, input counters.
+        #[serde(default)]
+        health: HealthStatus,
     },
     /// Local monitor list.
     Monitors {
@@ -218,6 +264,8 @@ pub struct DaemonIpcState {
     connection_number: String,
     quic_listening: Arc<AtomicBool>,
     quic_error: Arc<RwLock<Option<String>>>,
+    started_at: Instant,
+    input_counters: Arc<InputCounters>,
 }
 
 impl DaemonIpcState {
@@ -260,6 +308,8 @@ impl DaemonIpcState {
             connection_number,
             quic_listening: Arc::new(AtomicBool::new(false)),
             quic_error: Arc::new(RwLock::new(None)),
+            started_at: Instant::now(),
+            input_counters: Arc::new(InputCounters::new()),
         }
     }
 
@@ -461,6 +511,33 @@ impl DaemonIpcState {
         &self.data_dir
     }
 
+
+    /// Seconds since this state was created (process uptime proxy).
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Shared input counters for the session bridge to increment.
+    #[must_use]
+    pub fn input_counters(&self) -> Arc<InputCounters> {
+        Arc::clone(&self.input_counters)
+    }
+
+    /// Current health snapshot (uptime, peers, listener, input counters).
+    #[must_use]
+    pub fn health(&self) -> HealthStatus {
+        let peers = self.trust_store.list_peers();
+        let revoked = peers.iter().filter(|p| p.revoked).count();
+        HealthStatus {
+            uptime_secs: self.uptime_secs(),
+            paired_peers: peers.len() - revoked,
+            revoked_peers: revoked,
+            quic_listening: self.quic_listening.load(Ordering::Acquire),
+            ..HealthStatus::from(self.input_counters.snapshot())
+        }
+    }
+
     /// Evaluates one authenticated IPC envelope and produces a response.
     #[must_use]
     pub fn handle(&self, envelope: IpcEnvelope) -> IpcResponse {
@@ -482,6 +559,7 @@ impl DaemonIpcState {
                     role,
                     state: format!("{:?}", info.state),
                     pairing_open: self.pairing_gate.is_open(),
+                    health: self.health(),
                 }
             }
             DaemonCommand::GetUiSnapshot => {
@@ -513,6 +591,7 @@ impl DaemonIpcState {
                     local_lan_address,
                     quic_listening: self.quic_listening.load(Ordering::Acquire),
                     quic_error,
+                    health: self.health(),
                 }
             }
             DaemonCommand::SaveConfig { mut config } => {
@@ -621,6 +700,11 @@ impl DaemonIpcState {
                 }
             }
             DaemonCommand::PanicRelease => {
+                crate::logging::log_line(
+                    crate::logging::LogLevel::Info,
+                    "daemon.ipc",
+                    "panic release: pairing gate closed, control returned locally",
+                );
                 self.pairing_gate.close();
                 IpcResponse::Ok {
                     message: "fail-safe local release complete".to_owned(),

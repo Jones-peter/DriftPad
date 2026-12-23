@@ -81,7 +81,7 @@ pub fn probe_current_session() -> PlatformSupportReport {
             can_capture_input: true,
             can_inject_input: true,
             can_sync_clipboard: true,
-            can_native_drag: true,
+            can_native_drag: false,
             required_permissions: Vec::new(),
             notes,
         }

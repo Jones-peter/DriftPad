@@ -247,13 +247,58 @@ struct PairingWindowState {
     consumed: bool,
 }
 
+/// A pairing request waiting for the host user to accept or reject it.
+/// Surfaced to the UI; contains no secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPairingRequest {
+    /// Monotonic id the UI passes back to accept/reject this exact request.
+    pub id: u64,
+    /// Display name claimed by the requesting peer.
+    pub peer_name: String,
+    /// Full BLAKE3 fingerprint (hex) of the requesting peer's TLS cert.
+    pub fingerprint_hex: String,
+    /// Source `ip:port` of the requesting peer.
+    pub remote_address: String,
+    /// 6-digit confirmation code derived from both fingerprints and the TLS
+    /// channel binding; the initiator sees the same code, so the user can
+    /// verify they match before accepting.
+    pub confirmation_code: String,
+    /// Unix timestamp (seconds) after which this request auto-rejects.
+    pub expires_at_unix_s: u64,
+}
+
+struct PendingConsent {
+    request: PendingPairingRequest,
+    expires_at: Instant,
+    responder: tokio::sync::oneshot::Sender<bool>,
+}
+
+impl core::fmt::Debug for PendingConsent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingConsent")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct PairingGateInner {
     one_time: Option<PairingWindowState>,
-    permanent_connection_code: Option<String>,
+    /// Consent prompts are only surfaced when explicitly enabled by the
+    /// host app (the desktop listener); other endpoints stay closed.
+    consent_enabled: bool,
+    consent_timeout: Duration,
+    pending: Option<PendingConsent>,
+    next_request_id: u64,
+    rate_limiter: crate::rate_limit::PairingRateLimiter,
 }
 
-/// Thread-safe, expiring, rate-limited gate for one-time 6-digit or permanent 9-digit SPAKE2 pairing.
+/// Thread-safe pairing gate: host-consent prompts plus an optional
+/// short-lived one-time 6-digit SPAKE2 window, both rate-limited per peer.
+///
+/// The 9-digit Connection Number is a public identifier only and is
+/// deliberately **not** accepted here as a pairing secret anymore
+/// (previously it was a permanent SPAKE2 password broadcast on the LAN).
 #[derive(Debug, Clone)]
 pub struct PairingGate {
     inner: Arc<Mutex<PairingGateInner>>,
@@ -264,35 +309,186 @@ impl Default for PairingGate {
         Self {
             inner: Arc::new(Mutex::new(PairingGateInner {
                 one_time: None,
-                permanent_connection_code: None,
+                consent_enabled: false,
+                consent_timeout: Duration::from_secs(
+                    driftpad_protocol::PAIRING_CONSENT_TIMEOUT_SECS,
+                ),
+                pending: None,
+                next_request_id: 1,
+                rate_limiter: crate::rate_limit::PairingRateLimiter::new(),
             })),
         }
     }
 }
 
 impl PairingGate {
-    /// Creates a closed pairing gate.
+    /// Creates a closed pairing gate (no code window, consent disabled).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Enables permanent LAN Connection Number pairing (9 ASCII digits) without closing on use.
+    /// Enables/disables surfacing consent prompts for unknown peers.
+    /// The desktop listener enables this; the prompt itself (accept within
+    /// the timeout, rate-limited) is the security boundary.
+    pub fn set_consent_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.consent_enabled = enabled;
+            if !enabled {
+                guard.pending = None;
+            }
+        }
+    }
+
+    /// Returns `true` if consent prompts are enabled on this gate.
+    #[must_use]
+    pub fn consent_enabled(&self) -> bool {
+        self.inner.lock().map(|g| g.consent_enabled).unwrap_or(false)
+    }
+
+    /// Overrides the consent prompt timeout (default 30 s; tests use less).
+    pub fn set_consent_timeout(&self, timeout: Duration) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.consent_timeout = timeout;
+        }
+    }
+
+    /// Current consent prompt timeout.
+    #[must_use]
+    pub fn consent_timeout(&self) -> Duration {
+        self.inner
+            .lock()
+            .map(|g| g.consent_timeout)
+            .unwrap_or_else(|_| Duration::from_secs(driftpad_protocol::PAIRING_CONSENT_TIMEOUT_SECS))
+    }
+
+    /// Returns `true` if an unpinned peer may complete the TLS handshake in
+    /// order to *request* pairing (one-time window open or consent on).
+    /// This grants no trust by itself: pinning still requires the code or
+    /// an explicit host accept, and pinned-session checks run afterwards.
+    #[must_use]
+    pub fn accepts_unpinned(&self) -> bool {
+        self.is_open() || self.consent_enabled()
+    }
+
+    /// Rate-limit check for a pairing attempt from `key` (peer fingerprint
+    /// hex and/or source IP). Records the attempt when allowed.
     ///
     /// # Errors
-    /// Returns [`NetError::PairingFailed`] if `digits` is not 9 ASCII digits.
-    pub fn enable_permanent_connection_number(&self, digits: &str) -> Result<(), NetError> {
-        let clean: String = digits.chars().filter(char::is_ascii_digit).collect();
-        if clean.len() != 9 {
-            return Err(NetError::PairingFailed(
-                "connection number must be 9 ASCII digits",
-            ));
+    /// Returns the remaining wait if the key is rate-limited/locked out.
+    pub fn check_pairing_attempt(&self, key: &str) -> Result<(), Duration> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Err(Duration::from_secs(60));
+        };
+        guard
+            .rate_limiter
+            .check_and_record_attempt(key, Instant::now())
+    }
+
+    /// Records a failed/declined/timed-out pairing attempt for `key`,
+    /// counting towards its lockout.
+    pub fn record_pairing_failure(&self, key: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rate_limiter.record_failure(key, Instant::now());
         }
+    }
+
+    /// Clears rate-limit history for `key` after a successful pairing.
+    pub fn record_pairing_success(&self, key: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rate_limiter.record_success(key);
+        }
+    }
+
+    /// Registers a consent request for the UI to surface. Only one prompt
+    /// may be pending at a time (prompt-spam protection).
+    ///
+    /// # Errors
+    /// Returns [`NetError::PairingClosed`] if consent is disabled or another
+    /// request is already pending.
+    pub fn begin_consent_request(
+        &self,
+        peer_name: String,
+        fingerprint_hex: String,
+        remote_address: String,
+        confirmation_code: String,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<bool>), NetError> {
         let Ok(mut guard) = self.inner.lock() else {
             return Err(NetError::PairingClosed);
         };
-        guard.permanent_connection_code = Some(clean);
-        Ok(())
+        if !guard.consent_enabled {
+            return Err(NetError::PairingClosed);
+        }
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| Instant::now() < p.expires_at)
+        {
+            return Err(NetError::PairingFailed("another pairing request is pending"));
+        }
+        let id = guard.next_request_id;
+        guard.next_request_id = guard.next_request_id.wrapping_add(1).max(1);
+        let timeout = guard.consent_timeout;
+        let expires_at_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .saturating_add(timeout.as_secs());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        guard.pending = Some(PendingConsent {
+            request: PendingPairingRequest {
+                id,
+                peer_name,
+                fingerprint_hex,
+                remote_address,
+                confirmation_code,
+                expires_at_unix_s,
+            },
+            expires_at: Instant::now() + timeout,
+            responder: tx,
+        });
+        Ok((id, rx))
+    }
+
+    /// The currently pending consent request, if any and not expired.
+    #[must_use]
+    pub fn pending_request(&self) -> Option<PendingPairingRequest> {
+        let mut guard = self.inner.lock().ok()?;
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.expires_at)
+        {
+            guard.pending = None;
+        }
+        guard.pending.as_ref().map(|p| p.request.clone())
+    }
+
+    /// Resolves the pending request `id` with the host user's decision.
+    /// Returns `false` if there is no such (unexpired) pending request.
+    pub fn resolve_consent(&self, id: u64, accept: bool) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let matches = guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.request.id == id && Instant::now() < p.expires_at);
+        if !matches {
+            return false;
+        }
+        if let Some(pending) = guard.pending.take() {
+            let _ = pending.responder.send(accept);
+        }
+        true
+    }
+
+    /// Drops the pending request `id` without a decision (timeout/cancel).
+    pub fn cancel_consent(&self, id: u64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.pending.as_ref().is_some_and(|p| p.request.id == id)
+        {
+            guard.pending = None;
+        }
     }
 
     /// Opens a one-time pairing window for `code` (must be 6 ASCII digits) with `ttl` and `max_attempts`.
@@ -318,32 +514,30 @@ impl PairingGate {
         Ok(())
     }
 
-    /// Returns `true` if a non-expired one-time window or permanent Connection Number is active.
+    /// Returns `true` if a non-expired one-time 6-digit window is active.
+    /// (Consent prompts are separate: see [`Self::consent_enabled`].)
     #[must_use]
     pub fn is_open(&self) -> bool {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
-        let one_time_open = guard.one_time.as_ref().is_some_and(|w| {
+        guard.one_time.as_ref().is_some_and(|w| {
             !w.consumed && w.failed_attempts < w.max_attempts && Instant::now() < w.expires_at
-        });
-        one_time_open || guard.permanent_connection_code.is_some()
+        })
     }
 
-    /// Returns the active pairing secret (one-time 6-digit code if open, else permanent 9-digit Connection Number).
+    /// Returns the active one-time 6-digit pairing code, if a window is open.
+    /// Never returns the 9-digit Connection Number: it is an identifier,
+    /// not a secret.
     #[must_use]
     pub fn active_code(&self) -> Option<String> {
-        let Ok(guard) = self.inner.lock() else {
-            return None;
-        };
-        if let Some(w) = guard.one_time.as_ref()
-            && !w.consumed
-            && w.failed_attempts < w.max_attempts
-            && Instant::now() < w.expires_at
-        {
-            return Some(w.code.clone());
+        let guard = self.inner.lock().ok()?;
+        let w = guard.one_time.as_ref()?;
+        if !w.consumed && w.failed_attempts < w.max_attempts && Instant::now() < w.expires_at {
+            Some(w.code.clone())
+        } else {
+            None
         }
-        guard.permanent_connection_code.clone()
     }
 
     /// Records a failed SPAKE2 confirmation attempt, locking out a one-time window once `max_attempts` is reached.
@@ -358,7 +552,7 @@ impl PairingGate {
         }
     }
 
-    /// Consumes and closes a one-time pairing window after successful key pinning (keeps permanent Connection Number active).
+    /// Consumes and closes a one-time pairing window after successful key pinning.
     pub fn consume(&self) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(w) = guard.one_time.as_mut()
@@ -372,6 +566,66 @@ impl PairingGate {
         if let Ok(mut guard) = self.inner.lock() {
             guard.one_time = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod pairing_gate_tests {
+    use super::*;
+
+    #[test]
+    fn consent_request_lifecycle_accept_and_busy() {
+        let gate = PairingGate::new();
+        // Disabled by default: no prompt can be registered.
+        assert!(
+            gate.begin_consent_request("a".into(), "ff".into(), "1.2.3.4:1".into(), "123456".into())
+                .is_err()
+        );
+        gate.set_consent_enabled(true);
+        let (id, mut rx) = gate
+            .begin_consent_request("Laptop".into(), "ab".into(), "1.2.3.4:1".into(), "123456".into())
+            .unwrap();
+        // Only one pending prompt at a time.
+        assert!(
+            gate.begin_consent_request("b".into(), "cd".into(), "1.2.3.5:1".into(), "654321".into())
+                .is_err()
+        );
+        let pending = gate.pending_request().unwrap();
+        assert_eq!(pending.id, id);
+        assert_eq!(pending.peer_name, "Laptop");
+        assert_eq!(pending.confirmation_code, "123456");
+        // Wrong id does not resolve; correct id delivers the decision.
+        assert!(!gate.resolve_consent(id + 99, true));
+        assert!(gate.resolve_consent(id, true));
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(gate.pending_request().is_none());
+    }
+
+    #[test]
+    fn consent_request_expires_and_rejects() {
+        let gate = PairingGate::new();
+        gate.set_consent_enabled(true);
+        gate.set_consent_timeout(Duration::from_millis(1));
+        let (id, _rx) = gate
+            .begin_consent_request("Laptop".into(), "ab".into(), "1.2.3.4:1".into(), "123456".into())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(gate.pending_request().is_none(), "expired prompt must vanish");
+        assert!(!gate.resolve_consent(id, true), "expired prompt cannot be accepted");
+    }
+
+    #[test]
+    fn nine_digit_number_is_not_a_pairing_secret() {
+        let gate = PairingGate::new();
+        // 9-digit codes are refused as one-time codes, and with no window
+        // open there is no active code at all (no permanent fallback).
+        assert!(gate.open("482194703", Duration::from_secs(60), 3).is_err());
+        assert_eq!(gate.active_code(), None);
+        assert!(!gate.is_open());
+        gate.open("123456", Duration::from_secs(60), 3).unwrap();
+        assert_eq!(gate.active_code().as_deref(), Some("123456"));
+        gate.consume();
+        assert_eq!(gate.active_code(), None);
     }
 }
 
@@ -484,7 +738,7 @@ impl ClientCertVerifier for DriftpadClientCertVerifier {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
         let fp = CertFingerprint::from_der(end_entity.as_ref());
-        if self.trust_store.is_trusted(&fp) || self.pairing_gate.is_open() {
+        if self.trust_store.is_trusted(&fp) || self.pairing_gate.accepts_unpinned() {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(TlsError::General(

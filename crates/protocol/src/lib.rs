@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod codec;
 pub mod messages;
+pub mod pairing;
 
 pub use clipboard::{
     CLIPBOARD_MAGIC, ClipboardPayload, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
@@ -12,6 +13,10 @@ pub use clipboard::{
 pub use codec::{
     ControlStreamDecoder, decode_control_payload, encode_control_vec, encode_fast_control,
     encode_fast_msg,
+};
+pub use pairing::{
+    MAX_PAIRING_MESSAGE_BYTES, PAIRING_CONSENT_TIMEOUT_SECS, PAIRING_STREAM_PREFACE,
+    PairingMessage, PairingRejectReason,
 };
 pub use messages::{
     CONTROL_HEADER_LEN, CONTROL_MAGIC, ControlFrame, DATAGRAM_MAGIC, DATAGRAM_WIRE_LEN,

@@ -12,28 +12,14 @@ use driftpad_daemon::{
     IpcResponse, send_ipc_command,
 };
 use driftpad_net::{
-    DeviceIdentity, DiscoveredLanPeer, IncomingQuicEvent, LanDiscovery, PairingGate, QuicEndpoint,
-    TrustStore,
+    DeviceIdentity, DiscoveredLanPeer, IncomingQuicEvent, LanDiscovery, PairingGate,
+    PendingPairingRequest, QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
-use serde::Serialize;
 use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
-
-/// Serializable daemon metadata returned to the desktop UI.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct DaemonStatusPayload {
-    /// Daemon semantic version.
-    pub version: &'static str,
-    /// Wire protocol major version.
-    pub protocol_version: u16,
-    /// Current switching state label.
-    pub state: &'static str,
-    /// Current device role label.
-    pub role: &'static str,
-}
 
 #[derive(Debug)]
 struct DesktopBridgeState {
@@ -56,9 +42,10 @@ impl DesktopBridgeState {
             trust_store,
             PairingGate::new(),
         );
-        let _ = embedded_state
-            .pairing_gate()
-            .enable_permanent_connection_number(embedded_state.connection_number());
+        // Pairing security: the 9-digit Connection Number is an identifier
+        // only (broadcast for discovery, never a secret). Unknown peers pair
+        // only after the user accepts a prompt on this machine.
+        embedded_state.pairing_gate().set_consent_enabled(true);
         Self {
             ipc_config,
             embedded_token,
@@ -79,30 +66,6 @@ impl DesktopBridgeState {
             command,
         })
     }
-}
-
-#[must_use]
-fn current_status_payload() -> DaemonStatusPayload {
-    let info = driftpad_daemon::snapshot();
-    DaemonStatusPayload {
-        version: info.version,
-        protocol_version: info.protocol_version,
-        state: match info.state {
-            driftpad_core::SwitchState::Local => "local",
-            driftpad_core::SwitchState::Entering => "entering",
-            driftpad_core::SwitchState::Remote => "remote",
-            driftpad_core::SwitchState::Leaving => "leaving",
-        },
-        role: match info.role {
-            driftpad_core::DeviceRole::Server => "server",
-            driftpad_core::DeviceRole::Client => "client",
-        },
-    }
-}
-
-#[tauri::command]
-fn daemon_status() -> DaemonStatusPayload {
-    current_status_payload()
 }
 
 #[tauri::command]
@@ -220,8 +183,9 @@ async fn connect_by_connection_number(
             bridge.embedded_state.set_role_server();
             (c, pid)
         }
-        Err(_) => match ep.connect_and_pair(remote_addr, &digits).await {
-            Ok(peer) => {
+        Err(_) => match ep.connect_and_request_pairing(remote_addr).await {
+            Ok((peer, confirmation_code)) => {
+                let _ = confirmation_code; // shown on the host prompt; see pairing docs
                 let _ = trust.save_to_dir(data_dir);
                 bridge.embedded_state.set_role_server();
                 let _ = bridge
@@ -245,7 +209,11 @@ async fn connect_by_connection_number(
             Err(err) => {
                 ep.close();
                 let msg = err.to_string();
-                let friendly = if msg.contains("timed out") {
+                let friendly = if msg.contains("declined") || msg.contains("approval") {
+                    format!(
+                        "Pairing was not approved on the other computer. Ask its user to accept the Driftpad pairing prompt, then try again. ({msg})"
+                    )
+                } else if msg.contains("timed out") {
                     format!(
                         "Connection timed out reaching {resolved_addr_str}. Check that Driftpad is running on the other computer and OS Firewall allows UDP port {}.",
                         remote_addr.port()
@@ -338,6 +306,30 @@ async fn pair_with_peer(
             Ok(IpcResponse::Error { message: friendly })
         }
     }
+}
+
+/// Returns the pairing request currently waiting for this user's approval,
+/// if any. Polled by the UI; the request auto-rejects after 30 seconds.
+#[tauri::command]
+fn get_pending_pairing_request(
+    bridge: State<'_, DesktopBridgeState>,
+) -> Option<PendingPairingRequest> {
+    bridge.embedded_state.pairing_gate().pending_request()
+}
+
+/// Accepts or rejects the pending pairing request `request_id`. Accepting
+/// pins the peer's certificate; consent is only needed the first time
+/// (revoke/delete in Settings to undo).
+#[tauri::command]
+fn respond_to_pairing_request(
+    bridge: State<'_, DesktopBridgeState>,
+    request_id: u64,
+    accept: bool,
+) -> bool {
+    bridge
+        .embedded_state
+        .pairing_gate()
+        .resolve_consent(request_id, accept)
 }
 
 #[tauri::command]
@@ -439,6 +431,26 @@ async fn delete_paired_peer(
         .await)
 }
 
+/// Graceful disconnect: returns control locally, stops the peer's
+/// auto-reconnect supervisor and severs its QUIC session, but keeps the
+/// pairing/trust entry so Connect can re-establish it later.
+/// (Revoke/Delete additionally remove trust.)
+#[tauri::command]
+fn disconnect_peer(bridge: State<'_, DesktopBridgeState>, peer_id_hex: String) {
+    bridge.hub.disconnect_peer(&peer_id_hex);
+    let _ = bridge
+        .embedded_state
+        .audit_logger()
+        .append(AuditEventKind::PeerDisconnected {
+            peer_id_hex: peer_id_hex.clone(),
+        });
+    driftpad_daemon::log_line(
+        driftpad_daemon::LogLevel::Info,
+        "desktop.disconnect",
+        &format!("peer {peer_id_hex} disconnected by user; control returned locally"),
+    );
+}
+
 #[tauri::command]
 async fn trigger_panic_release(
     bridge: State<'_, DesktopBridgeState>,
@@ -470,6 +482,12 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
 /// # Errors
 /// Returns [`tauri::Error`] if the Tauri runtime fails to initialize.
 pub fn run() -> Result<(), tauri::Error> {
+    driftpad_daemon::init_logging_for_data_dir(&default_data_dir());
+    driftpad_daemon::log_line(
+        driftpad_daemon::LogLevel::Info,
+        "desktop",
+        "Driftpad desktop starting",
+    );
     let bridge_state = DesktopBridgeState::initialize();
     let quic_state = bridge_state.embedded_state.clone();
     let shared_discovered = Arc::clone(&bridge_state.discovered_peers);
@@ -619,6 +637,7 @@ pub fn run() -> Result<(), tauri::Error> {
                     }
                     "panic" => {
                         let bridge = app_handle.state::<DesktopBridgeState>();
+                        bridge.hub.force_return_local();
                         let _ = bridge.embedded_state.handle(IpcEnvelope {
                             token: bridge.embedded_token.clone(),
                             command: DaemonCommand::PanicRelease,
@@ -637,13 +656,15 @@ pub fn run() -> Result<(), tauri::Error> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            daemon_status,
+            disconnect_peer,
             get_ui_snapshot,
             save_ui_config,
             open_pairing_window,
             list_discovered_lan_peers,
             connect_by_connection_number,
             pair_with_peer,
+            get_pending_pairing_request,
+            respond_to_pairing_request,
             revoke_paired_peer,
             delete_paired_peer,
             trigger_identify,
@@ -661,16 +682,3 @@ pub fn run() -> Result<(), tauri::Error> {
         .run(tauri::generate_context!())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::current_status_payload;
-    use driftpad_protocol::PROTOCOL_VERSION;
-
-    #[test]
-    fn daemon_status_payload_matches_protocol() {
-        let payload = current_status_payload();
-        assert_eq!(payload.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(payload.state, "local");
-        assert_eq!(payload.role, "server");
-    }
-}

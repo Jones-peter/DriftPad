@@ -2,7 +2,9 @@
 
 > **Your computers, one desk.**
 
-Driftpad is an open-source software KVM for Windows, macOS, and Linux. Share one mouse and keyboard across computers on your local network over encrypted QUIC TLS 1.3, with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
+Driftpad is an open-source software KVM. Share one mouse and keyboard across computers on your local network over encrypted QUIC (TLS 1.3, pinned peer keys), with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
+
+**Platform status, honestly:** Windows is the reference platform. Linux X11 has a backend; Linux Wayland capture/injection is a stub that reports the portal permissions it would need (it does not work yet). macOS code exists but is untested on hardware and has no installer — build from source. Native cross-edge file drag is not implemented on any platform (use send-files / Drop Shelf). Builds are unsigned. See `ARCHITECTURE.md` for what actually runs where.
 
 - **Website & Docs**: https://jones-peter.github.io/DriftPad/
 - **Installers (Continuous Builds)**: https://github.com/Jones-peter/DriftPad/releases/tag/continuous
@@ -45,13 +47,13 @@ pnpm --filter @driftpad/desktop tauri build --bundles msi,nsis
 | Path | Description |
 | --- | --- |
 | `crates/protocol` | Wire message types, versioning, clipboard payloads, and USB HID keycodes |
-| `crates/core` | Pure layout geometry, switching state machine, and fail-safe input tracking |
+| `crates/core` | Shared types only: roles, switch state, held-input tracking, DPI conversion, input counters |
 | `crates/net` | mDNS LAN discovery, SPAKE2 pairing, BLAKE3 key pinning, and QUIC TLS 1.3 transport |
-| `crates/platform` | OS-specific capture, injection, clipboard, drag, policy, service, and monitor backends |
+| `crates/platform` | OS capture/injection/clipboard/policy/monitor backends (Windows real; Wayland stub; macOS untested) |
 | `crates/transfer` | Resumable file/folder transfer engine, path sanitization, BLAKE3 verification, and RTT pacing |
-| `crates/daemon` | Headless background engine (`driftpadd`), managed policy enforcement, audit log, and local IPC |
-| `crates/cli` | Command-line control tool (`driftpad`) |
-| `apps/desktop` | Tauri v2 + React + TypeScript desktop application |
+| `crates/daemon` | Config, managed policy, audit log, structured logging, health status, local IPC (`driftpadd` — not the input engine; see ARCHITECTURE.md) |
+| `crates/cli` | Command-line tool (`driftpad status|doctor [--json]|peers|revoke|policy|audit-export|...`) |
+| `apps/desktop` | Tauri v2 + React + TypeScript app — currently also hosts the real input engine (`session_bridge.rs`) |
 | `site` | Astro + Starlight landing page and documentation |
 
 ## Verification Commands
@@ -65,9 +67,19 @@ pnpm build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test --workspace --release --test perf_budget
 cargo deny check licenses advisories bans sources
 ```
+
+## Diagnostics
+
+```bash
+driftpad doctor          # session/permissions/config/trust/port/firewall checks
+driftpad doctor --json   # same, machine-readable; non-zero exit on failures
+driftpad status          # daemon health: uptime, peers, listener, input counters
+```
+
+Logs: `<data-dir>/logs/driftpad.log`, structured (`unix_ms LEVEL target message`),
+size-rotated (5 MiB × 4 backups), level via `DRIFTPAD_LOG=error|warn|info|debug|trace`.
 
 ## License
 

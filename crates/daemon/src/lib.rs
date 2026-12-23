@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod config;
 pub mod ipc;
+pub mod logging;
 
 use driftpad_core::{DeviceRole, SwitchState};
 use driftpad_protocol::ProtocolVersion;
@@ -10,10 +11,12 @@ use driftpad_protocol::ProtocolVersion;
 pub use audit::{AuditEventKind, AuditLogger, AuditRecord};
 pub use config::{
     AppSettings, DaemonPersistentConfig, DeskMonitorEntry, RedactedDiagnostics,
-    apply_managed_policy,
+    apply_managed_policy, check_config_file,
 };
+pub use logging::{LogLevel, init_logging, init_logging_for_data_dir, log_line};
 pub use ipc::{
-    DaemonCommand, DaemonIpcState, IpcEnvelope, IpcResponse, MonitorSummary, send_ipc_command,
+    DaemonCommand, DaemonIpcState, HealthStatus, IpcEnvelope, IpcResponse, MonitorSummary,
+    send_ipc_command,
     serve_one_ipc_request,
 };
 

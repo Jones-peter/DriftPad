@@ -1,6 +1,9 @@
 //! Industrial multi-peer QUIC ServerHub & Client runtime:
-//! 1. Adaptive motion coalescing (zero distance lost via cumulative counters, low Wi-Fi packet pressure)
-//! 2. Exponential-backoff auto-reconnect supervisor + 1,000 ms silence fail-safe watchdog + live RTT
+//! 1. Latest-only motion slot separate from ordered control (stale cumulative
+//!    motion is replaced, never replayed; 250/s coalescing cap, zero idle latency)
+//! 2. Exponential-backoff auto-reconnect supervisor + silence fail-safe watchdog + live RTT;
+//!    `EnterScreen` is ack-tracked with retry and resync after reconnect so the
+//!    keyboard cannot silently die while the mouse still moves
 //! 3. Full multi-screen graph routing (`1 <-> 2 <-> 3 <-> 4` across Left/Right/Top/Bottom seams)
 //! 4. Persistent clipboard handle + mesh broadcast (`System N -> Server -> All Peers`) with BLAKE3 loop suppression
 //! 5. Real-time file transfer progress events + RTT-paced `TransferPacer` Pause/Resume
@@ -14,15 +17,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::phys_to_dip;
-use driftpad_daemon::{AppSettings, DaemonIpcState};
+use driftpad_daemon::{AppSettings, DaemonIpcState, LogLevel, log_line};
 use driftpad_net::{
     DeviceIdentity, DiscoveredLanPeer, PairingGate, PeerConnection, PeerDataEvent, PeerHotEvent,
     QuicEndpoint, TrustStore,
 };
 use driftpad_platform::{
-    ClipboardBackend, NativeClipboardBackend, RawInputEvent, hash_clipboard_payload,
-    native_cursor_position, native_input_capture, native_input_injection, native_monitor_backend,
-    register_input_wake,
+    ClipboardBackend, EnterDecision, EnterTracker, MotionCoalescer, NativeClipboardBackend,
+    PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload, is_log_worthy_count,
+    native_cursor_position, native_injection_failure_counts, native_input_capture,
+    native_input_injection, native_monitor_backend, register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, MonitorId, MonitorSpec, MotionDatagram,
@@ -34,7 +38,7 @@ use driftpad_transfer::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 const HID_LCTRL: u16 = 0xE0;
 const HID_LSHIFT: u16 = 0xE1;
@@ -64,15 +68,132 @@ pub(crate) struct LivePeerMetric {
     pub screen_number: u8,
     pub connected: bool,
     pub rtt_ms: u32,
+    /// Motion datagrams coalesced away (replaced by newer cumulative data).
+    pub motion_coalesced: u64,
+    /// Whether the latest `EnterScreen` to this peer has been acked.
+    pub enter_acked: bool,
+    /// Cumulative native injection failures on this machine (SendInput +
+    /// SetCursorPos); nonzero while controlling a peer means Windows is
+    /// blocking synthetic input (e.g. elevated target window).
+    pub injection_failures: u64,
 }
 
+/// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
+/// travel through this queue: it is cumulative, so queueing it behind
+/// control writes only replays stale movement on a slow link. Motion goes
+/// through [`MotionSlot`] instead, where a newer datagram replaces an
+/// unsent older one.
 #[derive(Debug)]
 enum PeerOutbound {
-    Motion(MotionDatagram),
     Control(FastControlMsg),
     Clipboard(ClipboardPayload),
     SendFiles(Vec<PathBuf>),
     Shutdown,
+}
+
+/// Latest-only motion slot for one peer: publishing replaces any unsent
+/// datagram (cumulative counters make the older one worthless) and wakes
+/// the peer task. Bounded by construction — at most one datagram exists.
+#[derive(Debug, Default)]
+struct MotionSlot {
+    latest: Mutex<Option<MotionDatagram>>,
+    notify: Notify,
+}
+
+impl MotionSlot {
+    fn publish(&self, datagram: MotionDatagram) {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = Some(datagram);
+        }
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<MotionDatagram> {
+        self.latest.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// An `EnterScreen` the capture loop is responsible for getting acked.
+/// Retries/resyncs resend the same `entry_seq`; the client re-acks a
+/// duplicate of its active entry without warping the cursor.
+#[derive(Debug)]
+struct PendingEnter {
+    peer_id: String,
+    monitor_id: MonitorId,
+    entry_x: i32,
+    entry_y: i32,
+    tracker: EnterTracker,
+}
+
+fn cumulative_motion(
+    seq: u32,
+    acc_x: i64,
+    acc_y: i64,
+    acc_scroll_x: i32,
+    acc_scroll_y: i32,
+) -> MotionDatagram {
+    MotionDatagram {
+        version: ProtocolVersion::current(),
+        seq,
+        acc_x,
+        acc_y,
+        acc_scroll_x,
+        acc_scroll_y,
+    }
+}
+
+/// Publishes the latest cumulative motion to a peer's latest-only slot.
+/// Returns `false` if the peer is no longer registered.
+fn publish_motion(hub: &ServerHub, peer_id: &str, datagram: MotionDatagram) -> bool {
+    hub.peers
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard.get(peer_id).map(|peer| {
+                peer.motion.publish(datagram);
+            })
+        })
+        .is_some()
+}
+
+/// Sends (or resends) `EnterScreen` for `pending`, followed by a baseline
+/// motion datagram so the client can establish its cumulative-motion origin
+/// immediately. Returns `false` if the peer is no longer registered.
+fn send_enter_screen(hub: &ServerHub, pending: &PendingEnter, baseline: MotionDatagram) -> bool {
+    hub.peers
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard.get(&pending.peer_id).map(|peer| {
+                peer.enter_pending_seq
+                    .store(pending.tracker.entry_seq(), Ordering::Release);
+                let _ = peer
+                    .tx
+                    .send(PeerOutbound::Control(FastControlMsg::EnterScreen {
+                        entry_seq: pending.tracker.entry_seq(),
+                        monitor_id: pending.monitor_id,
+                        abs_x_px: pending.entry_x,
+                        abs_y_px: pending.entry_y,
+                        held_modifiers: 0,
+                    }));
+                peer.motion.publish(baseline);
+            })
+        })
+        .is_some()
+}
+
+/// Session generation of a registered peer, if present.
+fn peer_session_gen(hub: &ServerHub, peer_id: &str) -> Option<u64> {
+    hub.peers
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(peer_id).map(|p| p.session_gen.load(Ordering::Acquire)))
 }
 
 #[derive(Debug, Clone)]
@@ -81,10 +202,20 @@ struct ConnectedPeerEntry {
     screen_number: u8,
     monitors: Vec<MonitorSpec>,
     tx: mpsc::UnboundedSender<PeerOutbound>,
+    motion: Arc<MotionSlot>,
     connected: Arc<AtomicBool>,
     last_heartbeat_rx_ms: Arc<AtomicU64>,
     rtt_us: Arc<AtomicU64>,
     stop_reconnect: Arc<AtomicBool>,
+    /// Bumped every time the peer link is (re)established; the capture loop
+    /// resyncs `EnterScreen` when it changes under an active remote.
+    session_gen: Arc<AtomicU64>,
+    /// Latest `EnterScreen` seq sent to this peer (0 = none).
+    enter_pending_seq: Arc<AtomicU64>,
+    /// Latest `EnterAck` seq received from this peer.
+    enter_acked_seq: Arc<AtomicU64>,
+    /// Motion datagrams coalesced away by the rate cap (diagnostics).
+    motion_coalesced: Arc<AtomicU64>,
 }
 
 type EdgeHitEvent = (String, MonitorId, ScreenEdge, u16);
@@ -203,11 +334,21 @@ impl ServerHub {
             .map(|guard| {
                 guard
                     .values()
-                    .map(|p| LivePeerMetric {
-                        peer_id_hex: p.peer_id_hex.clone(),
-                        screen_number: p.screen_number,
-                        connected: p.connected.load(Ordering::Acquire),
-                        rtt_ms: (p.rtt_us.load(Ordering::Acquire) / 1000) as u32,
+                    .map(|p| {
+                        let (sendinput_failures, cursor_failures) =
+                            native_injection_failure_counts();
+                        let pending = p.enter_pending_seq.load(Ordering::Acquire);
+                        LivePeerMetric {
+                            peer_id_hex: p.peer_id_hex.clone(),
+                            screen_number: p.screen_number,
+                            connected: p.connected.load(Ordering::Acquire),
+                            rtt_ms: (p.rtt_us.load(Ordering::Acquire) / 1000) as u32,
+                            motion_coalesced: p.motion_coalesced.load(Ordering::Acquire),
+                            enter_acked: pending != 0
+                                && p.enter_acked_seq.load(Ordering::Acquire) >= pending,
+                            injection_failures: sendinput_failures
+                                .saturating_add(cursor_failures),
+                        }
                     })
                     .collect()
             })
@@ -383,12 +524,19 @@ impl ServerHub {
             let mut shift_down = false;
             let mut corner_dead_zone_px = CORNER_DEAD_ZONE_PX;
             let mut invert_scroll = false;
+            let mut pointer_gain =
+                PointerGain::from_percent(state.effective_settings().pointer_gain_percent);
+            let mut pending_enter: Option<PendingEnter> = None;
+            let mut active_session_gen: u64 = 0;
+            let mut dropped_keys: u64 = 0;
+            let mut dropped_buttons: u64 = 0;
 
             loop {
                 // Fail-safe #1: Explicit panic/force-local trigger
                 if hub.force_local.swap(false, Ordering::AcqRel)
                     && let Some(pid) = active_remote_peer.take()
                 {
+                    pending_enter = None;
                     let _ = capture.set_suppression(false);
                     if let Ok(guard) = hub.peers.read()
                         && let Some(p) = guard.get(&pid)
@@ -397,7 +545,11 @@ impl ServerHub {
                     }
                 }
 
-                // Fail-safe #2: 1,000 ms silence watchdog while controlling a remote screen
+                // Fail-safe #2: silence watchdog while controlling a remote screen.
+                // Heartbeat age only (not the connected flag): a link drop that
+                // reconnects within the window keeps the remote session and is
+                // repaired by the EnterScreen resync below, instead of dumping
+                // the user back locally on every Wi-Fi blip.
                 if let Some(ref pid) = active_remote_peer {
                     let silent = hub
                         .peers
@@ -405,16 +557,97 @@ impl ServerHub {
                         .ok()
                         .and_then(|g| {
                             g.get(pid).map(|p| {
-                                !p.connected.load(Ordering::Acquire)
-                                    || now_unix_ms().saturating_sub(
-                                        p.last_heartbeat_rx_ms.load(Ordering::Acquire),
-                                    ) > SILENCE_FAILSAFE_MS
+                                now_unix_ms().saturating_sub(
+                                    p.last_heartbeat_rx_ms.load(Ordering::Acquire),
+                                ) > SILENCE_FAILSAFE_MS
                             })
                         })
                         .unwrap_or(true);
                     if silent {
+                        log_line(
+                            LogLevel::Warn,
+                            "session",
+                            &format!(
+                                "silence fail-safe: no heartbeat from {pid} for >{SILENCE_FAILSAFE_MS}ms, returning control locally"
+                            ),
+                        );
                         active_remote_peer = None;
+                        pending_enter = None;
                         let _ = capture.set_suppression(false);
+                    }
+                }
+
+                // EnterAck repair: resend EnterScreen (same entry_seq, client
+                // re-acks without warping) until acked, and resync immediately
+                // when the peer link was re-established under an active remote.
+                // Without this, a lost EnterScreen left mouse datagrams flowing
+                // while every key was silently discarded by the client.
+                if let Some(pending) = pending_enter.as_mut()
+                    && active_remote_peer.as_deref() == Some(pending.peer_id.as_str())
+                {
+                    let now_ms = now_unix_ms();
+                    let entry_state = hub.peers.read().ok().and_then(|g| {
+                        g.get(&pending.peer_id).map(|p| {
+                            (
+                                p.session_gen.load(Ordering::Acquire),
+                                p.enter_acked_seq.load(Ordering::Acquire),
+                            )
+                        })
+                    });
+                    if let Some((session_generation, acked_seq)) = entry_state {
+                        if acked_seq >= pending.tracker.entry_seq()
+                            && !pending.tracker.is_acked()
+                        {
+                            pending.tracker.on_ack(pending.tracker.entry_seq());
+                            log_line(
+                                LogLevel::Info,
+                                "session",
+                                &format!(
+                                    "EnterAck received from {} (entry_seq={}, retries={})",
+                                    pending.peer_id,
+                                    pending.tracker.entry_seq(),
+                                    pending.tracker.retries()
+                                ),
+                            );
+                        }
+                        let mut resend = false;
+                        if session_generation != active_session_gen {
+                            active_session_gen = session_generation;
+                            pending.tracker.restart(now_ms);
+                            resend = true;
+                            log_line(
+                                LogLevel::Warn,
+                                "session",
+                                &format!(
+                                    "peer {} link re-established while remote; resyncing EnterScreen entry_seq={}",
+                                    pending.peer_id,
+                                    pending.tracker.entry_seq()
+                                ),
+                            );
+                        } else if pending.tracker.due_retry(now_ms) {
+                            pending.tracker.mark_retried(now_ms);
+                            resend = true;
+                            if pending.tracker.retries() == 1
+                                || pending.tracker.retries() % 20 == 0
+                            {
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "no EnterAck from {} for entry_seq={}; resending EnterScreen (retry {})",
+                                        pending.peer_id,
+                                        pending.tracker.entry_seq(),
+                                        pending.tracker.retries()
+                                    ),
+                                );
+                            }
+                        }
+                        if resend {
+                            motion_seq = motion_seq.wrapping_add(1);
+                            let baseline =
+                                cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
+                            let _ = send_enter_screen(&hub, pending, baseline);
+                        }
                     }
                 }
 
@@ -429,6 +662,7 @@ impl ServerHub {
                         let s = state.effective_settings();
                         corner_dead_zone_px = s.corner_dead_zone_dip.clamp(0, 48);
                         invert_scroll = s.natural_scroll;
+                        pointer_gain.set_percent(s.pointer_gain_percent);
                         monitor_refresh_ticks = monitor_refresh_ticks.wrapping_add(1);
                         if monitor_refresh_ticks.is_multiple_of(80) {
                             // Refresh attached local displays every ~2s for external monitor hot-plug.
@@ -445,35 +679,39 @@ impl ServerHub {
                                     if let Ok(mut cs) = hub.last_cursor_state.write() {
                                         cs.insert(next_pid.clone(), (monitor_id, entry_x, entry_y));
                                     }
-                                    if let Ok(guard) = hub.peers.read() {
-                                        if let Some(old_p) = guard.get(&from_pid) {
-                                            let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
-                                        }
-                                        if let Some(new_p) = guard.get(&next_pid) {
-                                            active_remote_peer = Some(next_pid.clone());
-                                            active_remote_mon = monitor_id;
-                                            entry_seq = entry_seq.saturating_add(1);
-                                            motion_seq = motion_seq.wrapping_add(1);
-                                            let _ = new_p.tx.send(PeerOutbound::Control(FastControlMsg::EnterScreen {
-                                                entry_seq,
-                                                monitor_id,
-                                                abs_x_px: entry_x,
-                                                abs_y_px: entry_y,
-                                                held_modifiers: 0,
-                                            }));
-                                            let _ = new_p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                                version: ProtocolVersion::current(),
-                                                seq: motion_seq,
-                                                acc_x,
-                                                acc_y,
-                                                acc_scroll_x: acc_sx,
-                                                acc_scroll_y: acc_sy,
-                                            }));
-                                        }
+                                    if let Ok(guard) = hub.peers.read()
+                                        && let Some(old_p) = guard.get(&from_pid)
+                                    {
+                                        let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
                                     }
+                                    entry_seq = entry_seq.saturating_add(1);
+                                    motion_seq = motion_seq.wrapping_add(1);
+                                    active_remote_peer = Some(next_pid.clone());
+                                    active_remote_mon = monitor_id;
+                                    active_session_gen =
+                                        peer_session_gen(&hub, &next_pid).unwrap_or(0);
+                                    pointer_gain.reset_remainder();
+                                    let pending = PendingEnter {
+                                        peer_id: next_pid,
+                                        monitor_id,
+                                        entry_x,
+                                        entry_y,
+                                        tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
+                                    };
+                                    let baseline = cumulative_motion(
+                                        motion_seq, acc_x, acc_y, acc_sx, acc_sy,
+                                    );
+                                    let _ = send_enter_screen(&hub, &pending, baseline);
+                                    pending_enter = Some(pending);
                                 }
                                 Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
+                                    if let Ok(guard) = hub.peers.read()
+                                        && let Some(old_p) = guard.get(&from_pid)
+                                    {
+                                        let _ = old_p.tx.send(PeerOutbound::Control(FastControlMsg::LeaveScreen { entry_seq }));
+                                    }
                                     active_remote_peer = None;
+                                    pending_enter = None;
                                     if let Ok(mut cs) = hub.last_cursor_state.write() {
                                         cs.insert("local".to_owned(), (monitor_id, entry_x, entry_y));
                                     }
@@ -489,6 +727,10 @@ impl ServerHub {
                 if process_inputs {
                     let mut batch_dx: i32 = 0;
                     let mut batch_dy: i32 = 0;
+                    // Unaccelerated device counts, gain-scaled separately from
+                    // already-accelerated pixel deltas (touchpad fallback).
+                    let mut batch_raw_dx: i32 = 0;
+                    let mut batch_raw_dy: i32 = 0;
                     let mut batch_sx: i32 = 0;
                     let mut batch_sy: i32 = 0;
 
@@ -496,6 +738,7 @@ impl ServerHub {
                         match ev {
                             RawInputEvent::SessionDeactivated => {
                                 if let Some(pid) = active_remote_peer.take() {
+                                    pending_enter = None;
                                     let _ = capture.set_suppression(false);
                                     if let Ok(guard) = hub.peers.read()
                                         && let Some(p) = guard.get(&pid)
@@ -513,6 +756,7 @@ impl ServerHub {
                                     HID_LSHIFT | HID_RSHIFT => shift_down = pressed,
                                     HID_ESC if pressed && ctrl_down && alt_down && shift_down => {
                                         if let Some(pid) = active_remote_peer.take() {
+                                            pending_enter = None;
                                             let _ = capture.set_suppression(false);
                                             if let Ok(guard) = hub.peers.read()
                                                 && let Some(p) = guard.get(&pid)
@@ -526,29 +770,67 @@ impl ServerHub {
                                     }
                                     _ => {}
                                 }
-                                if let Some(ref pid) = active_remote_peer
-                                    && let Ok(guard) = hub.peers.read()
-                                    && let Some(p) = guard.get(pid)
-                                {
-                                    let _ = p.tx.send(PeerOutbound::Control(
-                                        FastControlMsg::KeyEvent { usage, pressed },
-                                    ));
+                                if let Some(ref pid) = active_remote_peer {
+                                    let sent = hub
+                                        .peers
+                                        .read()
+                                        .ok()
+                                        .and_then(|guard| {
+                                            guard.get(pid).map(|p| {
+                                                p.tx.send(PeerOutbound::Control(
+                                                    FastControlMsg::KeyEvent { usage, pressed },
+                                                ))
+                                                .is_ok()
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if !sent {
+                                        dropped_keys = dropped_keys.saturating_add(1);
+                                        if is_log_worthy_count(dropped_keys) {
+                                            log_line(
+                                                LogLevel::Warn,
+                                                "session",
+                                                &format!(
+                                                    "dropped key event for active remote {pid} (peer link missing/closed, total dropped={dropped_keys})"
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             RawInputEvent::MouseButton { button, pressed } => {
-                                if let Some(ref pid) = active_remote_peer
-                                    && let Ok(guard) = hub.peers.read()
-                                    && let Some(p) = guard.get(pid)
-                                {
-                                    let _ = p.tx.send(PeerOutbound::Control(
-                                        FastControlMsg::MouseButtonEvent {
-                                            button,
-                                            pressed,
-                                            monitor_id: active_remote_mon,
-                                            abs_x_px: 0,
-                                            abs_y_px: 0,
-                                        },
-                                    ));
+                                if let Some(ref pid) = active_remote_peer {
+                                    let sent = hub
+                                        .peers
+                                        .read()
+                                        .ok()
+                                        .and_then(|guard| {
+                                            guard.get(pid).map(|p| {
+                                                p.tx.send(PeerOutbound::Control(
+                                                    FastControlMsg::MouseButtonEvent {
+                                                        button,
+                                                        pressed,
+                                                        monitor_id: active_remote_mon,
+                                                        abs_x_px: 0,
+                                                        abs_y_px: 0,
+                                                    },
+                                                ))
+                                                .is_ok()
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if !sent {
+                                        dropped_buttons = dropped_buttons.saturating_add(1);
+                                        if is_log_worthy_count(dropped_buttons) {
+                                            log_line(
+                                                LogLevel::Warn,
+                                                "session",
+                                                &format!(
+                                                    "dropped mouse button event for active remote {pid} (peer link missing/closed, total dropped={dropped_buttons})"
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             RawInputEvent::MouseWheel { dx, dy } => {
@@ -560,9 +842,13 @@ impl ServerHub {
                                 batch_sx = batch_sx.saturating_add(dx);
                                 batch_sy = batch_sy.saturating_add(effective_dy);
                             }
-                            RawInputEvent::MouseMoveDelta { dx, dy } => {
+                            RawInputEvent::MouseMoveDelta { dx, dy, raw_counts } => {
                                 batch_dx = batch_dx.saturating_add(dx);
                                 batch_dy = batch_dy.saturating_add(dy);
+                                if raw_counts {
+                                    batch_raw_dx = batch_raw_dx.saturating_add(dx);
+                                    batch_raw_dy = batch_raw_dy.saturating_add(dy);
+                                }
                             }
                         }
                     }
@@ -570,31 +856,28 @@ impl ServerHub {
                     if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
                         && let Some(ref pid) = active_remote_peer
                     {
-                        let sent = hub
-                            .peers
-                            .read()
-                            .ok()
-                            .and_then(|g| {
-                                g.get(pid).map(|p| {
-                                    motion_seq = motion_seq.wrapping_add(1);
-                                    acc_x = acc_x.saturating_add(i64::from(batch_dx));
-                                    acc_y = acc_y.saturating_add(i64::from(batch_dy));
-                                    acc_sx = acc_sx.wrapping_add(batch_sx);
-                                    acc_sy = acc_sy.wrapping_add(batch_sy);
-                                    p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                        version: ProtocolVersion::current(),
-                                        seq: motion_seq,
-                                        acc_x,
-                                        acc_y,
-                                        acc_scroll_x: acc_sx,
-                                        acc_scroll_y: acc_sy,
-                                    }))
-                                    .is_ok()
-                                })
-                            })
-                            .unwrap_or(false);
-                        if !sent {
+                        // Raw counts are unaccelerated; scale to pixels with the
+                        // configured pointer gain (fractional remainder carried
+                        // inside PointerGain so slow movement is not lost).
+                        // Cumulative counters then travel via the peer's
+                        // latest-only slot: an unsent datagram is replaced by
+                        // this newer one, never queued and replayed stale.
+                        let (gained_raw_dx, gained_raw_dy) =
+                            pointer_gain.apply(batch_raw_dx, batch_raw_dy);
+                        let gained_dx = gained_raw_dx
+                            .saturating_add(batch_dx.saturating_sub(batch_raw_dx));
+                        let gained_dy = gained_raw_dy
+                            .saturating_add(batch_dy.saturating_sub(batch_raw_dy));
+                        motion_seq = motion_seq.wrapping_add(1);
+                        acc_x = acc_x.saturating_add(i64::from(gained_dx));
+                        acc_y = acc_y.saturating_add(i64::from(gained_dy));
+                        acc_sx = acc_sx.wrapping_add(batch_sx);
+                        acc_sy = acc_sy.wrapping_add(batch_sy);
+                        let datagram =
+                            cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
+                        if !publish_motion(&hub, pid, datagram) {
                             active_remote_peer = None;
+                            pending_enter = None;
                             let _ = capture.set_suppression(false);
                         }
                     }
@@ -676,27 +959,21 @@ impl ServerHub {
                                 cs.insert(peer_id.clone(), (monitor_id, entry_x, entry_y));
                             }
                             let _ = capture.set_suppression(true);
-                            if let Ok(guard) = hub.peers.read()
-                                && let Some(p) = guard.get(&peer_id)
-                            {
-                                motion_seq = motion_seq.wrapping_add(1);
-                                let _ =
-                                    p.tx.send(PeerOutbound::Control(FastControlMsg::EnterScreen {
-                                        entry_seq,
-                                        monitor_id,
-                                        abs_x_px: entry_x,
-                                        abs_y_px: entry_y,
-                                        held_modifiers: 0,
-                                    }));
-                                let _ = p.tx.send(PeerOutbound::Motion(MotionDatagram {
-                                    version: ProtocolVersion::current(),
-                                    seq: motion_seq,
-                                    acc_x,
-                                    acc_y,
-                                    acc_scroll_x: acc_sx,
-                                    acc_scroll_y: acc_sy,
-                                }));
-                            }
+                            active_session_gen =
+                                peer_session_gen(&hub, &peer_id).unwrap_or(0);
+                            pointer_gain.reset_remainder();
+                            motion_seq = motion_seq.wrapping_add(1);
+                            let pending = PendingEnter {
+                                peer_id,
+                                monitor_id,
+                                entry_x,
+                                entry_y,
+                                tracker: EnterTracker::begin(entry_seq, now_unix_ms()),
+                            };
+                            let baseline =
+                                cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
+                            let _ = send_enter_screen(&hub, &pending, baseline);
+                            pending_enter = Some(pending);
                         }
                     }
                 }
@@ -761,10 +1038,15 @@ impl ServerHub {
         state.register_remote_monitors(&peer_id_hex, &remote_name, &effective_remote);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<PeerOutbound>();
+        let motion_slot = Arc::new(MotionSlot::default());
         let connected_flag = Arc::new(AtomicBool::new(true));
         let last_hb_ms = Arc::new(AtomicU64::new(now_unix_ms()));
         let rtt_us = Arc::new(AtomicU64::new(0));
         let stop_reconnect = Arc::new(AtomicBool::new(false));
+        let session_gen = Arc::new(AtomicU64::new(0));
+        let enter_pending_seq = Arc::new(AtomicU64::new(0));
+        let enter_acked_seq = Arc::new(AtomicU64::new(0));
+        let motion_coalesced = Arc::new(AtomicU64::new(0));
 
         {
             let mut guard = self
@@ -783,10 +1065,15 @@ impl ServerHub {
                     screen_number: num,
                     monitors: effective_remote.clone(),
                     tx,
+                    motion: Arc::clone(&motion_slot),
                     connected: Arc::clone(&connected_flag),
                     last_heartbeat_rx_ms: Arc::clone(&last_hb_ms),
                     rtt_us: Arc::clone(&rtt_us),
                     stop_reconnect: Arc::clone(&stop_reconnect),
+                    session_gen: Arc::clone(&session_gen),
+                    enter_pending_seq,
+                    enter_acked_seq: Arc::clone(&enter_acked_seq),
+                    motion_coalesced: Arc::clone(&motion_coalesced),
                 },
             );
         }
@@ -805,6 +1092,10 @@ impl ServerHub {
             let mut active_conn = Some(conn);
             let mut current_addr = initial_addr;
             let mut backoff_ms = 500u64;
+            // Rate-cap coalescer persists across reconnects so its counters
+            // stay meaningful; pending motion is cleared on teardown.
+            let mut motion_coalescer = MotionCoalescer::default();
+            let mut motion_send_failures: u64 = 0;
 
             loop {
                 if stop_reconnect.load(Ordering::Acquire) {
@@ -873,6 +1164,13 @@ impl ServerHub {
                 let Some(ref mut c) = active_conn else {
                     continue;
                 };
+
+                // Link (re)established: bump the session generation so the
+                // capture loop resyncs EnterScreen if this peer is the active
+                // remote, and restart the silence-watchdog window.
+                session_gen.fetch_add(1, Ordering::AcqRel);
+                connected_flag.store(true, Ordering::Release);
+                last_hb_ms.store(now_unix_ms(), Ordering::Release);
 
                 let data_chan = c.data_channel();
                 let data_task = {
@@ -962,7 +1260,16 @@ impl ServerHub {
                 let mut shutdown_requested = false;
 
                 loop {
+                    let flush_wait = motion_coalescer
+                        .next_flush_ms()
+                        .map(|deadline| {
+                            Duration::from_millis(deadline.saturating_sub(now_unix_ms()))
+                        });
+                    // Biased: ordered control and inbound acks are never stuck
+                    // behind motion; motion itself is latest-only, so serving
+                    // it last loses nothing.
                     tokio::select! {
+                        biased;
                         _ = heartbeat.tick() => {
                             let now_ms = now_unix_ms();
                             if c.send_fast_control(FastControlMsg::Heartbeat { sent_ms: now_ms, echo_ms: 0 }).await.is_err() {
@@ -971,9 +1278,6 @@ impl ServerHub {
                         }
                         Some(cmd) = rx.recv() => {
                             match cmd {
-                                PeerOutbound::Motion(d) => {
-                                    let _ = c.send_motion_datagram(&d);
-                                }
                                 PeerOutbound::Control(msg) => {
                                     if c.send_fast_control(msg).await.is_err() {
                                         break;
@@ -1106,8 +1410,57 @@ impl ServerHub {
                                         hub_bg.pacer.update_link_metrics(500, rtt_micros, true);
                                     }
                                 }
+                                Ok(PeerHotEvent::Control(ControlFrame::EnterAck { entry_seq })) => {
+                                    enter_acked_seq.fetch_max(entry_seq, Ordering::AcqRel);
+                                }
                                 Ok(_) => {}
                                 Err(_) => break,
+                            }
+                        }
+                        () = motion_slot.notify.notified() => {
+                            if let Some(datagram) = motion_slot.take()
+                                && let Some(to_send) =
+                                    motion_coalescer.offer(now_unix_ms(), datagram)
+                            {
+                                if c.send_motion_datagram(&to_send).is_err() {
+                                    motion_send_failures =
+                                        motion_send_failures.saturating_add(1);
+                                    if is_log_worthy_count(motion_send_failures) {
+                                        log_line(
+                                            LogLevel::Warn,
+                                            "session",
+                                            &format!(
+                                                "motion datagram send to {pid_bg} failed (total={motion_send_failures})"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            motion_coalesced.store(
+                                motion_coalescer.coalesced_count(),
+                                Ordering::Release,
+                            );
+                        }
+                        () = async {
+                            match flush_wait {
+                                Some(wait) => tokio::time::sleep(wait).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(to_send) = motion_coalescer.flush_due(now_unix_ms())
+                                && c.send_motion_datagram(&to_send).is_err()
+                            {
+                                motion_send_failures =
+                                    motion_send_failures.saturating_add(1);
+                                if is_log_worthy_count(motion_send_failures) {
+                                    log_line(
+                                        LogLevel::Warn,
+                                        "session",
+                                        &format!(
+                                            "motion datagram send to {pid_bg} failed (total={motion_send_failures})"
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1121,7 +1474,14 @@ impl ServerHub {
                     ep.close();
                 }
                 connected_flag.store(false, Ordering::Release);
-                hub_bg.force_return_local();
+                // Drop unsent motion: replaying it after a reconnect would
+                // jump the remote cursor by stale cumulative distance.
+                motion_slot.clear();
+                motion_coalescer.clear_pending();
+                // Deliberately NOT force_return_local() here: if the link
+                // reconnects within the silence window, the capture loop
+                // resyncs EnterScreen and the session continues seamlessly.
+                // The silence watchdog returns control locally if it does not.
 
                 if shutdown_requested || stop_reconnect.load(Ordering::Acquire) {
                     break;
@@ -1407,6 +1767,13 @@ pub(crate) async fn run_client_session(
     let mut prev_y: i64 = 0;
     let mut prev_sx: i32 = 0;
     let mut prev_sy: i32 = 0;
+    // Diagnostics: input that arrived while this client did not believe it
+    // was the active remote, self-heals, and injection failures. Counted
+    // and log-rate-limited instead of silently discarded.
+    let mut inactive_motion_drops: u64 = 0;
+    let mut self_heals: u64 = 0;
+    let mut inject_failures: u64 = 0;
+    let mut stale_enters: u64 = 0;
 
     loop {
         tokio::select! {
@@ -1439,10 +1806,40 @@ pub(crate) async fn run_client_session(
                         prev_sy = d.acc_scroll_y;
 
                         if !active_remote {
+                            // Motion without an active entry: the EnterScreen
+                            // was lost or this session restarted. The server's
+                            // EnterAck retry/resync repairs this; count it so
+                            // the failure is visible instead of silent.
+                            inactive_motion_drops = inactive_motion_drops.saturating_add(1);
+                            if is_log_worthy_count(inactive_motion_drops) {
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "dropping motion while not active remote (total={inactive_motion_drops}); waiting for EnterScreen resync"
+                                    ),
+                                );
+                            }
                             continue;
                         }
-                        if (dx != 0 || dy != 0)
-                            && let Ok((mon_id, nx, ny)) = injector.move_cursor_delta(dx, dy)
+                        let move_result = if dx != 0 || dy != 0 {
+                            Some(injector.move_cursor_delta(dx, dy))
+                        } else {
+                            None
+                        };
+                        if let Some(Err(err)) = &move_result {
+                            inject_failures = inject_failures.saturating_add(1);
+                            if is_log_worthy_count(inject_failures) {
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "cursor move injection failed: {err} (total={inject_failures})"
+                                    ),
+                                );
+                            }
+                        }
+                        if let Some(Ok((mon_id, nx, ny))) = move_result
                         {
                             let cur_mon = local_monitors
                                 .iter()
@@ -1473,8 +1870,19 @@ pub(crate) async fn run_client_session(
                                     .await;
                             }
                         }
-                        if sdx != 0 || sdy != 0 {
-                            let _ = injector.inject_scroll(sdx, sdy);
+                        if (sdx != 0 || sdy != 0)
+                            && let Err(err) = injector.inject_scroll(sdx, sdy)
+                        {
+                            inject_failures = inject_failures.saturating_add(1);
+                            if is_log_worthy_count(inject_failures) {
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "scroll injection failed: {err} (total={inject_failures})"
+                                    ),
+                                );
+                            }
                         }
                     }
                     Ok(PeerHotEvent::Control(frame)) => match frame {
@@ -1485,33 +1893,117 @@ pub(crate) async fn run_client_session(
                             abs_y_px,
                             ..
                         } => {
-                            active_remote = true;
-                            active_entry_seq = entry_seq;
-                            has_prev_motion = false;
-                            let target_mon = if local_monitors.iter().any(|m| m.id == monitor_id) {
-                                monitor_id
-                            } else {
-                                primary.id
-                            };
-                            let _ = injector.warp_cursor(target_mon, abs_x_px, abs_y_px);
-                            let _ = conn
-                                .send_fast_control(FastControlMsg::EnterAck { entry_seq })
-                                .await;
+                            match classify_enter(active_remote, active_entry_seq, entry_seq) {
+                                EnterDecision::EnterAndWarp => {
+                                    active_remote = true;
+                                    active_entry_seq = entry_seq;
+                                    has_prev_motion = false;
+                                    let target_mon =
+                                        if local_monitors.iter().any(|m| m.id == monitor_id) {
+                                            monitor_id
+                                        } else {
+                                            primary.id
+                                        };
+                                    if let Err(err) =
+                                        injector.warp_cursor(target_mon, abs_x_px, abs_y_px)
+                                    {
+                                        inject_failures = inject_failures.saturating_add(1);
+                                        log_line(
+                                            LogLevel::Warn,
+                                            "session",
+                                            &format!(
+                                                "entry warp failed: {err} (total={inject_failures})"
+                                            ),
+                                        );
+                                    }
+                                    let _ = conn
+                                        .send_fast_control(FastControlMsg::EnterAck { entry_seq })
+                                        .await;
+                                }
+                                EnterDecision::ReAckOnly => {
+                                    // Server retry/resync of the active entry:
+                                    // re-ack without warping the cursor back to
+                                    // the entry point or resetting motion.
+                                    let _ = conn
+                                        .send_fast_control(FastControlMsg::EnterAck { entry_seq })
+                                        .await;
+                                }
+                                EnterDecision::StaleIgnore => {
+                                    stale_enters = stale_enters.saturating_add(1);
+                                    if is_log_worthy_count(stale_enters) {
+                                        log_line(
+                                            LogLevel::Warn,
+                                            "session",
+                                            &format!(
+                                                "ignoring stale EnterScreen entry_seq={entry_seq} (active={active_entry_seq}, total={stale_enters})"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         ControlFrame::LeaveScreen { .. } | ControlFrame::ReleaseAll => {
                             active_remote = false;
+                            has_prev_motion = false;
                             let _ = injector.release_all();
                         }
                         ControlFrame::KeyEvent { usage, pressed } => {
-                            if active_remote {
-                                let _ = injector.inject_key(usage, pressed);
+                            if !active_remote {
+                                // Self-heal: keys only arrive on the ordered
+                                // control stream when the server believes this
+                                // screen is active, so a key here means the
+                                // EnterScreen was lost / session restarted.
+                                // Activate instead of silently discarding
+                                // every keypress (the original dead-keyboard
+                                // bug). Leave/ReleaseAll still deactivate.
+                                active_remote = true;
+                                self_heals = self_heals.saturating_add(1);
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "key event while not active remote; self-healing to active (total={self_heals})"
+                                    ),
+                                );
+                            }
+                            if let Err(err) = injector.inject_key(usage, pressed) {
+                                inject_failures = inject_failures.saturating_add(1);
+                                if is_log_worthy_count(inject_failures) {
+                                    log_line(
+                                        LogLevel::Warn,
+                                        "session",
+                                        &format!(
+                                            "key injection failed: {err} (total={inject_failures})"
+                                        ),
+                                    );
+                                }
                             }
                         }
                         ControlFrame::MouseButtonEvent {
                             button, pressed, ..
                         } => {
-                            if active_remote {
-                                let _ = injector.inject_button(button, pressed);
+                            if !active_remote {
+                                active_remote = true;
+                                self_heals = self_heals.saturating_add(1);
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "mouse button while not active remote; self-healing to active (total={self_heals})"
+                                    ),
+                                );
+                            }
+                            if let Err(err) = injector.inject_button(button, pressed) {
+                                inject_failures = inject_failures.saturating_add(1);
+                                if is_log_worthy_count(inject_failures) {
+                                    log_line(
+                                        LogLevel::Warn,
+                                        "session",
+                                        &format!(
+                                            "button injection failed: {err} (total={inject_failures})"
+                                        ),
+                                    );
+                                }
                             }
                         }
                         ControlFrame::Heartbeat { sent_ms, .. } => {

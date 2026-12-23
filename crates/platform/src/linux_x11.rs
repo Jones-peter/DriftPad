@@ -256,7 +256,11 @@ impl InputCaptureBackend for X11CaptureBackend {
                     let dx = e.axisvalues_raw.first().map_or(0, |v| v.integral);
                     let dy = e.axisvalues_raw.get(1).map_or(0, |v| v.integral);
                     if dx != 0 || dy != 0 {
-                        return Ok(Some(RawInputEvent::MouseMoveDelta { dx, dy }));
+                        return Ok(Some(RawInputEvent::MouseMoveDelta {
+                            dx,
+                            dy,
+                            raw_counts: true,
+                        }));
                     }
                 }
                 _ => {}

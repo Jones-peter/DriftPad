@@ -21,6 +21,7 @@ interface HomePageProps {
   onCopy: (key: string, value: string) => void;
   onConnect: (connectionNumber: string, manualIp?: string) => Promise<string>;
   onArrange: () => void;
+  onDisconnectPeer: (peerIdHex: string) => Promise<void>;
   onRevokePeer: (peerIdHex: string) => Promise<void>;
   onDeletePeer: (peerIdHex: string) => Promise<void>;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
@@ -34,6 +35,7 @@ export function HomePage({
   onCopy,
   onConnect,
   onArrange,
+  onDisconnectPeer,
   onRevokePeer,
   onDeletePeer,
   onToast,
@@ -308,6 +310,15 @@ export function HomePage({
                     {!peer.revoked && isConnected && (
                       <ActionButton size="sm" onClick={onArrange}>
                         {t("action.arrange")}
+                      </ActionButton>
+                    )}
+
+                    {!peer.revoked && (isConnected || isReconnecting) && (
+                      <ActionButton
+                        size="sm"
+                        onClick={() => void onDisconnectPeer(peer.peer_id_hex)}
+                      >
+                        Disconnect
                       </ActionButton>
                     )}
 

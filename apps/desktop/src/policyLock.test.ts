@@ -7,6 +7,6 @@ describe("managed policy setting locks", () => {
     expect(isSettingLocked("clipboard_direction", locked)).toBe(true);
     expect(isSettingLocked("lan_discovery_enabled", locked)).toBe(true);
     expect(isSettingLocked("file_transfer_direction", locked)).toBe(true);
-    expect(isSettingLocked("cursor_ripple", locked)).toBe(false);
+    expect(isSettingLocked("natural_scroll", locked)).toBe(false);
   });
 });

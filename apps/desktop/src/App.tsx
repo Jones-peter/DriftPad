@@ -8,11 +8,14 @@ import {
   connectByConnectionNumber,
   createFallbackSnapshot,
   deletePeer,
+  disconnectPeer,
   fetchDiscoveredLanPeers,
   fetchLivePeerMetrics,
+  fetchPendingPairingRequest,
   fetchUiSnapshot,
   panicRelease,
   persistUiConfig,
+  respondToPairingRequest,
   revokePeer,
   sendPathsToPeer,
   setTransfersPaused,
@@ -21,6 +24,7 @@ import {
   type DaemonPersistentConfig,
   type DiscoveredLanPeer,
   type LivePeerMetric,
+  type PendingPairingRequest,
   type TransferProgressEvent,
   type UiSnapshotData,
 } from "./daemonClient";
@@ -58,6 +62,7 @@ function MainApp() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [pendingPairing, setPendingPairing] = useState<PendingPairingRequest | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -96,6 +101,9 @@ function MainApp() {
       });
       void fetchLivePeerMetrics().then((metrics) => {
         if (active) setLiveMetrics(metrics);
+      });
+      void fetchPendingPairingRequest().then((req) => {
+        if (active) setPendingPairing(req);
       });
     }, 1500);
 
@@ -182,6 +190,37 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
+      {pendingPairing && (
+        <div className="dp-notice dp-notice--warn" role="alertdialog" aria-label="Pairing request">
+          <strong>{pendingPairing.peer_name}</strong> ({pendingPairing.remote_address}) wants to
+          pair with this computer and control its mouse and keyboard. Confirmation code:{" "}
+          <strong>{pendingPairing.confirmation_code}</strong> — only accept if you started this
+          pairing and the code matches the other computer. It auto-rejects in 30 seconds.
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                void respondToPairingRequest(pendingPairing.id, true);
+                setPendingPairing(null);
+                pushToast("ok", "Pairing accepted", `${pendingPairing.peer_name} is now trusted.`);
+              }}
+            >
+              Accept
+            </button>{" "}
+            <button
+              type="button"
+              onClick={() => {
+                void respondToPairingRequest(pendingPairing.id, false);
+                setPendingPairing(null);
+                pushToast("warn", "Pairing rejected", `${pendingPairing.peer_name} was not trusted.`);
+              }}
+            >
+              Reject
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="dp-main-scroll">
         {activeTab === "home" && (
           <HomePage
@@ -197,6 +236,12 @@ function MainApp() {
               return msg;
             }}
             onArrange={() => setActiveTab("arrange")}
+            onDisconnectPeer={async (peerIdHex) => {
+              await disconnectPeer(peerIdHex);
+              setSnapshot(await fetchUiSnapshot());
+              setLiveMetrics(await fetchLivePeerMetrics());
+              pushToast("info", "Disconnected", "Control returned to this computer. The device stays paired; click Connect to reconnect.");
+            }}
             onRevokePeer={async (peerIdHex) => {
               await revokePeer(peerIdHex);
               setSnapshot(await fetchUiSnapshot());

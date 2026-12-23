@@ -896,11 +896,9 @@ dependencies = [
 name = "driftpad-cli"
 version = "1.0.0"
 dependencies = [
- "driftpad-core",
  "driftpad-daemon",
  "driftpad-net",
  "driftpad-platform",
- "driftpad-protocol",
  "driftpad-transfer",
  "serde_json",
  "tokio",
@@ -910,9 +908,7 @@ dependencies = [
 name = "driftpad-core"
 version = "1.0.0"
 dependencies = [
- "criterion",
  "driftpad-protocol",
- "proptest",
 ]
 
 [[package]]
@@ -924,7 +920,6 @@ dependencies = [
  "driftpad-net",
  "driftpad-platform",
  "driftpad-protocol",
- "driftpad-transfer",
  "serde",
  "serde_json",
  "tokio",
@@ -934,7 +929,6 @@ dependencies = [
 name = "driftpad-desktop"
 version = "1.0.0"
 dependencies = [
- "blake3",
  "dirs",
  "driftpad-core",
  "driftpad-daemon",
@@ -943,7 +937,6 @@ dependencies = [
  "driftpad-protocol",
  "driftpad-transfer",
  "serde",
- "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
