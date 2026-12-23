@@ -115,17 +115,152 @@ async fn consent_accept_pins_both_sides() {
     assert!(pair.server_trust.is_trusted(&pair.client_fp));
     assert!(pair.client_trust.is_trusted(&pair.server_fp));
 
-    // Consent only first time: pinned session now works with gate closed.
-    pair.server_gate.set_consent_enabled(false);
-    let (srv_conn, cli_conn) = bounded("pinned reconnect", async {
+    // The approval grants the one pinned session that follows it:
+    // no second prompt for that session.
+    let (srv_conn, cli_conn) = bounded("granted pinned session", async {
         tokio::join!(
-            pair.server_ep.accept_pinned(),
+            pair.server_ep.accept_incoming_event(),
             pair.client_ep.connect_pinned(pair.server_addr),
         )
     })
     .await;
-    assert!(srv_conn.is_ok());
+    assert!(matches!(
+        srv_conn.unwrap(),
+        IncomingQuicEvent::PinnedConnected(_)
+    ));
     assert!(cli_conn.is_ok());
+    assert!(
+        pair.server_gate.pending_request().is_none(),
+        "granted session must not prompt again"
+    );
+
+    // But pinning is not standing consent: the NEXT direct pinned
+    // connection prompts again, and declining refuses it.
+    let gate = pair.server_gate.clone();
+    let decline_task = tokio::spawn(async move {
+        let req = wait_for_pending(&gate).await;
+        assert_eq!(req.kind, "session");
+        assert!(gate.resolve_consent(req.id, false));
+    });
+    let (srv, cli) = bounded("direct pinned prompt", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    bounded("host decline task", decline_task).await.unwrap();
+    assert!(srv.is_err(), "declined direct session must not connect");
+    if let Ok(mut conn) = cli {
+        let hello = bounded("hello on declined link", conn.recv_control()).await;
+        assert!(hello.is_err(), "declined link must not deliver Hello");
+    }
+
+    // Post-decline cooldown: an immediate retry (auto-reconnect loop)
+    // is refused without prompt-spamming the host.
+    let (srv, cli) = bounded("cooldown retry", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err());
+    if let Ok(mut conn) = cli {
+        assert!(
+            bounded("hello on cooldown link", conn.recv_control())
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        pair.server_gate.pending_request().is_none(),
+        "cooldown retry must not prompt"
+    );
+}
+
+#[tokio::test]
+async fn busy_session_rejects_other_peers_without_prompt() {
+    // One client <-> one server: while A is connected, B's pairing
+    // request and B's direct pinned attempt are both refused as busy
+    // with a clear reason, no prompt, existing session untouched.
+    let pair = make_pair(true);
+    let gate = pair.server_gate.clone();
+    let accept_task = tokio::spawn(async move {
+        let req = wait_for_pending(&gate).await;
+        assert!(gate.resolve_consent(req.id, true));
+    });
+    let (srv, cli) = bounded("consent pairing exchange", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_and_request_pairing(pair.server_addr),
+        )
+    })
+    .await;
+    bounded("host accept task", accept_task).await.unwrap();
+    assert!(matches!(srv.unwrap(), IncomingQuicEvent::Paired(_)));
+    assert!(cli.is_ok());
+    let (srv_conn, cli_conn) = bounded("granted pinned session", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            pair.client_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(matches!(
+        srv_conn.unwrap(),
+        IncomingQuicEvent::PinnedConnected(_)
+    ));
+    let _held_session = cli_conn.unwrap();
+    assert!(pair.server_gate.session_busy());
+
+    // Third computer B, even already pinned both ways.
+    let b_id = DeviceIdentity::generate("third-pc").unwrap();
+    let b_fp = b_id.fingerprint();
+    let b_trust = TrustStore::new();
+    b_trust.pin_peer(TrustedPeer::new(pair.server_fp, "host-pc".to_owned()));
+    pair.server_trust
+        .pin_peer(TrustedPeer::new(b_fp, "third-pc".to_owned()));
+    let b_ep = QuicEndpoint::bind(loopback_addr(), b_id, b_trust, PairingGate::new()).unwrap();
+
+    let (srv, cli) = bounded("busy pairing request", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            b_ep.connect_and_request_pairing(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "busy host must refuse B's pairing request");
+    let err = cli.unwrap_err().to_string();
+    assert!(
+        err.contains("already connected"),
+        "B must get a clear busy reason, got: {err}"
+    );
+    assert!(
+        pair.server_gate.pending_request().is_none(),
+        "busy refusal must not prompt the host"
+    );
+
+    let (srv, cli) = bounded("busy direct pinned attempt", async {
+        tokio::join!(
+            pair.server_ep.accept_incoming_event(),
+            b_ep.connect_pinned(pair.server_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "busy host must refuse B's direct session");
+    if let Ok(mut conn) = cli {
+        assert!(
+            bounded("hello on busy link", conn.recv_control())
+                .await
+                .is_err()
+        );
+    }
+    assert!(pair.server_gate.pending_request().is_none());
+    assert!(
+        pair.server_gate.session_busy(),
+        "existing session slot untouched by busy attempts"
+    );
 }
 
 #[tokio::test]
@@ -225,8 +360,7 @@ async fn pairing_request_from_already_pinned_peer_still_prompts() {
     // Host still has an old pin for the initiator, but the initiator lost
     // its side (fresh install / deleted pairing) and explicitly requests
     // pairing. That must surface the Accept/Reject prompt — auto-accepting
-    // made it connect with no popup. Pinned peers skip consent only by
-    // opening a pinned session directly.
+    // made it connect with no popup. Pinning never skips consent.
     let pair = make_pair(true);
     pair.server_trust
         .pin_peer(TrustedPeer::new(pair.client_fp, "laptop".to_owned()));

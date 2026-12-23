@@ -4,6 +4,7 @@
 //! pure engine here was removed because production never used it.
 
 pub mod layout;
+pub mod switching;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,6 +13,9 @@ use driftpad_protocol::HidUsage;
 pub use layout::{
     CrossingCandidate, CrossingResolution, DeskRect, ENTRY_INSET_PX, MAX_SEAM_GAP_DIP,
     resolve_crossing,
+};
+pub use switching::{
+    EdgeHitDecision, LOCAL_RECROSS_GRACE_MS, RETURN_EDGE_GRACE_MS, RemoteEntry, SwitchGate,
 };
 
 /// USB HID usage for Escape.

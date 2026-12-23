@@ -34,10 +34,10 @@ interface AppSidebarProps {
 }
 
 const NAV_ITEMS: Array<{ value: ActiveTab; label: string; icon: React.ReactNode }> = [
-  { value: "home", label: t("nav.home"), icon: <RadarIcon size={18} /> },
-  { value: "arrange", label: t("nav.arrange"), icon: <DeskIcon size={18} /> },
-  { value: "transfers", label: t("nav.transfers"), icon: <TransferIcon size={18} /> },
-  { value: "settings", label: t("nav.settings"), icon: <SettingsIcon size={18} /> },
+  { value: "home", label: t("nav.home"), icon: <RadarIcon size={16} /> },
+  { value: "arrange", label: t("nav.arrange"), icon: <DeskIcon size={16} /> },
+  { value: "transfers", label: t("nav.transfers"), icon: <TransferIcon size={16} /> },
+  { value: "settings", label: t("nav.settings"), icon: <SettingsIcon size={16} /> },
 ];
 
 /**
@@ -62,7 +62,7 @@ export function AppSidebar({
   return (
     <aside className="dp-sidebar">
       <div className="dp-brand">
-        <DriftpadLogo size={40} />
+        <DriftpadLogo size={30} />
         <div className="dp-brand-text">
           <h1 className="dp-brand-name">{t("app.title")}</h1>
           <span className="dp-brand-sub">
@@ -95,7 +95,7 @@ export function AppSidebar({
         <h2 className="dp-side-section-title">{t("nav.network")}</h2>
         <div className="dp-side-net-row">
           <span className="dp-side-net-icon">
-            <NetworkIcon size={17} />
+            <NetworkIcon size={15} />
           </span>
           <span className="dp-side-net-text">
             <strong>{t("nav.localNetwork")}</strong>
@@ -116,7 +116,7 @@ export function AppSidebar({
         </div>
         <div className="dp-side-net-row">
           <span className="dp-side-net-icon">
-            <GlobeIcon size={17} />
+            <GlobeIcon size={15} />
           </span>
           <span className="dp-side-net-text">
             <strong>mDNS / Bonjour</strong>
@@ -129,7 +129,7 @@ export function AppSidebar({
 
       <div className="dp-secure-card">
         <span className="dp-secure-icon">
-          <ShieldCheckIcon size={19} />
+          <ShieldCheckIcon size={15} />
         </span>
         <div className="dp-secure-text">
           <strong>{t("nav.secureLink")}</strong>
@@ -149,7 +149,7 @@ export function AppSidebar({
 
       <div className="dp-own-card">
         <span className="dp-own-thumb" aria-hidden="true">
-          <DeviceIllustration tone="self" size={46} variant="monitor" />
+          <DeviceIllustration tone="self" size={36} variant="monitor" />
           <span
             className={`dp-status-dot dp-own-dot ${quicListening ? "dp-status-dot--on" : "dp-status-dot--off"}`}
           />

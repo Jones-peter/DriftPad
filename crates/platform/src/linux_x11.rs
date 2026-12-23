@@ -229,6 +229,7 @@ impl InputCaptureBackend for X11CaptureBackend {
                         return Ok(Some(RawInputEvent::Key {
                             usage,
                             pressed: true,
+                            suppressed: self.suppressing,
                         }));
                     }
                 }
@@ -239,16 +240,17 @@ impl InputCaptureBackend for X11CaptureBackend {
                         return Ok(Some(RawInputEvent::Key {
                             usage,
                             pressed: false,
+                            suppressed: self.suppressing,
                         }));
                     }
                 }
                 Event::XinputRawButtonPress(e) => {
-                    if let Some(ev) = x11_button_to_event(e.detail, true) {
+                    if let Some(ev) = x11_button_to_event(e.detail, true, self.suppressing) {
                         return Ok(Some(ev));
                     }
                 }
                 Event::XinputRawButtonRelease(e) => {
-                    if let Some(ev) = x11_button_to_event(e.detail, false) {
+                    if let Some(ev) = x11_button_to_event(e.detail, false, self.suppressing) {
                         return Ok(Some(ev));
                     }
                 }
@@ -492,17 +494,53 @@ impl InputInjectionBackend for X11InjectionBackend {
     }
 }
 
-fn x11_button_to_event(detail: u32, pressed: bool) -> Option<RawInputEvent> {
+fn x11_button_to_event(detail: u32, pressed: bool, suppressed: bool) -> Option<RawInputEvent> {
     match detail {
-        1 => Some(RawInputEvent::MouseButton { button: 0, pressed }),
-        3 => Some(RawInputEvent::MouseButton { button: 1, pressed }),
-        2 => Some(RawInputEvent::MouseButton { button: 2, pressed }),
-        8 => Some(RawInputEvent::MouseButton { button: 3, pressed }),
-        9 => Some(RawInputEvent::MouseButton { button: 4, pressed }),
-        4 if pressed => Some(RawInputEvent::MouseWheel { dx: 0, dy: 120 }),
-        5 if pressed => Some(RawInputEvent::MouseWheel { dx: 0, dy: -120 }),
-        6 if pressed => Some(RawInputEvent::MouseWheel { dx: -120, dy: 0 }),
-        7 if pressed => Some(RawInputEvent::MouseWheel { dx: 120, dy: 0 }),
+        1 => Some(RawInputEvent::MouseButton {
+            button: 0,
+            pressed,
+            suppressed,
+        }),
+        3 => Some(RawInputEvent::MouseButton {
+            button: 1,
+            pressed,
+            suppressed,
+        }),
+        2 => Some(RawInputEvent::MouseButton {
+            button: 2,
+            pressed,
+            suppressed,
+        }),
+        8 => Some(RawInputEvent::MouseButton {
+            button: 3,
+            pressed,
+            suppressed,
+        }),
+        9 => Some(RawInputEvent::MouseButton {
+            button: 4,
+            pressed,
+            suppressed,
+        }),
+        4 if pressed => Some(RawInputEvent::MouseWheel {
+            dx: 0,
+            dy: 120,
+            suppressed,
+        }),
+        5 if pressed => Some(RawInputEvent::MouseWheel {
+            dx: 0,
+            dy: -120,
+            suppressed,
+        }),
+        6 if pressed => Some(RawInputEvent::MouseWheel {
+            dx: -120,
+            dy: 0,
+            suppressed,
+        }),
+        7 if pressed => Some(RawInputEvent::MouseWheel {
+            dx: 120,
+            dy: 0,
+            suppressed,
+        }),
         _ => None,
     }
 }

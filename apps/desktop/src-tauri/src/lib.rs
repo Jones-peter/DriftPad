@@ -47,12 +47,17 @@ impl DesktopBridgeState {
         // only (broadcast for discovery, never a secret). Unknown peers pair
         // only after the user accepts a prompt on this machine.
         embedded_state.pairing_gate().set_consent_enabled(true);
+        let hub = ServerHub::new();
+        // Mirror hub session lifecycle into the gate's one-to-one
+        // slot so inbound attempts busy-reject while outbound (and
+        // vice versa) at the transport, before any prompt.
+        hub.set_pairing_gate(embedded_state.pairing_gate().clone());
         Self {
             ipc_config,
             embedded_token,
             embedded_state,
             discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
-            hub: ServerHub::new(),
+            hub,
         }
     }
 
@@ -89,6 +94,26 @@ async fn open_pairing_window(
 ) -> Result<IpcResponse, String> {
     Ok(bridge
         .dispatch(DaemonCommand::OpenPairing { ttl_secs })
+        .await)
+}
+
+/// Records the UI's Discover mode ("connect" / "get-connected") in the
+/// backend: exposed in the UI snapshot and advertised in the LAN
+/// discovery beacon. Advisory only — inbound requests are never
+/// auto-rejected based on mode; every connection still needs explicit
+/// host approval, and a machine whose UI has not pushed a mode yet
+/// must remain reachable for approval.
+#[tauri::command]
+async fn set_discover_mode(
+    bridge: State<'_, DesktopBridgeState>,
+    mode: String,
+) -> Result<IpcResponse, String> {
+    // The embedded state owns the listener + beacon in this process,
+    // so keep its copy (the beacon's shared handle) in sync even when
+    // the snapshot itself is served by an external daemon.
+    bridge.embedded_state.set_discover_mode(&mode);
+    Ok(bridge
+        .dispatch(DaemonCommand::SetDiscoverMode { mode })
         .await)
 }
 
@@ -132,6 +157,16 @@ async fn connect_by_connection_number(
         });
     }
 
+    // One client <-> one server: while a session is connected in
+    // either direction, refuse new connection attempts as busy
+    // without disturbing the existing session.
+    if bridge.hub.active_session_peer().is_some() {
+        return Ok(IpcResponse::Error {
+            message: "Already connected to a computer. Disconnect the current session first, then connect again."
+                .to_owned(),
+        });
+    }
+
     let resolved_addr_str = if let Some(manual) = manual_address
         .as_deref()
         .map(str::trim)
@@ -167,77 +202,15 @@ async fn connect_by_connection_number(
     let remote_addr: SocketAddr = resolved_addr_str
         .parse()
         .map_err(|e| format!("Invalid LAN address '{resolved_addr_str}': {e}"))?;
-    let bind_addr: SocketAddr = "0.0.0.0:0"
-        .parse()
-        .map_err(|_| "invalid local UDP bind address".to_owned())?;
-    let data_dir = bridge.embedded_state.data_dir();
-    let identity =
-        DeviceIdentity::load_or_generate(data_dir, &bridge.embedded_state.machine_name())
-            .map_err(|e| e.to_string())?;
-    let trust = bridge.embedded_state.trust_store().clone();
-    let ep = QuicEndpoint::bind(bind_addr, identity, trust.clone(), PairingGate::new())
-        .map_err(|e| e.to_string())?;
 
-    // Already pinned on both sides: connect directly, no pairing prompt.
-    // This is the ONLY path that skips host consent.
-    match ep.connect_pinned(remote_addr).await {
-        Ok(conn) => {
-            let peer_id_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
-            driftpad_daemon::log_line(
-                driftpad_daemon::LogLevel::Info,
-                "desktop.connect",
-                &format!(
-                    "peer {peer_id_hex} already pinned; connecting directly without pairing prompt"
-                ),
-            );
-            match attach_and_report(
-                &bridge,
-                app.clone(),
-                ep,
-                conn,
-                peer_id_hex,
-                digits.clone(),
-                remote_addr,
-                trust,
-                &resolved_addr_str,
-            )
-            .await
-            {
-                Ok(response) => return Ok(response),
-                Err(err) => {
-                    // Asymmetric trust: we pin the host, but the host no
-                    // longer pins us (fresh install / deleted pairing on
-                    // their side). `connect_pinned` still returns Ok
-                    // locally — QUIC stream open is local — and the host
-                    // then closes the link as untrusted, so the failure
-                    // only surfaces at Hello exchange inside attach.
-                    // Fall back to a pairing request so the host gets
-                    // the Accept/Reject prompt instead of a dead connect.
-                    driftpad_daemon::log_line(
-                        driftpad_daemon::LogLevel::Warn,
-                        "desktop.connect",
-                        &format!(
-                            "pinned link failed at Hello ({err}); falling back to pairing request so the host can approve"
-                        ),
-                    );
-                }
-            }
-        }
-        Err(err) => {
-            driftpad_daemon::log_line(
-                driftpad_daemon::LogLevel::Info,
-                "desktop.connect",
-                &format!("peer not pinned yet ({err}); requesting pairing approval on host"),
-            );
-        }
-    }
-
+    // Every connection is approved by the host, pinned or not:
+    // pinning verifies identity, it is never standing consent. The
+    // connect flow therefore always starts with a consent request;
+    // the host's accept grants the one pinned session that follows.
     pair_then_attach(&bridge, app, digits, remote_addr, &resolved_addr_str).await
 }
 
-/// Attaches a pinned connection to the hub and reports the live link.
-/// `Err` means the Hello exchange failed (e.g. asymmetric trust), which
-/// the caller may repair by requesting pairing.
+/// Attaches an approved pinned connection to the hub and reports the live link.
 #[allow(clippy::too_many_arguments)]
 async fn attach_and_report(
     bridge: &DesktopBridgeState,
@@ -280,8 +253,9 @@ async fn attach_and_report(
     })
 }
 
-/// Requests pairing (host Accept/Reject prompt), then opens the pinned
-/// live link. Used for first-time pairing and asymmetric-trust repair.
+/// Requests host approval (Accept/Reject prompt on the other
+/// computer, every connection, pinned or not), then opens the pinned
+/// live link the approval grants.
 async fn pair_then_attach(
     bridge: &DesktopBridgeState,
     app: AppHandle,
@@ -305,7 +279,11 @@ async fn pair_then_attach(
         Err(err) => {
             ep.close();
             let msg = err.to_string();
-            let friendly = if msg.contains("declined") || msg.contains("approval") {
+            let friendly = if msg.contains("already connected") {
+                format!(
+                    "The other computer is already connected to a computer. Disconnect that session first, then try again. ({msg})"
+                )
+            } else if msg.contains("declined") || msg.contains("approval") {
                 format!(
                     "Pairing was not approved on the other computer. Ask its user to accept the Driftpad pairing prompt, then try again. ({msg})"
                 )
@@ -363,6 +341,12 @@ async fn pair_with_peer(
     address: String,
     code: String,
 ) -> Result<IpcResponse, String> {
+    if bridge.hub.active_session_peer().is_some() {
+        return Ok(IpcResponse::Error {
+            message: "Already connected to a computer. Disconnect the current session first, then pair again."
+                .to_owned(),
+        });
+    }
     let remote_addr: SocketAddr = address
         .parse()
         .map_err(|e| format!("Invalid peer IP:port '{address}': {e}"))?;
@@ -416,9 +400,10 @@ fn get_pending_pairing_request(
     bridge.embedded_state.pairing_gate().pending_request()
 }
 
-/// Accepts or rejects the pending pairing request `request_id`. Accepting
-/// pins the peer's certificate; consent is only needed the first time
-/// (revoke/delete in Settings to undo).
+/// Accepts or rejects the pending approval request `request_id`
+/// (pairing or direct session; see `PendingPairingRequest.kind`).
+/// Accepting pins the peer's certificate and grants the one session
+/// that follows; the next connection prompts again.
 #[tauri::command]
 fn respond_to_pairing_request(
     bridge: State<'_, DesktopBridgeState>,
@@ -477,11 +462,18 @@ async fn share_paths(
         );
     }
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let shared = bridge.hub.shares().share_paths(path_bufs, &app).await?;
-    Ok(format!(
+    let (shared, failures) = bridge.hub.shares().share_paths(path_bufs, &app).await;
+    if shared.is_empty() && !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    let mut message = format!(
         "Shared {} item(s) into the network. Connected systems can download them from Transfers.",
         shared.len()
-    ))
+    );
+    if !failures.is_empty() {
+        message.push_str(&format!(" Could not share: {}", failures.join("; ")));
+    }
+    Ok(message)
 }
 
 /// Stops sharing one item; connected systems see it disappear.
@@ -759,11 +751,12 @@ pub fn run() -> Result<(), tauri::Error> {
                         return;
                     }
                 };
-                let discovery = LanDiscovery::start_with_connection_number(
+                let discovery = LanDiscovery::start_with_connection_number_and_mode(
                     listener_state.lan_discovery_enabled(),
                     &machine_name,
                     &conn_num,
                     port,
+                    listener_state.discover_mode_handle(),
                 );
                 if let Ok(ref disc) = discovery {
                     let src_map = disc.peers_handle();
@@ -783,72 +776,90 @@ pub fn run() -> Result<(), tauri::Error> {
                 listener_state.set_quic_status(true, None);
 
                 loop {
-                    match ep.accept_incoming_event().await {
-                        Ok(IncomingQuicEvent::Paired(peer)) => {
-                            driftpad_daemon::log_line(
-                                driftpad_daemon::LogLevel::Info,
-                                "desktop.pairing",
-                                &format!(
-                                    "pairing accepted and pinned: {} ({})",
-                                    peer.display_name, peer.peer_id_hex
-                                ),
-                            );
-                            let _ = trust.save_to_dir(&data_dir);
-                            let _ =
-                                listener_state
-                                    .audit_logger()
-                                    .append(AuditEventKind::PeerPaired {
-                                        peer_id_hex: peer.peer_id_hex,
-                                        display_name: peer.display_name,
-                                    });
-                        }
-                        Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
-                            let peer_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
-                            driftpad_daemon::log_line(
-                                driftpad_daemon::LogLevel::Info,
-                                "desktop.listener",
-                                &format!(
-                                    "pinned peer {peer_hex} connected inbound (already trusted, no pairing prompt); role=client"
-                                ),
-                            );
-                            listener_state.set_role_client();
-                            let _ = listener_state.audit_logger().append(
-                                AuditEventKind::PeerConnected {
-                                    peer_id_hex: peer_hex.clone(),
-                                    role: "client".to_owned(),
-                                },
-                            );
-                            if let Ok(client_id) =
-                                DeviceIdentity::load_or_generate(&data_dir, &machine_name)
-                            {
-                                let app_for_client = client_app_handle.clone();
-                                let hub_for_client = inbound_hub.clone();
-                                let state_for_client = listener_state.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    session_bridge::run_client_session(
-                                        *conn,
-                                        client_id,
-                                        peer_hex,
-                                        hub_for_client,
-                                        state_for_client,
-                                        app_for_client,
-                                    )
-                                    .await;
-                                });
-                            }
-                        }
+                    // Accept without routing, then resolve each
+                    // connection in its own task: a pending approval
+                    // prompt (up to 30 s) must not block accepting —
+                    // and busy-rejecting — other connection attempts,
+                    // and the existing session is never disturbed.
+                    let pending = match ep.accept_next_incoming().await {
+                        Ok(pending) => pending,
                         Err(err) => {
-                            // Keep accepting subsequent pairing/pinned
-                            // connections cleanly. Logged so a missing
-                            // pairing popup is diagnosable (declined,
-                            // timed out, untrusted, rate-limited...).
                             driftpad_daemon::log_line(
                                 driftpad_daemon::LogLevel::Info,
                                 "desktop.listener",
                                 &format!("inbound connection not accepted: {err}"),
                             );
+                            continue;
                         }
-                    }
+                    };
+                    let trust = trust.clone();
+                    let data_dir = data_dir.clone();
+                    let machine_name = machine_name.clone();
+                    let listener_state = listener_state.clone();
+                    let inbound_hub = inbound_hub.clone();
+                    let client_app_handle = client_app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        match pending.resolve().await {
+                            Ok(IncomingQuicEvent::Paired(peer)) => {
+                                driftpad_daemon::log_line(
+                                    driftpad_daemon::LogLevel::Info,
+                                    "desktop.pairing",
+                                    &format!(
+                                        "connection approved and pinned: {} ({}); awaiting its pinned session",
+                                        peer.display_name, peer.peer_id_hex
+                                    ),
+                                );
+                                let _ = trust.save_to_dir(&data_dir);
+                                let _ = listener_state.audit_logger().append(
+                                    AuditEventKind::PeerPaired {
+                                        peer_id_hex: peer.peer_id_hex,
+                                        display_name: peer.display_name,
+                                    },
+                                );
+                            }
+                            Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
+                                let peer_hex =
+                                    conn.peer_fingerprint().to_hex()[..32].to_owned();
+                                driftpad_daemon::log_line(
+                                    driftpad_daemon::LogLevel::Info,
+                                    "desktop.listener",
+                                    &format!(
+                                        "approved peer {peer_hex} connected inbound; role=client"
+                                    ),
+                                );
+                                listener_state.set_role_client();
+                                let _ = listener_state.audit_logger().append(
+                                    AuditEventKind::PeerConnected {
+                                        peer_id_hex: peer_hex.clone(),
+                                        role: "client".to_owned(),
+                                    },
+                                );
+                                if let Ok(client_id) =
+                                    DeviceIdentity::load_or_generate(&data_dir, &machine_name)
+                                {
+                                    session_bridge::run_client_session(
+                                        *conn,
+                                        client_id,
+                                        peer_hex,
+                                        inbound_hub,
+                                        listener_state,
+                                        client_app_handle,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(err) => {
+                                // Logged so a missing approval popup is
+                                // diagnosable (declined, timed out,
+                                // untrusted, busy, rate-limited...).
+                                driftpad_daemon::log_line(
+                                    driftpad_daemon::LogLevel::Info,
+                                    "desktop.listener",
+                                    &format!("inbound connection not accepted: {err}"),
+                                );
+                            }
+                        }
+                    });
                 }
             });
 
@@ -903,6 +914,7 @@ pub fn run() -> Result<(), tauri::Error> {
             save_ui_config,
             open_pairing_window,
             list_discovered_lan_peers,
+            set_discover_mode,
             connect_by_connection_number,
             pair_with_peer,
             get_pending_pairing_request,

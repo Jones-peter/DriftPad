@@ -1,23 +1,21 @@
 ---
 title: Firewall & Ports
-description: Local network ports used by Driftpad for encrypted QUIC transport and zero-config LAN discovery.
+description: The two UDP ports DriftPad uses on your local network, and firewall setup.
 ---
 
-Driftpad communicates **strictly over your local network (LAN)**. No cloud relay, no inbound internet port forwarding, and no telemetry ports are ever opened.
+DriftPad works **only on your local network**. There is no cloud relay, no inbound internet port forwarding, and no telemetry.
 
-## Required Local Network Ports
+## Ports
 
 | Port | Protocol | Purpose | Required? |
-|---|---|---|---|
-| **24800** | UDP | Encrypted QUIC (TLS 1.3 mTLS) for mouse, keyboard, clipboard, and file transfers | **Yes** |
-| **24801** | UDP | Lightweight LAN broadcast discovery beacon (fallback when mDNS is blocked) | Recommended |
-| **5353** | UDP | Standard mDNS (`_driftpad._udp.local.`) peer discovery | Optional |
+| --- | --- | --- | --- |
+| **24800** | UDP | Encrypted QUIC link (TLS 1.3): mouse, keyboard, clipboard, shared-file downloads | Yes |
+| **24801** | UDP | Broadcast discovery beacon (fallback when mDNS is blocked) | Recommended |
+| **5353** | UDP | Standard mDNS peer discovery | Optional |
 
-## Automatic Windows Firewall Setup
+## Windows Firewall
 
-The official Windows NSIS installer (`Driftpad_*_x64-setup.exe`) automatically registers an inbound Windows Firewall rule (`Driftpad LAN (UDP 24800-24801)`) scoped strictly to **Private and Domain** networks during installation, and removes it cleanly on uninstall.
-
-### Manual Windows PowerShell Rule (Portable `.exe` or Custom Port)
+The NSIS `.exe` installer registers an inbound rule (`Driftpad LAN (UDP 24800-24801)`) scoped to **Private and Domain** networks, and removes it on uninstall. For a portable build or a manual rule:
 
 ```powershell
 New-NetFirewallRule `
@@ -29,7 +27,7 @@ New-NetFirewallRule `
   -Profile Private,Domain
 ```
 
-## Linux (`ufw` / `firewalld`)
+## Linux
 
 ```bash
 # UFW (Ubuntu / Debian)
@@ -40,6 +38,8 @@ sudo firewall-cmd --add-port=24800-24801/udp --permanent
 sudo firewall-cmd --reload
 ```
 
-## Manual IP Fallback (When Broadcast / mDNS Is Blocked)
+## When discovery is blocked
 
-On segmented corporate VLANs where both mDNS and UDP broadcast are blocked, expand **Manual IP fallback** on the **Home** tab and enter the remote computer's LAN `IP:24800` shown in its bottom status bar alongside its 9-digit Connection Number. Once paired, Driftpad caches the address for instant future reconnects.
+On segmented networks where mDNS and broadcast are both blocked, use the **manual IP fallback** in Connect to systems mode: enter the other computer's LAN address (`IP:24800`) and its 9-digit connection number. The Get connected side still has to approve the connection.
+
+`driftpad doctor` checks the listen port and prints firewall guidance. It cannot verify your actual firewall rules without elevation, and says so rather than guessing.

@@ -16,12 +16,14 @@ import {
   fetchLivePeerMetrics,
   fetchPendingPairingRequest,
   fetchUiSnapshot,
+  isSessionRequest,
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
   respondToPairingRequest,
   revokePeer,
   sendPathsToPeer,
+  setDiscoverMode as pushDiscoverMode,
   setTransfersPaused,
   subscribeTransferProgress,
   triggerIdentifyBroadcast,
@@ -40,6 +42,12 @@ import { mergeDeskMonitors } from "./deskLayout";
 import { buildRadarPeers } from "./components/home/radarLayout";
 import { t } from "./i18n";
 import { deriveSessionRole } from "./sessionRole";
+import {
+  loadDiscoverMode,
+  parseDiscoverMode,
+  storeDiscoverMode,
+  type DiscoverMode,
+} from "./discoverMode";
 
 /** Dev-only preview flags (?clientMock=1, ?pairingMock=1); never in production. */
 function devPreviewFlag(name: string): boolean {
@@ -141,6 +149,48 @@ function devRadarMock() {
   };
 }
 
+/**
+ * Dev-only "Get connected" waiting preview (?getConnectedMock=1):
+ * idle snapshot, no live session, so the waiting view can be shot.
+ */
+function devGetConnectedMock() {
+  if (!devPreviewFlag("getConnectedMock")) return null;
+  const snapshot = createFallbackSnapshot();
+  snapshot.config.machine_name = "Jones-PC";
+  return { snapshot, metrics: [] as LivePeerMetric[] };
+}
+
+/**
+ * Dev-only transfers preview session (?transfersMock=1): controlling
+ * Home PC, so the network-share page shows a connected system.
+ */
+function devTransfersSessionMock() {
+  if (!devPreviewFlag("transfersMock")) return null;
+  const peer = {
+    peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    display_name: "Home PC",
+    paired_at_unix_s: 0,
+    revoked: false,
+  };
+  const snapshot = createFallbackSnapshot();
+  snapshot.config.machine_name = "Jones-PC";
+  snapshot.peers = [peer];
+  return {
+    snapshot,
+    metrics: [
+      {
+        peer_id_hex: peer.peer_id_hex,
+        screen_number: 2,
+        connected: true,
+        rtt_ms: 4,
+        motion_coalesced: 0,
+        enter_acked: true,
+        injection_failures: 0,
+      },
+    ] as LivePeerMetric[],
+  };
+}
+
 /** Dev-only transfer activity preview (?transfersMock=1). */
 function devTransfersMock(): QueuedTransfer[] {
   if (!devPreviewFlag("transfersMock")) return [];
@@ -182,7 +232,9 @@ export function App() {
 function MainApp() {
   const clientMock = useMemo(devClientMock, []);
   const radarMock = useMemo(devRadarMock, []);
-  const devMock = clientMock ?? radarMock;
+  const getConnectedMock = useMemo(devGetConnectedMock, []);
+  const transfersSessionMock = useMemo(devTransfersSessionMock, []);
+  const devMock = clientMock ?? radarMock ?? getConnectedMock ?? transfersSessionMock;
   const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(
     () => devMock?.snapshot ?? createFallbackSnapshot(),
@@ -209,10 +261,30 @@ function MainApp() {
           remote_address: "192.168.1.42:24800",
           confirmation_code: "418 207",
           expires_at_unix_s: Math.floor(Date.now() / 1000) + 30,
+          kind: "pairing",
         }
       : null,
   );
   const [pairingResponding, setPairingResponding] = useState(false);
+  // Discover mode (Connect / Get connected), persisted locally; a live
+  // session overrides it in HomePage. Dev ?mode= forces it for previews.
+  const [discoverMode, setDiscoverMode] = useState<DiscoverMode>(() => {
+    const devMode = import.meta.env.DEV
+      ? new URLSearchParams(window.location.search).get("mode")
+      : null;
+    return devMode ? parseDiscoverMode(devMode) : loadDiscoverMode();
+  });
+  const changeDiscoverMode = useCallback((next: DiscoverMode) => {
+    setDiscoverMode(next);
+    storeDiscoverMode(next);
+    // Best-effort: backend stores/advertises it; old backends ignore.
+    void pushDiscoverMode(next);
+  }, []);
+  // Push the stored mode once on startup so the backend snapshot and
+  // discovery beacon match the UI even before the user toggles.
+  useEffect(() => {
+    void pushDiscoverMode(loadDiscoverMode());
+  }, []);
   const [pairingNowS, setPairingNowS] = useState(() => Math.floor(Date.now() / 1000));
   // Config editing/persistence bookkeeping (see updateConfig/mergeSnapshot).
   const configRef = useRef<DaemonPersistentConfig>(snapshot.config);
@@ -387,13 +459,13 @@ function MainApp() {
         // click landed — never claim a pairing happened when it did not.
         pushToast(
           "warn",
-          "Pairing request expired",
+          "Connection request expired",
           `Ask ${request.peer_name} to connect again.`,
         );
       } else if (accept) {
-        pushToast("ok", "Pairing accepted", `${request.peer_name} is now trusted.`);
+        pushToast("ok", "Connection accepted", `${request.peer_name} is now connected.`);
       } else {
-        pushToast("warn", "Pairing rejected");
+        pushToast("warn", "Connection rejected");
       }
     } finally {
       setPairingResponding(false);
@@ -534,18 +606,25 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      {pendingPairing && (
+      {pendingPairing &&
+        !(
+          activeTab === "home" &&
+          discoverMode === "get-connected" &&
+          session.controlledBy.length === 0
+        ) && (
         <div className="dp-modal-backdrop">
           <div
             className="dp-modal"
             role="alertdialog"
             aria-modal="true"
-            aria-label="Pairing request"
+            aria-label="Connection request"
           >
-            <PairingIllustration size={96} />
-            <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to pair</h2>
+            <PairingIllustration size={64} />
+            <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
             <p className="dp-modal-sub">
-              It will control this computer's mouse and keyboard.
+              {isSessionRequest(pendingPairing)
+                ? "This computer is already paired, but approval is required every time. It will control this computer's mouse and keyboard."
+                : "This is a new computer. It will control this computer's mouse and keyboard."}
               {pendingPairing.remote_address && (
                 <>
                   {" "}
@@ -553,16 +632,23 @@ function MainApp() {
                 </>
               )}
             </p>
-            <div className="dp-modal-code">
-              <span className="dp-modal-code-label">Confirmation code</span>
-              <span className="dp-mono dp-modal-code-value">
-                {pendingPairing.confirmation_code}
-              </span>
-              <span className="dp-modal-code-hint">
-                Accept only if this matches the other computer. Auto-rejects in{" "}
+            {isSessionRequest(pendingPairing) ? (
+              <p className="dp-modal-sub">
+                Accept only if you expect this connection. Auto-rejects in{" "}
                 {pairingSecondsLeft}s.
-              </span>
-            </div>
+              </p>
+            ) : (
+              <div className="dp-modal-code">
+                <span className="dp-modal-code-label">Confirmation code</span>
+                <span className="dp-mono dp-modal-code-value">
+                  {pendingPairing.confirmation_code}
+                </span>
+                <span className="dp-modal-code-hint">
+                  Accept only if this matches the other computer. Auto-rejects in{" "}
+                  {pairingSecondsLeft}s.
+                </span>
+              </div>
+            )}
             <div className="dp-modal-actions">
               <ActionButton
                 disabled={pairingResponding}
@@ -616,6 +702,12 @@ function MainApp() {
               pushToast("info", "Device removed");
             }}
             onToast={pushToast}
+            mode={discoverMode}
+            onModeChange={changeDiscoverMode}
+            pendingPairing={pendingPairing}
+            pairingSecondsLeft={pairingSecondsLeft}
+            pairingResponding={pairingResponding}
+            onRespondPairing={(accept) => void respondToPendingPairing(accept)}
           />
         )}
 

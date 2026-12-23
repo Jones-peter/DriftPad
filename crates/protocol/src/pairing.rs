@@ -63,6 +63,9 @@ pub enum PairingRejectReason {
     UnsupportedVersion,
     /// Consent pairing is disabled on the host.
     Disabled,
+    /// The host is already connected to a computer (one client <-> one
+    /// server): disconnect the existing session first.
+    SessionBusy,
 }
 
 impl PairingRejectReason {
@@ -73,6 +76,7 @@ impl PairingRejectReason {
             Self::Busy => 2,
             Self::UnsupportedVersion => 3,
             Self::Disabled => 4,
+            Self::SessionBusy => 5,
         }
     }
 
@@ -83,6 +87,7 @@ impl PairingRejectReason {
             2 => Ok(Self::Busy),
             3 => Ok(Self::UnsupportedVersion),
             4 => Ok(Self::Disabled),
+            5 => Ok(Self::SessionBusy),
             other => Err(ProtocolError::UnknownFrameTag(other)),
         }
     }

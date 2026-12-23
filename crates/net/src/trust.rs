@@ -20,6 +20,19 @@ use crate::identity::{CertFingerprint, encode_hex};
 pub const DEFAULT_PAIRING_TTL_SECS: u64 = 60;
 /// Default maximum failed pairing attempts before automatic lockout.
 pub const DEFAULT_MAX_PAIRING_ATTEMPTS: u8 = 3;
+/// How long a host consent accept authorises the one pinned session
+/// that immediately follows it. The grant is single-use and bound to
+/// the approved peer's fingerprint: it exists so the pairing prompt
+/// and the session it approved are one approval, not two — every
+/// *new* connection still prompts, pinned or not.
+pub const SESSION_GRANT_TTL_SECS: u64 = 60;
+/// How long a consent accept reserves the one-to-one session slot for
+/// the approved peer while it opens its pinned session.
+pub const SESSION_RESERVATION_TTL_SECS: u64 = 60;
+/// After the host declines/times out a direct-session prompt, further
+/// direct attempts from that peer are refused without prompting for
+/// this long, so an auto-reconnect loop cannot prompt-spam the host.
+pub const SESSION_PROMPT_COOLDOWN_SECS: u64 = 60;
 
 /// Metadata for a paired and pinned remote Driftpad peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +278,16 @@ pub struct PendingPairingRequest {
     pub confirmation_code: String,
     /// Unix timestamp (seconds) after which this request auto-rejects.
     pub expires_at_unix_s: u64,
+    /// `"pairing"` for a pairing request, `"session"` for a direct
+    /// pinned-session connection from an already-paired peer. Both
+    /// require explicit host approval, every time; the UI wording
+    /// differs ("wants to pair" vs "wants to connect").
+    #[serde(default = "default_consent_kind")]
+    pub kind: String,
+}
+
+fn default_consent_kind() -> String {
+    "pairing".to_owned()
 }
 
 struct PendingConsent {
@@ -281,6 +304,26 @@ impl core::fmt::Debug for PendingConsent {
     }
 }
 
+/// What currently occupies the one-to-one session slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSlotKind {
+    /// Consent accepted; the approved peer is opening its session.
+    Reserved,
+    /// A peer is connected inbound (controlling this machine).
+    Inbound,
+    /// This machine is connected outbound (controlling a peer).
+    Outbound,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSession {
+    peer_id_hex: String,
+    kind: SessionSlotKind,
+    /// Reservation expiry; established sessions do not expire here
+    /// (they are cleared explicitly on disconnect/session end).
+    expires_at: Option<Instant>,
+}
+
 #[derive(Debug)]
 struct PairingGateInner {
     one_time: Option<PairingWindowState>,
@@ -291,6 +334,14 @@ struct PairingGateInner {
     pending: Option<PendingConsent>,
     next_request_id: u64,
     rate_limiter: crate::rate_limit::PairingRateLimiter,
+    /// Single-use session grants by peer fingerprint hex (see
+    /// [`SESSION_GRANT_TTL_SECS`]).
+    session_grants: BTreeMap<String, Instant>,
+    /// The one-to-one session slot: at most one connected peer, in
+    /// either direction. Everyone else is refused as busy.
+    active_session: Option<ActiveSession>,
+    /// Direct-session prompt cooldowns by peer fingerprint hex.
+    session_prompt_cooldowns: BTreeMap<String, Instant>,
 }
 
 /// Thread-safe pairing gate: host-consent prompts plus an optional
@@ -316,6 +367,9 @@ impl Default for PairingGate {
                 pending: None,
                 next_request_id: 1,
                 rate_limiter: crate::rate_limit::PairingRateLimiter::new(),
+                session_grants: BTreeMap::new(),
+                active_session: None,
+                session_prompt_cooldowns: BTreeMap::new(),
             })),
         }
     }
@@ -417,6 +471,7 @@ impl PairingGate {
         fingerprint_hex: String,
         remote_address: String,
         confirmation_code: String,
+        kind: &str,
     ) -> Result<(u64, tokio::sync::oneshot::Receiver<bool>), NetError> {
         let Ok(mut guard) = self.inner.lock() else {
             return Err(NetError::PairingClosed);
@@ -449,6 +504,7 @@ impl PairingGate {
                 remote_address,
                 confirmation_code,
                 expires_at_unix_s,
+                kind: kind.to_owned(),
             },
             expires_at: Instant::now() + timeout,
             responder: tx,
@@ -495,6 +551,213 @@ impl PairingGate {
             && guard.pending.as_ref().is_some_and(|p| p.request.id == id)
         {
             guard.pending = None;
+        }
+    }
+
+    fn prune_session_state(inner: &mut PairingGateInner) {
+        let now = Instant::now();
+        inner.session_grants.retain(|_, expiry| *expiry > now);
+        inner
+            .session_prompt_cooldowns
+            .retain(|_, expiry| *expiry > now);
+        if inner
+            .active_session
+            .as_ref()
+            .is_some_and(|session| session.expires_at.is_some_and(|expiry| expiry <= now))
+        {
+            inner.active_session = None;
+        }
+    }
+
+    fn peer_id_hex_of(fingerprint_hex: &str) -> String {
+        fingerprint_hex.chars().take(32).collect()
+    }
+
+    /// Records that the host just approved `fingerprint_hex`: the one
+    /// pinned session it opens next (within
+    /// [`SESSION_GRANT_TTL_SECS`]) needs no second prompt. This is
+    /// the *only* prompt skip, and it is created by an approval.
+    pub fn grant_session(&self, fingerprint_hex: &str) {
+        self.grant_session_for(fingerprint_hex, Duration::from_secs(SESSION_GRANT_TTL_SECS));
+    }
+
+    fn grant_session_for(&self, fingerprint_hex: &str, ttl: Duration) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::prune_session_state(&mut guard);
+            guard
+                .session_grants
+                .insert(fingerprint_hex.to_owned(), Instant::now() + ttl);
+        }
+    }
+
+    /// Consumes a session grant for `fingerprint_hex`, if one is live.
+    pub fn consume_session_grant(&self, fingerprint_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        Self::prune_session_state(&mut guard);
+        guard.session_grants.remove(fingerprint_hex).is_some()
+    }
+
+    /// Whether the one-to-one session slot is occupied (connected or
+    /// reserved), so a new pairing/session attempt must be refused
+    /// as busy without disturbing the existing session.
+    #[must_use]
+    pub fn session_busy(&self) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        Self::prune_session_state(&mut guard);
+        guard.active_session.is_some()
+    }
+
+    /// Peer id hex occupying the session slot, if any.
+    #[must_use]
+    pub fn active_session_peer_id(&self) -> Option<String> {
+        let mut guard = self.inner.lock().ok()?;
+        Self::prune_session_state(&mut guard);
+        guard
+            .active_session
+            .as_ref()
+            .map(|session| session.peer_id_hex.clone())
+    }
+
+    /// Reserves the session slot for a just-approved peer opening its
+    /// pinned session. Fails when the slot is already occupied.
+    pub fn reserve_session(&self, fingerprint_hex: &str) -> bool {
+        self.reserve_session_for(
+            fingerprint_hex,
+            Duration::from_secs(SESSION_RESERVATION_TTL_SECS),
+        )
+    }
+
+    fn reserve_session_for(&self, fingerprint_hex: &str, ttl: Duration) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        Self::prune_session_state(&mut guard);
+        if guard.active_session.is_some() {
+            return false;
+        }
+        guard.active_session = Some(ActiveSession {
+            peer_id_hex: Self::peer_id_hex_of(fingerprint_hex),
+            kind: SessionSlotKind::Reserved,
+            expires_at: Some(Instant::now() + ttl),
+        });
+        true
+    }
+
+    /// Whether an inbound session from `fingerprint_hex` would be
+    /// refused as busy right now (anyone else holds the slot, or this
+    /// machine holds it outbound — including to the same peer).
+    #[must_use]
+    pub fn session_busy_for_inbound(&self, fingerprint_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        Self::prune_session_state(&mut guard);
+        let peer_id_hex = Self::peer_id_hex_of(fingerprint_hex);
+        match &guard.active_session {
+            None => false,
+            Some(session) => {
+                !(session.peer_id_hex == peer_id_hex
+                    && matches!(
+                        session.kind,
+                        SessionSlotKind::Reserved | SessionSlotKind::Inbound
+                    ))
+            }
+        }
+    }
+
+    /// Claims the session slot for an inbound pinned session from
+    /// `fingerprint_hex`. Allowed from empty, from that peer's own
+    /// reservation, or as a reconnect of that peer's inbound session;
+    /// refused (busy) while anyone else — or this machine outbound to
+    /// anyone, including the same peer — holds the slot.
+    pub fn claim_inbound_session(&self, fingerprint_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        Self::prune_session_state(&mut guard);
+        let peer_id_hex = Self::peer_id_hex_of(fingerprint_hex);
+        let allowed = match &guard.active_session {
+            None => true,
+            Some(session) => {
+                session.peer_id_hex == peer_id_hex
+                    && matches!(
+                        session.kind,
+                        SessionSlotKind::Reserved | SessionSlotKind::Inbound
+                    )
+            }
+        };
+        if allowed {
+            guard.active_session = Some(ActiveSession {
+                peer_id_hex,
+                kind: SessionSlotKind::Inbound,
+                expires_at: None,
+            });
+        }
+        allowed
+    }
+
+    /// Claims the session slot for an outbound session this machine
+    /// established to `peer_id_hex`. Refused while an inbound session
+    /// (or another outbound) holds the slot.
+    pub fn claim_outbound_session(&self, peer_id_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        Self::prune_session_state(&mut guard);
+        let allowed = match &guard.active_session {
+            None => true,
+            Some(session) => {
+                session.peer_id_hex == peer_id_hex && session.kind == SessionSlotKind::Outbound
+            }
+        };
+        if allowed {
+            guard.active_session = Some(ActiveSession {
+                peer_id_hex: peer_id_hex.to_owned(),
+                kind: SessionSlotKind::Outbound,
+                expires_at: None,
+            });
+        }
+        allowed
+    }
+
+    /// Releases the session slot if `peer_id_hex` holds it
+    /// (disconnect, session end, supervisor teardown).
+    pub fn clear_session(&self, peer_id_hex: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::prune_session_state(&mut guard);
+            if guard
+                .active_session
+                .as_ref()
+                .is_some_and(|session| session.peer_id_hex == peer_id_hex)
+            {
+                guard.active_session = None;
+            }
+        }
+    }
+
+    /// Whether direct-session prompts for `fingerprint_hex` are in
+    /// post-decline cooldown (refuse without prompting).
+    #[must_use]
+    pub fn session_prompt_cooldown_active(&self, fingerprint_hex: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        Self::prune_session_state(&mut guard);
+        guard.session_prompt_cooldowns.contains_key(fingerprint_hex)
+    }
+
+    /// Starts the post-decline prompt cooldown for `fingerprint_hex`.
+    pub fn record_session_prompt_declined(&self, fingerprint_hex: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::prune_session_state(&mut guard);
+            guard.session_prompt_cooldowns.insert(
+                fingerprint_hex.to_owned(),
+                Instant::now() + Duration::from_secs(SESSION_PROMPT_COOLDOWN_SECS),
+            );
         }
     }
 
@@ -589,7 +852,8 @@ mod pairing_gate_tests {
                 "a".into(),
                 "ff".into(),
                 "1.2.3.4:1".into(),
-                "123456".into()
+                "123456".into(),
+                "pairing",
             )
             .is_err()
         );
@@ -600,6 +864,7 @@ mod pairing_gate_tests {
                 "ab".into(),
                 "1.2.3.4:1".into(),
                 "123456".into(),
+                "pairing",
             )
             .unwrap();
         // Only one pending prompt at a time.
@@ -608,7 +873,8 @@ mod pairing_gate_tests {
                 "b".into(),
                 "cd".into(),
                 "1.2.3.5:1".into(),
-                "654321".into()
+                "654321".into(),
+                "pairing",
             )
             .is_err()
         );
@@ -634,6 +900,7 @@ mod pairing_gate_tests {
                 "ab".into(),
                 "1.2.3.4:1".into(),
                 "123456".into(),
+                "pairing",
             )
             .unwrap();
         std::thread::sleep(Duration::from_millis(10));
@@ -645,6 +912,82 @@ mod pairing_gate_tests {
             !gate.resolve_consent(id, true),
             "expired prompt cannot be accepted"
         );
+    }
+
+    #[test]
+    fn session_grant_is_single_use_and_peer_bound() {
+        let gate = PairingGate::new();
+        let fp_a = "a".repeat(64);
+        let fp_b = "b".repeat(64);
+        assert!(!gate.consume_session_grant(&fp_a), "no grant, no skip");
+        gate.grant_session(&fp_a);
+        assert!(!gate.consume_session_grant(&fp_b), "grant is peer-bound");
+        assert!(gate.consume_session_grant(&fp_a), "approved session opens");
+        assert!(
+            !gate.consume_session_grant(&fp_a),
+            "grant is single-use: the next connection prompts again"
+        );
+        // Expired grants do not authorise anything.
+        gate.grant_session_for(&fp_a, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!gate.consume_session_grant(&fp_a));
+    }
+
+    #[test]
+    fn session_slot_is_one_to_one_in_either_direction() {
+        let gate = PairingGate::new();
+        let fp_a = "a".repeat(64);
+        let fp_b = "b".repeat(64);
+        let peer_a = "a".repeat(32);
+        assert!(!gate.session_busy());
+        // Consent accept reserves for A; B is busy everywhere.
+        assert!(gate.reserve_session(&fp_a));
+        assert!(gate.session_busy());
+        assert!(!gate.reserve_session(&fp_b));
+        assert!(!gate.claim_inbound_session(&fp_b), "B inbound: busy");
+        assert!(!gate.claim_outbound_session(&"b".repeat(32)));
+        // A's pinned session converts its reservation; reconnect of the
+        // same inbound peer re-claims, B still busy.
+        assert!(gate.claim_inbound_session(&fp_a));
+        assert!(gate.claim_inbound_session(&fp_a), "same-peer reconnect");
+        assert!(!gate.claim_inbound_session(&fp_b));
+        assert_eq!(
+            gate.active_session_peer_id().as_deref(),
+            Some(peer_a.as_str())
+        );
+        // Clearing by the wrong peer does nothing; by A frees the slot.
+        gate.clear_session(&"b".repeat(32));
+        assert!(gate.session_busy());
+        gate.clear_session(&peer_a);
+        assert!(!gate.session_busy());
+        // Outbound claim blocks inbound even from the same peer
+        // (simultaneous opposite-direction sessions are one too many).
+        assert!(gate.claim_outbound_session(&peer_a));
+        assert!(!gate.claim_inbound_session(&fp_a));
+        assert!(gate.claim_outbound_session(&peer_a), "re-attach same peer");
+        gate.clear_session(&peer_a);
+        assert!(gate.claim_inbound_session(&fp_b), "slot free for B now");
+    }
+
+    #[test]
+    fn session_reservation_expires() {
+        let gate = PairingGate::new();
+        assert!(gate.reserve_session_for(&"a".repeat(64), Duration::from_millis(1)));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            !gate.session_busy(),
+            "stale reservation must not wedge busy"
+        );
+    }
+
+    #[test]
+    fn session_prompt_cooldown_suppresses_reprompts() {
+        let gate = PairingGate::new();
+        let fp = "a".repeat(64);
+        assert!(!gate.session_prompt_cooldown_active(&fp));
+        gate.record_session_prompt_declined(&fp);
+        assert!(gate.session_prompt_cooldown_active(&fp));
+        assert!(!gate.session_prompt_cooldown_active(&"b".repeat(64)));
     }
 
     #[test]

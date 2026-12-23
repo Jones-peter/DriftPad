@@ -41,7 +41,7 @@ pub fn peer_cert_fingerprint(conn: &quinn::Connection) -> Result<CertFingerprint
     Ok(CertFingerprint::from_der(leaf.as_ref()))
 }
 
-fn export_tls_binding(conn: &quinn::Connection) -> Result<[u8; 32], NetError> {
+pub(crate) fn export_tls_binding(conn: &quinn::Connection) -> Result<[u8; 32], NetError> {
     let mut binding = [0u8; 32];
     conn.export_keying_material(&mut binding, PAIRING_EXPORTER_LABEL, &[])
         .map_err(|_| NetError::Tls("failed to export TLS 1.3 channel binding".to_owned()))?;
@@ -213,6 +213,9 @@ pub async fn pair_as_server_with_prefix(
     trust_store: &TrustStore,
     pairing_gate: &PairingGate,
 ) -> Result<TrustedPeer, NetError> {
+    if pairing_gate.session_busy() {
+        return Err(NetError::SessionBusy);
+    }
     let Some(code) = pairing_gate.active_code() else {
         return Err(NetError::PairingClosed);
     };
@@ -288,6 +291,9 @@ pub async fn pair_as_server(
     trust_store: &TrustStore,
     pairing_gate: &PairingGate,
 ) -> Result<TrustedPeer, NetError> {
+    if pairing_gate.session_busy() {
+        return Err(NetError::SessionBusy);
+    }
     let Some(code) = pairing_gate.active_code() else {
         return Err(NetError::PairingClosed);
     };
@@ -415,10 +421,12 @@ async fn read_pairing_message(recv: &mut quinn::RecvStream) -> Result<PairingMes
     Ok(PairingMessage::decode(&buf)?)
 }
 
-/// Requests pairing as the initiating client: the host user must explicitly
-/// accept the prompt (name + fingerprint + confirmation code) on their
-/// machine. On accept both sides pin each other; already-pinned peers do
-/// not need this (use the pinned session directly).
+/// Requests pairing/connection approval as the initiating client: the
+/// host user must explicitly accept the prompt (name + fingerprint +
+/// confirmation code) on their machine, every time — already-pinned
+/// peers included. Pinning only verifies identity; it never skips
+/// consent. On accept both sides pin each other and the host grants
+/// the one pinned session that immediately follows.
 ///
 /// Returns the pinned peer and the confirmation code shown to the host, so
 /// the initiator UI can display it for comparison.
@@ -490,6 +498,9 @@ pub async fn request_pairing_as_client(
                 PairingRejectReason::Disabled => {
                     "pairing requests are disabled on the other computer"
                 }
+                PairingRejectReason::SessionBusy => {
+                    "the other computer is already connected to a computer; disconnect that session first, then try again"
+                }
             })),
             PairingMessage::Request { .. } => Err(NetError::PairingFailed(
                 "unexpected pairing request from host",
@@ -505,10 +516,12 @@ pub async fn request_pairing_as_client(
 }
 
 /// Handles an incoming consent-pairing stream (`P2` preface already read by
-/// the transport): rate-limits, surfaces a prompt via the gate for the host
-/// user to accept/reject within the consent timeout, and pins the peer only
-/// on explicit accept. This always prompts — already-pinned peers skip
-/// consent only by using a pinned session, never via a pairing request.
+/// the transport): refuses as busy while another session is connected,
+/// rate-limits, surfaces a prompt via the gate for the host user to
+/// accept/reject within the consent timeout, and pins the peer only on
+/// explicit accept. This always prompts, pinned or not. On accept the
+/// session slot is reserved for this peer and a single-use grant
+/// authorises the pinned session it opens next.
 ///
 /// # Errors
 /// Returns [`NetError`] on decline/timeout/rate-limit/disabled consent, a
@@ -554,17 +567,25 @@ pub async fn handle_pairing_request_as_server(
         };
     }
 
-    // A pairing *request* always prompts, even from an already-pinned
-    // peer. Pinned peers skip consent only by opening a pinned session
-    // directly (the normal reconnect path); reaching this handler means
-    // the initiator does not trust us (fresh install, deleted pairing on
-    // their side) and is asking to (re-)pair, which the host user must
-    // see and approve. Auto-accepting here made first-time pairing from
-    // the initiator's point of view connect with no popup at all whenever
-    // this side still had an old pin.
+    // Every connection prompts, even from an already-pinned peer:
+    // pinning verifies identity, it is not standing consent. The
+    // initiator's normal connect flow always comes through here first;
+    // a direct pinned session without a fresh grant prompts in the
+    // transport instead. Auto-accepting here made pairing connect
+    // with no popup at all whenever this side still had an old pin.
     if !pairing_gate.consent_enabled() {
         let _ = reject!(&mut send, PairingRejectReason::Disabled).await;
         return Err(NetError::PairingClosed);
+    }
+    // One client <-> one server: while a session is connected (either
+    // direction) or reserved, refuse before prompting so the existing
+    // session is never disturbed and the initiator gets a clear busy
+    // reason instead of a prompt nobody should accept.
+    if pairing_gate.session_busy() {
+        let _ = reject!(&mut send, PairingRejectReason::SessionBusy).await;
+        return Err(NetError::PairingFailed(
+            "already connected to a computer; session busy",
+        ));
     }
     if pairing_gate.check_pairing_attempt(&rate_key).is_err() {
         let _ = reject!(&mut send, PairingRejectReason::RateLimited).await;
@@ -583,6 +604,7 @@ pub async fn handle_pairing_request_as_server(
         client_fp.to_hex(),
         remote.to_string(),
         confirmation_code,
+        "pairing",
     ) {
         Ok(pair) => pair,
         Err(err) => {
@@ -595,6 +617,16 @@ pub async fn handle_pairing_request_as_server(
     let decision = tokio::time::timeout(timeout, decision_rx).await;
     match decision {
         Ok(Ok(true)) => {
+            // Reserve the one-to-one slot + grant the following pinned
+            // session. If another session claimed the slot while the
+            // prompt was up, refuse as busy instead of double-connecting.
+            if !pairing_gate.reserve_session(&client_fp.to_hex()) {
+                let _ = reject!(&mut send, PairingRejectReason::SessionBusy).await;
+                return Err(NetError::PairingFailed(
+                    "already connected to a computer; session busy",
+                ));
+            }
+            pairing_gate.grant_session(&client_fp.to_hex());
             write_pairing_message(&mut send, &accept_msg).await?;
             pairing_gate.record_pairing_success(&rate_key);
             let peer = TrustedPeer::new(client_fp, display_name);

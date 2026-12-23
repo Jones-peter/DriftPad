@@ -1,29 +1,38 @@
 ---
 title: Pairing & Trust Model
-description: How Driftpad connects devices by 9-digit connection number over TLS 1.3 and pins Ed25519 keys.
+description: Approval on every connection, one-to-one sessions, and why the 9-digit number is only an identifier.
 ---
 
-Driftpad encrypts every packet between computers by default. There are no user accounts, no cloud relay servers, and no unencrypted fallback mode.
+DriftPad encrypts the link between the two connected computers with QUIC and TLS 1.3 (mutual, pinned peer keys). There are no user accounts, no cloud relay, and no unencrypted fallback.
 
-## Device Identity & Connection Number
+## Modes: Connect to systems and Get connected
 
-On first launch, each computer generates a local Ed25519 X.509 certificate stored in its user data directory and derives:
+- **Connect to systems**: the controlling computer, with the physical mouse and keyboard. It initiates.
+- **Get connected**: the controlled computer. It waits, shows the request, and decides.
 
-- A 256-bit **BLAKE3 certificate fingerprint** used for mutual TLS pinning.
-- A permanent **9-digit Connection number** (for example `134 418 255`) advertised on the local network via mDNS (`_driftpad._udp.local.`).
+Sessions are **one-to-one**. A computer already connected is **busy** and refuses another connection until it disconnects.
 
-## Direct LAN Connection Flow
+## Approval every time
 
-1. On the server computer (the one with your mouse), enter the target computer's 9-digit Connection number and click **Connect**.
-2. Driftpad resolves the target computer's local LAN address automatically via mDNS (with an optional Manual IP fallback if multicast is blocked).
-3. Both peers establish a **QUIC + TLS 1.3** connection (`quinn` + `rustls` + `ring`) and run **SPAKE2 (`Ed25519Group`)** bound to the TLS 1.3 channel exporter (**RFC 9266**) using the target computer's 9-digit Connection number.
-4. Once key confirmation succeeds, both computers pin each other's BLAKE3 certificate fingerprints in `trusted_peers.json`.
+Every connection requires explicit approval on the Get connected computer — **including connections from a computer that has connected before**. Being known from an earlier session never skips the prompt.
 
-## Revoking a Device
+The prompt shows who is asking. For a **new** computer it also shows a confirmation code that must match on both screens; for a computer that has connected before, the prompt says so and there is no code to compare — approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
 
-Revoke any paired computer from the **Home** screen (**Previously connected systems -> Revoke**) or from the CLI:
+## The 9-digit connection number
+
+Each computer generates a local Ed25519 identity and derives a 9-digit connection number from it. The number is advertised on the local network for discovery and is an **identifier only — never a password**. Knowing it lets someone *ask*; only approval on the Get connected side lets them in. Connect only on networks you trust, and approve only requests you expect.
+
+## Revoking a device
+
+Revoke a known computer in the app's device list, or from the CLI:
 
 ```bash
 driftpad peers
 driftpad revoke <peer-id-hex>
 ```
+
+Revoking severs any active link and rejects that key afterwards. A revoked computer would have to be approved again from scratch — and, like every connection, that still needs a person at the Get connected computer to say yes.
+
+## Ports
+
+The encrypted link uses **UDP 24800**; discovery uses mDNS plus a broadcast beacon on **UDP 24801**. See [Firewall & Ports](../firewall/).

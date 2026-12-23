@@ -3,12 +3,16 @@ import { NearbyRadar } from "../components/home/NearbyRadar";
 import {
   avatarToneFor,
   buildRadarPeers,
+  isOnlineRadarPeer,
   type RadarPeer,
 } from "../components/home/radarLayout";
+import { DriftpadLogo } from "../components/DriftpadLogo";
 import { ActionButton } from "../components/ui/ActionButton";
 import {
   ArrowRightIcon,
+  CheckIcon,
   ChevronRightIcon,
+  CopyIcon,
   LockIcon,
   NetworkIcon,
   RadarIcon,
@@ -17,11 +21,14 @@ import {
 import { DeviceIllustration, deviceVariantFor } from "../components/ui/Illustrations";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import type { ToastKind } from "../components/ui/ToastStack";
-import type {
-  DiscoveredLanPeer,
-  LivePeerMetric,
-  UiSnapshotData,
+import {
+  isSessionRequest,
+  type DiscoveredLanPeer,
+  type LivePeerMetric,
+  type PendingPairingRequest,
+  type UiSnapshotData,
 } from "../daemonClient";
+import { resolveEffectiveMode, type DiscoverMode } from "../discoverMode";
 import { t } from "../i18n";
 import { deriveSessionRole } from "../sessionRole";
 
@@ -37,6 +44,14 @@ interface HomePageProps {
   onRevokePeer: (peerIdHex: string) => Promise<void>;
   onDeletePeer: (peerIdHex: string) => Promise<void>;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
+  /** Stored Discover mode (Connect / Get connected); session overrides it. */
+  mode: DiscoverMode;
+  onModeChange: (mode: DiscoverMode) => void;
+  /** Inbound connection request awaiting approval, if any. */
+  pendingPairing: PendingPairingRequest | null;
+  pairingSecondsLeft: number;
+  pairingResponding: boolean;
+  onRespondPairing: (accept: boolean) => void;
 }
 
 type DeviceFilter = "all" | "online" | "offline";
@@ -51,15 +66,6 @@ function formatPlatform(os: string): string {
   return known[os.toLowerCase()] ?? (os ? os[0]?.toUpperCase() + os.slice(1) : "");
 }
 
-function isOnlinePeer(peer: RadarPeer): boolean {
-  return (
-    peer.status === "connected" ||
-    peer.status === "reconnecting" ||
-    peer.status === "online" ||
-    peer.status === "online-paired"
-  );
-}
-
 export function HomePage({
   snapshot,
   discoveredPeers,
@@ -72,6 +78,12 @@ export function HomePage({
   onRevokePeer,
   onDeletePeer,
   onToast,
+  mode,
+  onModeChange,
+  pendingPairing,
+  pairingSecondsLeft,
+  pairingResponding,
+  onRespondPairing,
 }: HomePageProps) {
   const [remoteNumberInput, setRemoteNumberInput] = useState("");
   const [manualIpInput, setManualIpInput] = useState("");
@@ -94,21 +106,19 @@ export function HomePage({
   const connectingPeerKey = connectingKey?.startsWith("device:")
     ? connectingKey.slice("device:".length)
     : null;
-  const onlineCount = radarPeers.filter(isOnlinePeer).length;
+  const onlineCount = radarPeers.filter(isOnlineRadarPeer).length;
 
   const visiblePeers = useMemo(() => {
     const query = deviceQuery.trim().toLowerCase();
-    // Connected device first in the list (no banner above the radar);
-    // buildRadarPeers already ranks by status, this keeps the guarantee
-    // local to the list even if that ordering changes.
+    // Connected device first in the list (no big card above the radar).
     const ordered = [...radarPeers].sort((a, b) => {
       const rank = (peer: RadarPeer) =>
         peer.status === "connected" ? 0 : peer.status === "reconnecting" ? 1 : 2;
       return rank(a) - rank(b);
     });
     return ordered.filter((peer) => {
-      if (deviceFilter === "online" && !isOnlinePeer(peer)) return false;
-      if (deviceFilter === "offline" && isOnlinePeer(peer)) return false;
+      if (deviceFilter === "online" && !isOnlineRadarPeer(peer)) return false;
+      if (deviceFilter === "offline" && isOnlineRadarPeer(peer)) return false;
       if (!query) return true;
       const haystack = [
         peer.name,
@@ -122,8 +132,8 @@ export function HomePage({
     });
   }, [radarPeers, deviceQuery, deviceFilter]);
 
-  // Who controls whom. While another computer controls this one, connect
-  // options are hidden and the session state takes their place.
+  // Who controls whom. A live session forces the matching mode view:
+  // controlled => client view only; controlling => connect view.
   const session = useMemo(
     () =>
       deriveSessionRole({
@@ -135,7 +145,14 @@ export function HomePage({
     [snapshot.config.role, snapshot.peers, liveMetrics, discoveredPeers],
   );
   const controlledBy = session.controlledBy;
+  const controlling = session.controlling;
   const isControlled = controlledBy.length > 0;
+  const isControlling = controlling.length > 0;
+  const effectiveMode = resolveEffectiveMode({
+    stored: mode,
+    controlled: isControlled,
+    controlling: isControlling,
+  });
 
   // Close the row overflow menu on outside click or Escape.
   useEffect(() => {
@@ -169,9 +186,11 @@ export function HomePage({
     }
     setConnectingKey(sourceKey);
     try {
-      // Only the manual form may use the typed fallback IP; a tapped radar/list
-      // peer must resolve through discovery or the trusted-peer address cache,
-      // never through a stale IP typed for a different computer.
+      // Only the manual form may use the typed fallback IP; a tapped list
+      // peer must resolve through discovery or the trusted-peer address
+      // cache, never through a stale IP typed for a different computer.
+      // The other system approves every connection; a rejection or a
+      // busy (already-connected) peer comes back as the error message.
       const ip = overrideIp ?? (sourceKey === "manual" ? manualIpInput : undefined);
       const msg = await onConnect(rawNum, ip);
       onToast("ok", "Connected", msg);
@@ -212,25 +231,207 @@ export function HomePage({
     { value: "offline", label: t("home.filterOffline") },
   ];
 
+  const ownPlatform = formatPlatform(snapshot.platform_report.os);
+
+  // ---- Client-connected: no radar, no connect options, disconnect only.
+  if (isControlled) {
+    const server = controlledBy[0] as (typeof controlledBy)[number];
+    return (
+      <main className="dp-home dp-home--client">
+        <section className="dp-client-card" role="status">
+          <span className="dp-client-art" aria-hidden="true">
+            <DeviceIllustration tone={1} size={72} variant="monitor" />
+            <span className="dp-status-dot dp-status-dot--on dp-client-dot" />
+          </span>
+          <h2 className="dp-client-title">
+            {t("home.connectedTo")} {server.name} {t("home.clientConnectedAs")}
+          </h2>
+          <p className="dp-client-body">{t("home.clientConnectedBody")}</p>
+          <dl className="dp-client-meta">
+            <div>
+              <dt>{t("home.thisComputer")}</dt>
+              <dd>
+                {snapshot.config.machine_name}
+                {ownPlatform ? ` · ${ownPlatform}` : ""}
+              </dd>
+            </div>
+            <div>
+              <dt>{t("home.connectionNumber")}</dt>
+              <dd className="dp-mono">{snapshot.connection_number}</dd>
+            </div>
+            {server.rttMs > 0 && (
+              <div>
+                <dt>Link</dt>
+                <dd className="dp-mono">{server.rttMs} ms</dd>
+              </div>
+            )}
+          </dl>
+          <ActionButton
+            variant="danger"
+            onClick={() => void onDisconnectPeer(server.peerIdHex)}
+          >
+            {t("action.disconnect")}
+          </ActionButton>
+        </section>
+      </main>
+    );
+  }
+
+  const modeToggle = (
+    <div className="dp-mode-toggle" role="tablist" aria-label={t("nav.home")}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveMode === "connect"}
+        className="dp-mode-option"
+        onClick={() => onModeChange("connect")}
+      >
+        <RadarIcon size={16} />
+        <span className="dp-mode-option-text">
+          <strong>{t("home.modeConnect")}</strong>
+          <span>{t("home.modeConnectHint")}</span>
+        </span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveMode === "get-connected"}
+        className="dp-mode-option"
+        disabled={isControlling}
+        title={isControlling ? t("home.modeBusyControlling") : undefined}
+        onClick={() => onModeChange("get-connected")}
+      >
+        <NetworkIcon size={16} />
+        <span className="dp-mode-option-text">
+          <strong>{t("home.modeGetConnected")}</strong>
+          <span>
+            {isControlling ? t("home.modeBusyControlling") : t("home.modeGetConnectedHint")}
+          </span>
+        </span>
+      </button>
+    </div>
+  );
+
+  // ---- Get connected: own number + waiting + approval requests.
+  if (effectiveMode === "get-connected") {
+    return (
+      <main className="dp-home">
+        <div className="dp-home-centre">
+          {modeToggle}
+          {snapshot.quic_error && (
+            <NoticeBanner tone="warn">
+              <strong>Listener error:</strong> {snapshot.quic_error}
+            </NoticeBanner>
+          )}
+          <section className="dp-getconnected" aria-label={t("home.modeGetConnected")}>
+            <span className="dp-getconnected-logo" aria-hidden="true">
+              <DriftpadLogo size={40} />
+            </span>
+            <h2 className="dp-getconnected-name">{snapshot.config.machine_name}</h2>
+            <p className="dp-getconnected-sub">
+              {t("home.thisComputer")}
+              {ownPlatform ? ` · ${ownPlatform}` : ""} ·{" "}
+              <span className="dp-mono">{snapshot.local_lan_address}</span>
+            </p>
+            <span className="dp-getconnected-label">{t("home.yourNumber")}</span>
+            <button
+              type="button"
+              className="dp-getconnected-number"
+              onClick={() => onCopy("conn", snapshot.connection_number)}
+              title={t("home.radarCopyOwn")}
+              aria-label={`${t("home.connectionNumber")} ${snapshot.connection_number}. ${t("home.radarCopyOwn")}`}
+            >
+              <span className="dp-mono">{snapshot.connection_number}</span>
+              {copiedKey === "conn" ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+            </button>
+            <p className="dp-waiting" role="status">
+              <span
+                className={`dp-status-dot ${snapshot.quic_listening ? "dp-status-dot--busy" : "dp-status-dot--off"}`}
+                aria-hidden="true"
+              />
+              {snapshot.quic_listening ? t("home.waitingTitle") : t("status.offline")}
+            </p>
+            <p className="dp-getconnected-body">{t("home.waitingBody")}</p>
+            {!snapshot.config.settings.lan_discovery_enabled && (
+              <NoticeBanner tone="warn">{t("home.radarDiscoveryOffHint")}</NoticeBanner>
+            )}
+          </section>
+        </div>
+
+        <aside className="dp-devices-panel" aria-label={t("home.incomingRequests")}>
+          <div className="dp-devices-head">
+            <h3 className="dp-devices-title">{t("home.incomingRequests")}</h3>
+            <span className="dp-devices-online-pill">
+              {pendingPairing ? 1 : 0}
+            </span>
+          </div>
+          {pendingPairing ? (
+            <div className="dp-request-card" role="alertdialog" aria-label={t("home.incomingRequests")}>
+              <span className="dp-request-art" aria-hidden="true">
+                <DeviceIllustration tone={0} size={44} variant="laptop" />
+              </span>
+              <strong className="dp-request-name">
+                {pendingPairing.peer_name} {t("home.requestWants")}
+              </strong>
+              {pendingPairing.remote_address && (
+                <span className="dp-request-meta dp-mono">{pendingPairing.remote_address}</span>
+              )}
+              {isSessionRequest(pendingPairing) ? (
+                // Already-paired peer: approval every time, but the
+                // initiator shows no code to compare — don't ask.
+                <span className="dp-request-meta">
+                  {t("home.requestPairedDevice")} {t("home.requestExpires")}{" "}
+                  {pairingSecondsLeft}s.
+                </span>
+              ) : (
+                <>
+                  <span className="dp-request-code">
+                    <span>Confirmation code</span>
+                    <strong className="dp-mono">{pendingPairing.confirmation_code}</strong>
+                  </span>
+                  <span className="dp-request-meta">
+                    {t("home.requestNewDevice")} {t("home.requestExpires")}{" "}
+                    {pairingSecondsLeft}s.
+                  </span>
+                </>
+              )}
+              <span className="dp-request-actions">
+                <ActionButton
+                  size="sm"
+                  disabled={pairingResponding}
+                  onClick={() => onRespondPairing(false)}
+                >
+                  {t("action.reject")}
+                </ActionButton>
+                <ActionButton
+                  variant="primary"
+                  size="sm"
+                  disabled={pairingResponding}
+                  onClick={() => onRespondPairing(true)}
+                >
+                  {t("action.accept")}
+                </ActionButton>
+              </span>
+            </div>
+          ) : (
+            <div className="dp-devices-empty">
+              <p>{t("home.noRequests")}</p>
+            </div>
+          )}
+          <div className="dp-side-note">
+            <LockIcon size={14} />
+            <span>{t("home.secureCardBody")}. Every connection needs your approval.</span>
+          </div>
+        </aside>
+      </main>
+    );
+  }
+
+  // ---- Connect to systems: radar (online only) + side list with actions.
   return (
     <main className="dp-home">
       <div className="dp-home-centre">
-        <div className="dp-home-head">
-          <div>
-            <h2 className="dp-page-heading">{t("home.radarTitle")}</h2>
-            <p className="dp-page-subtitle">{t("home.nearbySubtitle")}</p>
-          </div>
-          <span
-            className={`dp-home-ready ${snapshot.quic_listening ? "" : "dp-home-ready--off"}`}
-          >
-            <span
-              className={`dp-status-dot ${snapshot.quic_listening ? "dp-status-dot--on" : "dp-status-dot--off"}`}
-              aria-hidden="true"
-            />
-            {snapshot.quic_listening ? t("home.ready") : t("status.offline")}
-          </span>
-        </div>
-
+        {modeToggle}
         {snapshot.quic_error && (
           <NoticeBanner tone="warn">
             <strong>Listener error:</strong> {snapshot.quic_error}
@@ -239,61 +440,24 @@ export function HomePage({
 
         <NearbyRadar
           ownName={snapshot.config.machine_name}
-          ownPlatform={formatPlatform(snapshot.platform_report.os)}
-          ownConnectionNumber={snapshot.connection_number}
-          ownNumberCopied={copiedKey === "conn"}
+          ownPlatform={ownPlatform}
           listening={snapshot.quic_listening}
           discoveryEnabled={snapshot.config.settings.lan_discovery_enabled}
           peers={radarPeers}
           connectingPeerKey={connectingPeerKey}
-          controlled={isControlled}
-          onConnectPeer={(peer: RadarPeer) => {
-            void submitConnect(peer.connectionNumber, peer.lanAddress, `device:${peer.key}`);
-          }}
-          onDisconnectPeer={(peer: RadarPeer) => {
-            if (peer.peerIdHex) void onDisconnectPeer(peer.peerIdHex);
-          }}
-          onArrange={onArrange}
-          onCopyOwnNumber={() => onCopy("conn", snapshot.connection_number)}
         />
 
-        <div className="dp-stat-row">
-          <div className="dp-stat-card">
-            <span className="dp-stat-icon dp-stat-icon--blue">
-              <RadarIcon size={20} />
-            </span>
-            <span className="dp-stat-text">
-              <strong>
-                {discoveredPeers.length}{" "}
-                {discoveredPeers.length === 1
-                  ? t("home.deviceFound")
-                  : t("home.devicesFound")}
-              </strong>
-              <span>{t("home.onThisNetwork")}</span>
-            </span>
-          </div>
-          <div className="dp-stat-card">
-            <span className="dp-stat-icon dp-stat-icon--blue">
-              <NetworkIcon size={20} />
-            </span>
-            <span className="dp-stat-text">
-              <strong>{t("home.localNetworkCard")}</strong>
-              <span className="dp-mono">
-                {snapshot.quic_listening
-                  ? snapshot.local_lan_address
-                  : t("nav.offline")}
-              </span>
-            </span>
-          </div>
-          <div className="dp-stat-card">
-            <span className="dp-stat-icon dp-stat-icon--blue">
-              <LockIcon size={20} />
-            </span>
-            <span className="dp-stat-text">
-              <strong>{t("home.secureCard")}</strong>
-              <span>{t("home.secureCardBody")}</span>
-            </span>
-          </div>
+        <div className="dp-home-strip" role="status">
+          <span>
+            <RadarIcon size={13} /> {onlineCount} {t("home.devicesOnline")} ·{" "}
+            {t("home.onlineOnlyHint")}
+          </span>
+          <span className="dp-mono">
+            {snapshot.quic_listening ? snapshot.local_lan_address : t("nav.offline")}
+          </span>
+          <span>
+            <LockIcon size={13} /> {t("home.secureCardBody")}
+          </span>
         </div>
       </div>
 
@@ -306,7 +470,7 @@ export function HomePage({
         </div>
 
         <div className="dp-devices-search">
-          <SearchIcon size={15} />
+          <SearchIcon size={14} />
           <input
             type="search"
             value={deviceQuery}
@@ -332,7 +496,7 @@ export function HomePage({
 
         {radarPeers.length === 0 ? (
           <div className="dp-devices-empty">
-            <DeviceIllustration tone={4} size={86} variant="monitor" muted />
+            <DeviceIllustration tone={4} size={56} variant="monitor" muted />
             <p>{t("home.devicesEmpty")}</p>
           </div>
         ) : visiblePeers.length === 0 ? (
@@ -344,45 +508,49 @@ export function HomePage({
             {visiblePeers.map((peer) => {
               const live = peer.status === "connected" || peer.status === "reconnecting";
               const busy = connectingKey === `device:${peer.key}`;
+              // One-to-one: while controlling one system, every other
+              // connect is busy until disconnect.
+              const sessionBusy = isControlling && !live;
               const canConnect =
-                !isControlled &&
                 !live &&
+                !sessionBusy &&
                 peer.supportsConsentPairing !== false &&
                 peer.connectionNumber.length > 0;
               const menuOpen =
                 peer.peerIdHex !== undefined && openMenuKey === peer.peerIdHex;
-              const ip = peer.lanAddress
-                ? peer.lanAddress.replace(/:\d+$/, "")
-                : "";
+              const ip = peer.lanAddress ? peer.lanAddress.replace(/:\d+$/, "") : "";
               const subline = [peer.platform, ip || peer.connectionNumber]
                 .filter(Boolean)
                 .join(" · ");
               return (
-                <li key={peer.key} className="dp-device-row">
+                <li
+                  key={peer.key}
+                  className={`dp-device-row${peer.status === "connected" ? " dp-device-row--connected" : ""}`}
+                >
                   <span className="dp-device-thumb" aria-hidden="true">
                     <DeviceIllustration
                       tone={avatarToneFor(peer.key)}
-                      size={52}
+                      size={38}
                       variant={deviceVariantFor(peer.name, peer.key)}
-                      muted={!isOnlinePeer(peer)}
+                      muted={!isOnlineRadarPeer(peer)}
                     />
                   </span>
 
                   <span className="dp-device-text">
                     <strong className="dp-device-name">{peer.name}</strong>
-                    {subline && (
-                      <span className={`dp-device-sub ${ip || peer.platform ? "" : "dp-mono"}`}>
-                        {subline}
-                      </span>
-                    )}
+                    {subline && <span className="dp-device-sub">{subline}</span>}
                     <span className="dp-device-status">
                       <span
                         className={`dp-status-dot ${
-                          isOnlinePeer(peer) ? "dp-status-dot--on" : "dp-status-dot--off"
+                          isOnlineRadarPeer(peer)
+                            ? "dp-status-dot--on"
+                            : "dp-status-dot--off"
                         } ${busy || peer.status === "reconnecting" ? "dp-status-dot--busy" : ""}`}
                         aria-hidden="true"
                       />
-                      {deviceStatusText(peer)}
+                      {peer.status === "connected"
+                        ? `${t("home.controlling")} · ${deviceStatusText(peer)}`
+                        : deviceStatusText(peer)}
                       {peer.status === "connected" && peer.rttMs !== undefined && (
                         <span className="dp-mono dp-device-rtt">{peer.rttMs} ms</span>
                       )}
@@ -414,13 +582,19 @@ export function HomePage({
                         : peer.status === "revoked"
                           ? t("home.radarRepair")
                           : t("action.connect")}
-                      {!busy && <ArrowRightIcon size={13} />}
+                      {!busy && <ArrowRightIcon size={12} />}
                     </ActionButton>
-                  ) : !isControlled ? (
-                    <ActionButton size="sm" disabled>
-                      {t("home.unavailable")}
+                  ) : (
+                    <ActionButton
+                      size="sm"
+                      disabled
+                      title={sessionBusy ? t("home.busyHint") : undefined}
+                    >
+                      {sessionBusy && isOnlineRadarPeer(peer)
+                        ? t("home.busy")
+                        : t("home.unavailable")}
                     </ActionButton>
-                  ) : null}
+                  )}
 
                   {peer.peerIdHex && (
                     <span className="dp-device-menu-root" data-menu-root>
@@ -435,8 +609,8 @@ export function HomePage({
                         }
                       >
                         <svg
-                          width="16"
-                          height="16"
+                          width="15"
+                          height="15"
                           viewBox="0 0 24 24"
                           fill="currentColor"
                           aria-hidden="true"
@@ -448,7 +622,7 @@ export function HomePage({
                       </button>
                       {menuOpen && (
                         <span className="dp-device-menu" role="menu">
-                          {peer.status === "connected" && !isControlled && (
+                          {peer.status === "connected" && (
                             <button
                               type="button"
                               role="menuitem"
@@ -495,86 +669,79 @@ export function HomePage({
           </ul>
         )}
 
-        {!isControlled && (
-          <div className="dp-manual-connect">
-            <button
-              type="button"
-              className="dp-manual-toggle"
-              aria-expanded={showManualConnect}
-              onClick={() => setShowManualConnect((open) => !open)}
+        <div className="dp-manual-connect">
+          <button
+            type="button"
+            className="dp-manual-toggle"
+            aria-expanded={showManualConnect}
+            disabled={isControlling}
+            title={isControlling ? t("home.busyHint") : undefined}
+            onClick={() => setShowManualConnect((open) => !open)}
+          >
+            <span>
+              {t("home.connectByNumberToggle")}
+              {isControlling ? ` · ${t("home.busy")}` : ""}
+            </span>
+            <span
+              className={`dp-manual-chevron ${showManualConnect ? "dp-manual-chevron--open" : ""}`}
             >
-              <span>{t("home.connectByNumberToggle")}</span>
-              <span
-                className={`dp-manual-chevron ${showManualConnect ? "dp-manual-chevron--open" : ""}`}
-              >
-                <ChevronRightIcon size={15} />
-              </span>
-            </button>
-            {showManualConnect && (
-              <form
-                className="dp-manual-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void submitConnect();
-                }}
-              >
-                <div className="dp-connect-bar-row">
-                  <input
-                    id="remote-conn-number"
-                    className="dp-input dp-mono dp-connect-input"
-                    aria-label={t("home.remoteNumberLabel")}
-                    maxLength={11}
-                    value={remoteNumberInput}
-                    onChange={(e) => setRemoteNumberInput(e.target.value)}
-                    placeholder={t("home.connectByNumber")}
-                    autoComplete="off"
-                    inputMode="numeric"
-                  />
-                  <ActionButton
-                    variant="primary"
-                    type="submit"
-                    disabled={
-                      connectingKey !== null ||
-                      remoteNumberInput.replace(/\D/g, "").length !== 9
-                    }
-                  >
-                    {connectingKey === "manual"
-                      ? t("home.radarConnecting")
-                      : t("action.connect")}
-                  </ActionButton>
-                </div>
-                <button
-                  type="button"
-                  className="dp-connect-ip-toggle"
-                  aria-expanded={showManualIp}
-                  onClick={() => setShowManualIp((open) => !open)}
+              <ChevronRightIcon size={14} />
+            </span>
+          </button>
+          {showManualConnect && !isControlling && (
+            <form
+              className="dp-manual-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitConnect();
+              }}
+            >
+              <div className="dp-connect-bar-row">
+                <input
+                  id="remote-conn-number"
+                  className="dp-input dp-mono dp-connect-input"
+                  aria-label={t("home.remoteNumberLabel")}
+                  maxLength={11}
+                  value={remoteNumberInput}
+                  onChange={(e) => setRemoteNumberInput(e.target.value)}
+                  placeholder={t("home.connectByNumber")}
+                  autoComplete="off"
+                  inputMode="numeric"
+                />
+                <ActionButton
+                  variant="primary"
+                  type="submit"
+                  disabled={
+                    connectingKey !== null ||
+                    remoteNumberInput.replace(/\D/g, "").length !== 9
+                  }
                 >
-                  {t("home.manualIpToggle")}
-                </button>
-                {showManualIp && (
-                  <input
-                    id="manual-ip-input"
-                    className="dp-input dp-mono dp-connect-ip"
-                    aria-label={t("home.manualIpLabel")}
-                    value={manualIpInput}
-                    onChange={(e) => setManualIpInput(e.target.value)}
-                    placeholder="192.168.1.42:24800"
-                    autoComplete="off"
-                  />
-                )}
-              </form>
-            )}
-          </div>
-        )}
-
-        <div className="dp-oneclick-card">
-          <span className="dp-oneclick-icon">
-            <RadarIcon size={19} />
-          </span>
-          <span className="dp-oneclick-text">
-            <strong>{t("home.oneClickTitle")}</strong>
-            <span>{t("home.oneClickBody")}</span>
-          </span>
+                  {connectingKey === "manual"
+                    ? t("home.radarConnecting")
+                    : t("action.connect")}
+                </ActionButton>
+              </div>
+              <button
+                type="button"
+                className="dp-connect-ip-toggle"
+                aria-expanded={showManualIp}
+                onClick={() => setShowManualIp((open) => !open)}
+              >
+                {t("home.manualIpToggle")}
+              </button>
+              {showManualIp && (
+                <input
+                  id="manual-ip-input"
+                  className="dp-input dp-mono dp-connect-ip"
+                  aria-label={t("home.manualIpLabel")}
+                  value={manualIpInput}
+                  onChange={(e) => setManualIpInput(e.target.value)}
+                  placeholder="192.168.1.42:24800"
+                  autoComplete="off"
+                />
+              )}
+            </form>
+          )}
         </div>
       </aside>
     </main>

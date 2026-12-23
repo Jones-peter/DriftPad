@@ -19,8 +19,10 @@ pub const MAX_SEAM_GAP_DIP: i32 = 48;
 
 /// Inset (physical px) of the entry point from the target monitor's edge, so
 /// the cursor lands inside the target instead of immediately re-triggering
-/// an edge hit on the mating edge.
-pub const ENTRY_INSET_PX: i32 = 4;
+/// an edge hit on the mating edge. 12 px (not a token 4) so returning
+/// requires a deliberate push back through the seam, complementing the
+/// time-based hysteresis in `switching::SwitchGate`.
+pub const ENTRY_INSET_PX: i32 = 12;
 
 /// One monitor rectangle as arranged on the virtual desk, in logical DIPs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

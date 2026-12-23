@@ -46,12 +46,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE,
-    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+    SetWindowsHookExW, ShowCursor, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use windows_sys::core::BOOL;
 
@@ -79,6 +79,11 @@ const HOOK_WATCHDOG_TIMER_ID: usize = 0xD21F;
 /// Watchdog probe interval. With `HOOK_PROBE_MISS_LIMIT` misses required,
 /// a dead hook is reinstalled within roughly 6-8 seconds.
 const HOOK_WATCHDOG_INTERVAL_MS: u32 = 2_000;
+/// Thread message to the hook thread: `wParam != 0` hides the parked
+/// local cursor while remote, `0` restores it. Handled on the hook
+/// thread so `ShowCursor` display-counter calls stay balanced on one
+/// thread regardless of which async task toggles suppression.
+const WM_DRIFTPAD_CURSOR_VISIBILITY: u32 = WM_APP + 0xD21;
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const RING_CAPACITY: usize = 4096;
 const RING_MASK: usize = RING_CAPACITY - 1;
@@ -273,6 +278,12 @@ static HOOK_PROBES_SEEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_REINSTALLS: AtomicU64 = AtomicU64::new(0);
 /// Remote keys successfully injected via `SendInput`.
 static KEYS_INJECTED: AtomicU64 = AtomicU64::new(0);
+/// Physical keys swallowed locally while remote (hook returned 1).
+static KEYS_SUPPRESSED_LOCAL: AtomicU64 = AtomicU64::new(0);
+/// Physical mouse button/wheel events swallowed locally while remote.
+static MOUSE_SUPPRESSED_LOCAL: AtomicU64 = AtomicU64::new(0);
+/// Whether we currently hold the local cursor hidden via `ShowCursor`.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// Currently installed hook handles (owned by the hook thread; atomics so
 /// the watchdog timer handler on that same thread can reinstall them).
 static KEYBOARD_HOOK: AtomicIsize = AtomicIsize::new(0);
@@ -292,6 +303,25 @@ pub fn keyboard_diagnostics() -> KeyboardDiagnostics {
         hook_reinstalls: HOOK_REINSTALLS.load(Ordering::Acquire),
         keys_injected: KEYS_INJECTED.load(Ordering::Acquire),
         keys_unmapped_at_injection: UNMAPPED_INPUT_DROPS.load(Ordering::Acquire),
+        keys_suppressed_local: KEYS_SUPPRESSED_LOCAL.load(Ordering::Acquire),
+        mouse_suppressed_local: MOUSE_SUPPRESSED_LOCAL.load(Ordering::Acquire),
+    }
+}
+
+/// Hides/shows the parked local cursor, balanced via `CURSOR_HIDDEN`
+/// so repeated toggles never drift the `ShowCursor` display counter.
+/// Hook thread only (see `WM_DRIFTPAD_CURSOR_VISIBILITY`): while the
+/// cursor is remote the parked centre cursor must not sit visibly in
+/// the middle of the local screen looking like control returned.
+fn set_cursor_hidden(hidden: bool) {
+    if CURSOR_HIDDEN.swap(hidden, Ordering::AcqRel) == hidden {
+        return;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `ShowCursor` takes a plain BOOL; the swap above keeps
+    // hide/show calls strictly paired.
+    unsafe {
+        let _ = ShowCursor(i32::from(!hidden));
     }
 }
 
@@ -536,6 +566,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return 1;
         }
         if kb.dwExtraInfo != DRIFTPAD_INJECTED_TAG {
+            // Read suppression once and stamp it on the event: routing
+            // must reflect the state when the key physically happened,
+            // not whenever the capture loop drains it, or a key in the
+            // crossing race window both types locally and forwards.
+            let suppressed = SUPPRESS_LOCAL.load(Ordering::Acquire);
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
             let pressed = match wparam as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => true,
@@ -546,13 +581,22 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 .or_else(|| crate::windows_keymap::vk_to_hid(kb.vkCode))
             {
                 KEYS_CAPTURED_BY_HOOK.fetch_add(1, Ordering::AcqRel);
-                if !HOOK_RING.push(RawInputEvent::Key { usage, pressed }) {
+                if !HOOK_RING.push(RawInputEvent::Key {
+                    usage,
+                    pressed,
+                    suppressed,
+                }) {
                     KEYS_DROPPED_RING_FULL.fetch_add(1, Ordering::AcqRel);
                 }
             } else {
                 KEYS_UNMAPPED_AT_CAPTURE.fetch_add(1, Ordering::AcqRel);
             }
-            if SUPPRESS_LOCAL.load(Ordering::Acquire) {
+            if suppressed {
+                // Remote cursor: swallow the key locally (return 1)
+                // so it can only type on the remote screen. Counted
+                // so a leak (captured growing, suppressed not) is
+                // visible in diagnostics.
+                KEYS_SUPPRESSED_LOCAL.fetch_add(1, Ordering::AcqRel);
                 return 1;
             }
         }
@@ -567,38 +611,46 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         // SAFETY: Windows guarantees `lparam` points to a valid `MSLLHOOKSTRUCT` when `code >= 0`.
         let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if ms.dwExtraInfo != DRIFTPAD_INJECTED_TAG {
+            let suppressed = SUPPRESS_LOCAL.load(Ordering::Acquire);
             let msg = wparam as u32;
             let hi_word = ((ms.mouseData >> 16) & 0xFFFF) as i16;
             let event = match msg {
                 WM_LBUTTONDOWN => Some(RawInputEvent::MouseButton {
                     button: 0,
                     pressed: true,
+                    suppressed,
                 }),
                 WM_LBUTTONUP => Some(RawInputEvent::MouseButton {
                     button: 0,
                     pressed: false,
+                    suppressed,
                 }),
                 WM_RBUTTONDOWN => Some(RawInputEvent::MouseButton {
                     button: 1,
                     pressed: true,
+                    suppressed,
                 }),
                 WM_RBUTTONUP => Some(RawInputEvent::MouseButton {
                     button: 1,
                     pressed: false,
+                    suppressed,
                 }),
                 WM_MBUTTONDOWN => Some(RawInputEvent::MouseButton {
                     button: 2,
                     pressed: true,
+                    suppressed,
                 }),
                 WM_MBUTTONUP => Some(RawInputEvent::MouseButton {
                     button: 2,
                     pressed: false,
+                    suppressed,
                 }),
                 WM_XBUTTONDOWN => {
                     let btn = if hi_word == 1 { 3 } else { 4 };
                     Some(RawInputEvent::MouseButton {
                         button: btn,
                         pressed: true,
+                        suppressed,
                     })
                 }
                 WM_XBUTTONUP => {
@@ -606,12 +658,12 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     Some(RawInputEvent::MouseButton {
                         button: btn,
                         pressed: false,
+                        suppressed,
                     })
                 }
                 WM_MOUSEMOVE => {
                     let cur_x = ms.pt.x;
                     let cur_y = ms.pt.y;
-                    let suppressed = SUPPRESS_LOCAL.load(Ordering::Acquire);
                     let had_pos = HAS_HOOK_POS.swap(true, Ordering::AcqRel);
                     let prev_x = LAST_HOOK_X.load(Ordering::Acquire);
                     let prev_y = LAST_HOOK_Y.load(Ordering::Acquire);
@@ -645,17 +697,22 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 WM_MOUSEWHEEL => Some(RawInputEvent::MouseWheel {
                     dx: 0,
                     dy: i32::from(hi_word),
+                    suppressed,
                 }),
                 WM_MOUSEHWHEEL => Some(RawInputEvent::MouseWheel {
                     dx: i32::from(hi_word),
                     dy: 0,
+                    suppressed,
                 }),
                 _ => None,
             };
             if let Some(ev) = event {
                 let _ = HOOK_RING.push(ev);
             }
-            if SUPPRESS_LOCAL.load(Ordering::Acquire) {
+            if suppressed {
+                if msg != WM_MOUSEMOVE {
+                    MOUSE_SUPPRESSED_LOCAL.fetch_add(1, Ordering::AcqRel);
+                }
                 return 1;
             }
         }
@@ -713,6 +770,7 @@ unsafe extern "system" fn raw_input_wnd_proc(
             let reason = wparam as u32;
             if reason == WTS_SESSION_LOCK || reason == WTS_CONSOLE_DISCONNECT {
                 SUPPRESS_LOCAL.store(false, Ordering::Release);
+                set_cursor_hidden(false);
                 let _ = HOOK_RING.push(RawInputEvent::SessionDeactivated);
             }
             0
@@ -838,10 +896,15 @@ fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformErr
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_DRIFTPAD_CURSOR_VISIBILITY {
+                set_cursor_hidden(msg.wParam != 0);
+                continue;
+            }
             DispatchMessageW(&raw const msg);
         }
 
         SUPPRESS_LOCAL.store(false, Ordering::Release);
+        set_cursor_hidden(false);
         if !hwnd.is_null() {
             let _ = KillTimer(hwnd, HOOK_WATCHDOG_TIMER_ID);
         }
@@ -856,6 +919,7 @@ fn run_win_hook_thread(ready_tx: std::sync::mpsc::Sender<Result<u32, PlatformErr
 impl Drop for WindowsCaptureBackend {
     fn drop(&mut self) {
         SUPPRESS_LOCAL.store(false, Ordering::Release);
+        self.post_cursor_visibility(false);
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
             #[allow(unsafe_code)]
@@ -871,6 +935,22 @@ impl Drop for WindowsCaptureBackend {
     }
 }
 
+impl WindowsCaptureBackend {
+    /// Asks the hook thread to hide/show the parked local cursor.
+    fn post_cursor_visibility(&self, hidden: bool) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: Posting a thread message to the hook thread id;
+            // ignored by Windows if that thread has already exited.
+            unsafe {
+                let _ =
+                    PostThreadMessageW(tid, WM_DRIFTPAD_CURSOR_VISIBILITY, usize::from(hidden), 0);
+            }
+        }
+    }
+}
+
 impl InputCaptureBackend for WindowsCaptureBackend {
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
@@ -882,26 +962,40 @@ impl InputCaptureBackend for WindowsCaptureBackend {
     }
 
     fn set_suppression(&mut self, suppress: bool) -> Result<(), PlatformError> {
-        SUPPRESS_LOCAL.store(suppress, Ordering::Release);
-        if !suppress {
-            // The cursor is about to be warped back locally; the next hook
-            // move must establish a fresh position instead of computing a
-            // huge delta from the parked suppression position.
-            HAS_HOOK_POS.store(false, Ordering::Release);
-        }
-        if suppress {
-            // Park the suppressed local cursor at the center of the primary screen so Precision
-            // Touchpad WM_MOUSEMOVE deltas are never clamped against a screen edge.
+        // Transition-only side effects: peer-to-peer crossings re-assert
+        // suppression and must not re-park/re-hide (counter drift).
+        let was_suppressed = SUPPRESS_LOCAL.swap(suppress, Ordering::AcqRel);
+        if suppress && !was_suppressed {
+            // Park the suppressed local cursor at the center of the
+            // primary screen so Precision Touchpad WM_MOUSEMOVE deltas
+            // are never clamped against a screen edge, and hide it so
+            // it does not sit visibly at screen centre looking like
+            // control returned locally.
             #[allow(unsafe_code)]
             // SAFETY: `GetSystemMetrics` and `SetCursorPos` have no pointer preconditions.
             unsafe {
                 let cx = (GetSystemMetrics(SM_CXSCREEN) / 2).max(100);
                 let cy = (GetSystemMetrics(SM_CYSCREEN) / 2).max(100);
-                let _ = SetCursorPos(cx, cy);
+                // Record the park position as the hook-delta origin
+                // BEFORE moving the cursor. Storing it after
+                // `SetCursorPos` raced the hook callback for the park
+                // move itself: the hook computed centre-minus-edge as
+                // a huge negative delta, forwarded it to the remote,
+                // slammed the remote cursor into its entry edge, and
+                // the resulting EdgeHit bounced control straight back
+                // to local (keys then typed on this machine).
                 LAST_HOOK_X.store(cx, Ordering::Release);
                 LAST_HOOK_Y.store(cy, Ordering::Release);
                 HAS_HOOK_POS.store(true, Ordering::Release);
+                let _ = SetCursorPos(cx, cy);
             }
+            self.post_cursor_visibility(true);
+        } else if !suppress && was_suppressed {
+            // The cursor is about to be warped back locally; the next
+            // hook move must establish a fresh position instead of
+            // computing a huge delta from the parked position.
+            HAS_HOOK_POS.store(false, Ordering::Release);
+            self.post_cursor_visibility(false);
         }
         Ok(())
     }
@@ -922,10 +1016,14 @@ impl InputCaptureBackend for WindowsCaptureBackend {
         };
         let abs_x = mon.phys_x.saturating_add(x_px);
         let abs_y = mon.phys_y.saturating_add(y_px);
+        // Invalidate the hook-delta origin BEFORE warping, for the
+        // same park-move race as `set_suppression`: the warp's own
+        // WM_MOUSEMOVE must establish a fresh position, not compute
+        // a huge delta from the parked centre.
+        HAS_HOOK_POS.store(false, Ordering::Release);
         #[allow(unsafe_code)]
         // SAFETY: `SetCursorPos` takes plain screen coordinates and has no pointer preconditions.
         let ok = unsafe { SetCursorPos(abs_x, abs_y) };
-        HAS_HOOK_POS.store(false, Ordering::Release);
         if ok == 0 {
             record_injection_failure(&SET_CURSOR_POS_FAILURES, "SetCursorPos(local warp)");
             Err(PlatformError::HookFailure)

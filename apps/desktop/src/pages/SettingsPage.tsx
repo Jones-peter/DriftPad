@@ -18,7 +18,7 @@ import {
   ShieldIcon,
   SlidersIcon,
 } from "../components/ui/Icons";
-import { DeviceIllustration } from "../components/ui/Illustrations";
+import { DriftpadLogo } from "../components/DriftpadLogo";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -414,7 +414,7 @@ export function SettingsPage({
 
         <div className="dp-ios-profile">
           <span className="dp-ios-avatar">
-            <DeviceIllustration tone="self" size={52} variant="monitor" />
+            <DriftpadLogo size={30} />
           </span>
           <div className="dp-ios-profile-meta">
             <span className="dp-ios-profile-name">{snapshot.config.machine_name}</span>
@@ -680,6 +680,17 @@ export function SettingsPage({
                 </span>
               </div>
             )}
+          </GroupedSection>
+        )}
+
+        {!isSearching && (selectedCategory === "all" || selectedCategory === "diagnostics") && (
+          <GroupedSection title={t("settings.about")}>
+            <GroupedRow
+              icon={<DriftpadLogo size={28} />}
+              title="DriftPad"
+              description={`One keyboard and mouse across your systems · protocol v${snapshot.protocol_version}`}
+              trailing={<span className="dp-mono">v{snapshot.version}</span>}
+            />
           </GroupedSection>
         )}
 

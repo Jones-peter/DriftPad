@@ -1,43 +1,48 @@
 ---
 title: Getting Started
-description: Connect computers on your local network in under a minute using a permanent 9-digit Connection Number.
+description: Connect two computers on your local network — Connect to systems on one side, Get connected and approve on the other.
 ---
 
-Driftpad is an open-source software KVM for Windows, macOS, and Linux. Share one mouse, one keyboard, clipboard, and files across computers on your local network with TLS 1.3 + QUIC encryption and zero cloud servers.
+DriftPad is an open-source software KVM for **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
 
-## Connect Two Computers in 4 Steps
+Windows is the reference platform. Linux X11 has a backend; Linux Wayland input is not working yet, and macOS is untested on hardware with no installer (build from source). See the [support matrix](../support-matrix/).
 
-1. **Install Driftpad** on each computer from the [Download & Install](../install/) page.
-2. **Read the 9-digit Connection Number** on **Computer B** (the computer you want to control) — shown prominently on the **Home** tab (for example `539 379 004`).
-3. **Connect from Computer A** (the computer with your physical mouse and keyboard):
-   - Either click **Connect** next to Computer B under **Detected on your local network**, or type its 9-digit Connection Number and click **Connect**.
-   - Driftpad resolves Computer B's LAN address automatically using **dual-engine discovery** (`mDNS` + `UDP 24801` LAN broadcast beacon) and caches the address for instant reconnects after restart.
-   - Computer A automatically becomes **Screen 1 (Server)** and Computer B becomes **Screen 2**.
-4. **Arrange your desk**:
-   - Open the **Desk** tab and drag screens to match your physical monitors (including [extended external monitors](../multi-monitor/)).
-   - Click **Identify** in the header to display a crisp bottom-right numbered marker (`1`, `2`, `3`...) on every connected display for 3 seconds.
+## The two modes
 
-## Keyboard, Clipboard & File Transfers
+Every session is one-to-one, with a mode on each side:
 
-- **Keyboard & Mouse**: Move across any blue crossing seam on your Desk layout to type, click, and scroll on the remote machine with 1:1 cursor tracking. Press `Ctrl+Alt+Shift+Esc` (or click **Return local**) at any time to immediately release all held keys and return control locally.
-- **Mesh Clipboard Sync**: Copy text or images on any connected computer and paste on any other connected computer automatically. Configure direction (`Bidirectional`, `Send only`, `Receive only`, `Off`) live in **Settings → Clipboard**.
-- **Resumable File Transfers**: Open the **Transfers** tab, pick a connected destination computer, and either **drag and drop files directly onto the window** or click **Choose files...**. Files stream over a dedicated background QUIC lane with BLAKE3 integrity verification and never lag your mouse or keyboard.
+- **Connect to systems** — the computer with your physical mouse and keyboard. It starts the connection and controls the other computer.
+- **Get connected** — the computer to be controlled. It waits for a request and **approves every connection**, including from a computer it has connected to before.
 
-## Keeping Driftpad Up to Date
+A computer already in a session is **busy** and will not accept another connection until it disconnects.
 
-Driftpad never phones home in the background. To check for updates at any time:
-1. Open **Settings → Diagnostics**.
-2. Click **Check for updates**.
-3. If a newer release is available, click **Download & Install** — Driftpad downloads the official GitHub Release installer, verifies its **SHA-256 digest against `SHA256SUMS.txt`**, and launches the upgrade installer in place.
+## Connect two computers
 
-## CLI Control (`driftpad`)
+1. **Install DriftPad on both computers** from the [Download & Install](../install/) page, and put them on the same local network.
+2. On the computer to be controlled, choose **Get connected**. Note its 9-digit connection number — it identifies the computer, but grants nothing by itself.
+3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick the other computer from the nearby list or enter its 9-digit number. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
+4. **Approve the request** on the Get connected computer. For a new computer, check that the confirmation code matches on both screens; a computer that has connected before is labelled as already paired and has no code to compare. Decline, and nothing connects.
+5. **Arrange the desk**: open the Desk tab and snap the other computer against the edge it physically sits on, including outer edges of multi-monitor setups. **Identify** flashes numbered markers so you know which screen is which.
+
+Then push the cursor through the shared edge — keyboard and clipboard follow. `Ctrl+Alt+Shift+Esc` returns control to your local computer at any time and releases held keys.
+
+## Clipboard and files
+
+- **Clipboard**: copy text or an image on one computer, paste on the other. Direction (bidirectional, send only, receive only, off) is set in Settings.
+- **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. The other connected computer sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
+
+## If it does not connect
+
+Run `driftpad doctor` on both computers — it checks session capability, OS permissions, ports and firewall guidance, and names what is wrong. `driftpad doctor --json` is the machine-readable form and exits non-zero on failures. Then see [Troubleshooting](../troubleshooting/).
+
+## CLI
 
 ```bash
-driftpad status          # Daemon status & protocol version
-driftpad monitors        # Physical displays and per-monitor DPI scales
-driftpad doctor          # Display server, permissions, and capability check
-driftpad peers           # List paired and revoked devices
-driftpad policy          # Inspect active organization policy locks
-driftpad audit-export    # Export BLAKE3-verified JSON audit log
-driftpad service-status  # Check Windows Service / session privilege status
+driftpad status          # daemon status, peers, listener, input counters
+driftpad doctor          # session, permissions, ports, firewall guidance
+driftpad doctor --json   # same, machine-readable; non-zero exit on failure
+driftpad peers           # known and revoked devices
+driftpad revoke <id>     # revoke a device
+driftpad policy          # active managed-policy locks
+driftpad audit-export    # export the BLAKE3-chained audit log
 ```

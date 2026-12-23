@@ -595,11 +595,26 @@ impl RemoteShareCache {
     /// connection. Stale revisions (out-of-order announce streams) are
     /// ignored. Returns `true` when the cache changed.
     pub fn apply(&mut self, list: ShareList, via_peer_id_hex: &str) -> bool {
-        if let Some(existing) = self.by_owner.get(&list.owner_peer_id_hex)
-            && existing.via_peer_id_hex == via_peer_id_hex
-            && list.revision < existing.revision
-        {
-            return false;
+        if let Some(existing) = self.by_owner.get(&list.owner_peer_id_hex) {
+            // Stale revisions are ignored no matter which link they
+            // arrived over: announce streams are concurrent, and a
+            // relayed copy must not resurrect items the owner already
+            // unshared in a newer direct announce (or vice versa).
+            if list.revision < existing.revision {
+                return false;
+            }
+            if list.revision == existing.revision {
+                // Equal revision is only meaningful for disconnect
+                // tombstones (same revision, empty list) and the
+                // owner's re-announce after reconnect (same revision,
+                // items back). Anything else at the same revision is
+                // a duplicate/out-of-order copy: keep what we have.
+                let tombstone = list.items.is_empty() && !existing.items.is_empty();
+                let revival = !list.items.is_empty() && existing.items.is_empty();
+                if !tombstone && !revival {
+                    return false;
+                }
+            }
         }
         let entry = CachedPeerShares {
             owner_peer_id_hex: list.owner_peer_id_hex.clone(),
@@ -696,6 +711,26 @@ where
         Ok(plans) => plans,
         Err(err) => reject!(format!("shared item could not be read: {err}")),
     };
+    // The planner walks arbitrarily deep, but the receiver sanitizer
+    // caps relative-path depth/length. Serving an offer the receiver
+    // must reject would abort the download halfway (after earlier
+    // files already landed), so drop unreceivable offers up front —
+    // matching the share scan, which already excludes them from the
+    // announced size/count.
+    let plans: Vec<_> = plans
+        .into_iter()
+        .filter(|(_, offer)| {
+            sanitize_relative_path(&offer.relative_path).is_some()
+                && if item.is_dir {
+                    offer
+                        .relative_path
+                        .strip_prefix(&format!("{}/", item.name))
+                        .is_some_and(|rest| !rest.is_empty())
+                } else {
+                    offer.relative_path == item.name
+                }
+        })
+        .collect();
     if plans.len() > MAX_SHARE_FILES {
         reject!("shared folder has too many files".to_owned());
     }
@@ -1098,6 +1133,42 @@ mod tests {
         assert!(cache.get(&client_c).is_none());
         assert!(cache.get(&client_b).is_some());
     }
+    #[test]
+    fn remote_cache_stale_and_tombstone_rules_across_links() {
+        let mut cache = RemoteShareCache::new();
+        let owner = "b".repeat(32);
+        let server = "a".repeat(32);
+        assert!(cache.apply(
+            list(&owner, 10, vec![item(&"1".repeat(32), "x.txt")]),
+            &owner
+        ));
+        // Older relayed copy must not resurrect/replace newer direct list.
+        assert!(!cache.apply(list(&owner, 9, vec![]), &server));
+        assert_eq!(cache.get(&owner).unwrap().items.len(), 1);
+        // Same-revision duplicate with different items: keep existing.
+        assert!(!cache.apply(
+            list(&owner, 10, vec![item(&"2".repeat(32), "y.txt")]),
+            &server
+        ));
+        assert_eq!(cache.get(&owner).unwrap().items[0].name, "x.txt");
+        // Disconnect tombstone (same revision, empty) clears items...
+        assert!(cache.apply(list(&owner, 10, vec![]), &server));
+        assert!(cache.get(&owner).unwrap().items.is_empty());
+        // ...and the owner's same-revision re-announce revives them.
+        assert!(cache.apply(
+            list(&owner, 10, vec![item(&"1".repeat(32), "x.txt")]),
+            &owner
+        ));
+        assert_eq!(cache.get(&owner).unwrap().items.len(), 1);
+        // Unshare (newer revision, empty) wins over everything older.
+        assert!(cache.apply(list(&owner, 11, vec![]), &owner));
+        assert!(!cache.apply(
+            list(&owner, 10, vec![item(&"1".repeat(32), "x.txt")]),
+            &server
+        ));
+        assert!(cache.get(&owner).unwrap().items.is_empty());
+    }
+
     #[tokio::test]
     async fn shared_folder_downloads_end_to_end_over_duplex() {
         use super::{read_share_message, receive_shared_item, serve_shared_item};
