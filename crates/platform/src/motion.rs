@@ -563,6 +563,275 @@ impl HookWatchdog {
     }
 }
 
+/// How long a keyboard event from one capture source suppresses the
+/// identical event from the other source. Both Windows sources
+/// (`WH_KEYBOARD_LL` and Raw Input `RIDEV_INPUTSINK`) are delivered on
+/// the same hook thread, so copies of one physical keypress arrive
+/// within a few milliseconds of each other even under mouse flood;
+/// 50 ms absorbs that skew while staying below a human double-tap of
+/// the same key. Eating a *raw* copy of a key-repeat is harmless (the
+/// hook copy is emitted); raw only has to carry the keyboard while
+/// the hook is dead, when there are no hook copies to collide with.
+pub const KEY_SOURCE_DEDUP_MS: u64 = 50;
+/// Recent events remembered per keyboard source for dedup. Chords
+/// (Shift down, A down) can interleave between sources, so a single
+/// last-event slot is not enough.
+const KEY_SOURCE_HISTORY: usize = 8;
+
+/// Dedup arbiter between the two Windows keyboard capture sources.
+///
+/// The low-level hook is the only source that can *suppress* local
+/// delivery, but it is also the fragile one: Windows silently removes
+/// it on callback timeout, and it does not fire for every foreground
+/// situation (e.g. an elevated foreground window under UIPI). Raw
+/// Input with `RIDEV_INPUTSINK` fires regardless of which local app
+/// is focused, so it is registered as a second source and this
+/// arbiter emits each physical keypress exactly once, whichever
+/// source reports it first. When the hook is healthy it normally
+/// wins and the raw copy is dropped; when the hook is dead the raw
+/// copy carries typing until the watchdog reinstalls the hook
+/// (local delivery may leak during that window — the hook returning
+/// nonzero is the only suppression mechanism — but the key at least
+/// reaches the remote instead of vanishing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySourceArbiter {
+    /// `(usage, pressed, at_ms)` recently emitted from the hook.
+    hook_history: [(u16, bool, u64); KEY_SOURCE_HISTORY],
+    hook_next: usize,
+    /// `(usage, pressed, at_ms)` recently emitted from Raw Input.
+    raw_history: [(u16, bool, u64); KEY_SOURCE_HISTORY],
+    raw_next: usize,
+}
+
+impl Default for KeySourceArbiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeySourceArbiter {
+    /// Creates an arbiter with empty histories.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            hook_history: [(0, false, 0); KEY_SOURCE_HISTORY],
+            hook_next: 0,
+            raw_history: [(0, false, 0); KEY_SOURCE_HISTORY],
+            raw_next: 0,
+        }
+    }
+
+    fn seen_recently(
+        history: &[(u16, bool, u64); KEY_SOURCE_HISTORY],
+        now_ms: u64,
+        usage: u16,
+        pressed: bool,
+    ) -> bool {
+        history.iter().any(|&(u, p, at)| {
+            u == usage
+                && p == pressed
+                && at != 0
+                && now_ms.saturating_sub(at) <= KEY_SOURCE_DEDUP_MS
+        })
+    }
+
+    fn record(
+        history: &mut [(u16, bool, u64); KEY_SOURCE_HISTORY],
+        next: &mut usize,
+        now_ms: u64,
+        usage: u16,
+        pressed: bool,
+    ) {
+        // `at_ms == 0` is the empty-slot sentinel; a real event at
+        // process-relative 0 ms is recorded as 1 so it still dedups.
+        history[*next] = (usage, pressed, now_ms.max(1));
+        *next = (*next + 1) % KEY_SOURCE_HISTORY;
+    }
+
+    /// Feeds one `WH_KEYBOARD_LL` key. Returns `true` if it should be
+    /// emitted (Raw Input did not already emit this keypress).
+    pub fn on_hook_key(&mut self, now_ms: u64, usage: u16, pressed: bool) -> bool {
+        if Self::seen_recently(&self.raw_history, now_ms, usage, pressed) {
+            return false;
+        }
+        Self::record(
+            &mut self.hook_history,
+            &mut self.hook_next,
+            now_ms,
+            usage,
+            pressed,
+        );
+        true
+    }
+
+    /// Feeds one Raw Input sink key. Returns `true` if it should be
+    /// emitted (the hook did not already emit this keypress).
+    pub fn on_raw_key(&mut self, now_ms: u64, usage: u16, pressed: bool) -> bool {
+        if Self::seen_recently(&self.hook_history, now_ms, usage, pressed) {
+            return false;
+        }
+        Self::record(
+            &mut self.raw_history,
+            &mut self.raw_next,
+            now_ms,
+            usage,
+            pressed,
+        );
+        true
+    }
+}
+
+/// Inset of the remote-cursor park point from the primary screen's
+/// bottom-right corner, in physical pixels. The park must not sit at
+/// screen centre (visible glitch/bounce while remote, and every
+/// physical move excursions around the middle of the user's work),
+/// but it also must not sit on the very edge: the `WH_MOUSE_LL`
+/// touchpad fallback measures deltas as `pt - park`, and a park on
+/// the edge clamps right/down deltas to zero. 160 px of headroom
+/// covers any single touchpad event while keeping the park in the
+/// inconspicuous corner region.
+pub const PARK_INSET_PX: i32 = 160;
+/// Half-size of the `ClipCursor` box around the park point. The box
+/// confines the physical cursor to the corner region while remote
+/// (suppression alone does not stop cursor movement — the hook
+/// returning nonzero only blocks message delivery), while leaving
+/// enough room for touchpad-fallback `pt - park` deltas to register
+/// before the hook re-parks the cursor.
+pub const PARK_CLIP_HALF_PX: i32 = 192;
+
+/// Park point for the suppressed local cursor: inset from the
+/// bottom-right corner of a `width`x`height` primary screen whose
+/// origin is `(origin_x, origin_y)`. Degenerate/tiny screens clamp
+/// to their centre rather than parking off-screen.
+#[must_use]
+pub fn park_point(origin_x: i32, origin_y: i32, width: i32, height: i32) -> (i32, i32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let inset_x = PARK_INSET_PX.min(w / 2);
+    let inset_y = PARK_INSET_PX.min(h / 2);
+    (
+        origin_x.saturating_add(w - 1 - inset_x),
+        origin_y.saturating_add(h - 1 - inset_y),
+    )
+}
+
+/// `ClipCursor` rectangle `(left, top, right, bottom)` (right/bottom
+/// exclusive, Win32 convention) confining the cursor around `park`
+/// inside the primary screen rect. Always contains the park point
+/// and never extends past the screen, so clipping itself cannot
+/// push the cursor somewhere unexpected.
+#[must_use]
+pub fn park_clip_rect(
+    park: (i32, i32),
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let left = park
+        .0
+        .saturating_sub(PARK_CLIP_HALF_PX)
+        .max(origin_x)
+        .min(park.0);
+    let top = park
+        .1
+        .saturating_sub(PARK_CLIP_HALF_PX)
+        .max(origin_y)
+        .min(park.1);
+    let right = park
+        .0
+        .saturating_add(PARK_CLIP_HALF_PX)
+        .min(origin_x.saturating_add(w))
+        .max(park.0.saturating_add(1));
+    let bottom = park
+        .1
+        .saturating_add(PARK_CLIP_HALF_PX)
+        .min(origin_y.saturating_add(h))
+        .max(park.1.saturating_add(1));
+    (left, top, right, bottom)
+}
+
+/// Maximum `ShowCursor(FALSE)` depth we will hold. A foreground app
+/// can re-show the cursor (`WM_SETCURSOR` class-cursor restore), so
+/// re-asserting the hide may need to go deeper than one; the cap
+/// stops a pathological app that re-shows every frame from driving
+/// the display counter arbitrarily negative (restore must replay
+/// exactly the depth we applied).
+pub const MAX_CURSOR_HIDE_DEPTH: u32 = 4;
+
+/// Balanced accounting for `ShowCursor` hide/show calls.
+///
+/// `ShowCursor` is a counter, not a flag: every hide must be paired
+/// with a show or the cursor stays invisible after returning local,
+/// and a single hide is not sticky while other apps' windows restore
+/// their class cursor as the physical cursor moves over them. This
+/// tracks the depth *we* applied so re-asserts can deepen it (when
+/// the cursor is observed showing again) and restore replays
+/// exactly that many shows — never more (which would unhide a cursor
+/// another app hid) and never fewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CursorHideBalance {
+    depth: u32,
+}
+
+impl CursorHideBalance {
+    /// Creates a balance with no hide applied.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { depth: 0 }
+    }
+
+    /// Hide depth currently applied by us.
+    #[must_use]
+    pub const fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Whether we currently hold the cursor hidden.
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Records entering the remote state. Returns `true` if the
+    /// caller must call `ShowCursor(FALSE)` (first hide only;
+    /// re-asserts while already hidden are handled by
+    /// [`Self::reassert`]).
+    pub fn hide(&mut self) -> bool {
+        if self.depth > 0 {
+            return false;
+        }
+        self.depth = 1;
+        true
+    }
+
+    /// Records a re-assert tick while remote (callers must only
+    /// re-assert in the remote state). `cursor_showing` is the
+    /// observed OS state (`GetCursorInfo`): if the cursor is
+    /// showing while remote, another app re-showed it (or our hide
+    /// was released by a desync path) and the caller must call
+    /// `ShowCursor(FALSE)` to (re-)apply/deepen the hide. Returns
+    /// whether to call it.
+    pub fn reassert(&mut self, cursor_showing: bool) -> bool {
+        if !cursor_showing || self.depth >= MAX_CURSOR_HIDE_DEPTH {
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    /// Records leaving the remote state. Returns how many
+    /// `ShowCursor(TRUE)` calls the caller must make to exactly
+    /// undo our hides (0 if we held none).
+    pub fn show_all(&mut self) -> u32 {
+        let depth = self.depth;
+        self.depth = 0;
+        depth
+    }
+}
+
 /// Whether a running failure/drop counter should emit a log line at this
 /// count: the first occurrence, then every 100th. Keeps diagnostics visible
 /// without flooding the log from a hot path.
@@ -809,6 +1078,109 @@ mod tests {
         assert!(!wd.tick(2));
         wd.probe_injected();
         assert!(!wd.tick(3));
+    }
+
+    #[test]
+    fn key_arbiter_emits_each_keypress_once_whichever_source_wins() {
+        // Hook first (healthy hook): raw copy dropped.
+        let mut a = KeySourceArbiter::new();
+        assert!(a.on_hook_key(1_000, 0x04, true));
+        assert!(!a.on_raw_key(1_003, 0x04, true));
+        assert!(a.on_hook_key(1_080, 0x04, false));
+        assert!(!a.on_raw_key(1_082, 0x04, false));
+
+        // Raw first (hook delayed/dead for this press): hook copy dropped.
+        let mut a = KeySourceArbiter::new();
+        assert!(a.on_raw_key(1_000, 0x04, true));
+        assert!(!a.on_hook_key(1_005, 0x04, true));
+    }
+
+    #[test]
+    fn key_arbiter_raw_carries_typing_while_hook_dead() {
+        // No hook events at all: every raw press/release/repeat emits,
+        // including same-key repeats inside the dedup window (dedup is
+        // only against the *other* source).
+        let mut a = KeySourceArbiter::new();
+        assert!(a.on_raw_key(0, 0x04, true));
+        assert!(a.on_raw_key(33, 0x04, true), "key repeat while held");
+        assert!(a.on_raw_key(66, 0x04, true));
+        assert!(a.on_raw_key(100, 0x04, false));
+        // Hook revived (watchdog reinstall): it takes over again and
+        // the raw copies go back to being dropped.
+        assert!(a.on_hook_key(500, 0x05, true));
+        assert!(!a.on_raw_key(502, 0x05, true));
+    }
+
+    #[test]
+    fn key_arbiter_chords_and_double_taps_survive() {
+        let mut a = KeySourceArbiter::new();
+        // Shift+A chord interleaved between sources.
+        assert!(a.on_hook_key(1_000, 0xE1, true));
+        assert!(a.on_hook_key(1_010, 0x04, true));
+        assert!(!a.on_raw_key(1_012, 0xE1, true), "late raw Shift copy");
+        assert!(!a.on_raw_key(1_013, 0x04, true), "late raw A copy");
+        // A deliberate double-tap of the same key after the window
+        // emits both times from either source.
+        assert!(a.on_hook_key(1_200, 0x04, false));
+        assert!(a.on_raw_key(1_300, 0x04, true));
+        assert!(a.on_hook_key(1_450, 0x04, false));
+    }
+
+    #[test]
+    fn park_point_is_corner_inset_not_centre_or_edge() {
+        let (x, y) = park_point(0, 0, 1920, 1080);
+        assert_eq!((x, y), (1920 - 1 - PARK_INSET_PX, 1080 - 1 - PARK_INSET_PX));
+        // Headroom in every direction for touchpad-fallback deltas,
+        // and far from screen centre.
+        assert!(x < 1920 - 100 && y < 1080 - 100);
+        assert!(x > 960 + 400 && y > 540 + 200);
+        // Non-zero origin (primary not at virtual origin) and tiny
+        // screens stay on-screen.
+        assert_eq!(park_point(-1920, 0, 1920, 1080).0, -1 - PARK_INSET_PX);
+        let (tx, ty) = park_point(0, 0, 200, 100);
+        assert!((0..200).contains(&tx) && (0..100).contains(&ty));
+    }
+
+    #[test]
+    fn park_clip_rect_contains_park_and_stays_on_screen() {
+        let park = park_point(0, 0, 1920, 1080);
+        let (l, t, r, b) = park_clip_rect(park, 0, 0, 1920, 1080);
+        assert!(l <= park.0 && park.0 < r && t <= park.1 && park.1 < b);
+        assert!(l >= 0 && t >= 0 && r <= 1920 && b <= 1080);
+        // Corner region only: the confined cursor cannot wander over
+        // the user's windows and get re-shown by their WM_SETCURSOR.
+        assert!(l > 1920 - 400 && t > 1080 - 400);
+        // Tiny screen: still a valid non-empty rect containing park.
+        let park = park_point(0, 0, 200, 100);
+        let (l, t, r, b) = park_clip_rect(park, 0, 0, 200, 100);
+        assert!(l <= park.0 && park.0 < r && t <= park.1 && park.1 < b);
+        assert!(r <= 200 && b <= 100);
+    }
+
+    #[test]
+    fn cursor_hide_balance_pairs_every_hide_with_a_show() {
+        let mut bal = CursorHideBalance::new();
+        assert_eq!(bal.show_all(), 0, "nothing held, nothing to restore");
+        assert!(bal.hide(), "first hide calls ShowCursor(FALSE)");
+        assert!(!bal.hide(), "re-assert entry does not deepen blindly");
+        assert!(bal.is_hidden());
+        // Cursor observed showing again (foreground app re-showed it):
+        // deepen, up to the cap.
+        assert!(bal.reassert(true));
+        assert!(bal.reassert(true));
+        assert!(bal.reassert(true));
+        assert_eq!(bal.depth(), MAX_CURSOR_HIDE_DEPTH);
+        assert!(!bal.reassert(true), "cap stops counter runaway");
+        assert!(!bal.reassert(false), "already hidden: no call");
+        // Restore replays exactly the applied depth, once.
+        assert_eq!(bal.show_all(), MAX_CURSOR_HIDE_DEPTH);
+        assert_eq!(bal.show_all(), 0);
+        assert!(!bal.is_hidden());
+        // Reassert while remote with no held hide (desync released
+        // it) re-applies the hide; restore then replays that one.
+        assert!(bal.reassert(true));
+        assert_eq!(bal.depth(), 1);
+        assert_eq!(bal.show_all(), 1);
     }
 
     #[test]

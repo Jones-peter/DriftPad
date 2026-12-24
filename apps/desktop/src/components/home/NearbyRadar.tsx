@@ -4,8 +4,8 @@ import { t } from "../../i18n";
 import { DeviceIllustration, deviceVariantFor } from "../ui/Illustrations";
 import {
   avatarToneFor,
-  isOnlineRadarPeer,
   isRadarReadyPeer,
+  isRadarVisiblePeer,
   placeRadarPeers,
   placeRadarTiles,
   type RadarPeer,
@@ -17,25 +17,27 @@ interface NearbyRadarProps {
   ownPlatform: string;
   listening: boolean;
   discoveryEnabled: boolean;
-  /** All known peers; the radar itself only ever shows ready ones. */
+  /** All known peers; the radar shows every online one, whatever its mode. */
   peers: RadarPeer[];
   /** Key of the peer currently connecting, if any. */
   connectingPeerKey: string | null;
   /**
    * True while this computer already controls a system (one-to-one):
-   * ready tiles stay visible but cannot start another connection.
+   * online tiles stay visible but cannot start another connection.
    */
   connectBlocked: boolean;
-  /** A ready tile was tapped; the caller confirms before connecting. */
+  /** A connectable tile was tapped; the caller confirms before connecting. */
   onSelectPeer: (peer: RadarPeer) => void;
 }
 
 /**
- * Round-5 radar: gentle pulse rings (no sweep wedge, no rotation),
- * this computer in the centre, and small tappable tiles for systems
- * that are online and ready to pair only. Offline, busy/connected,
- * revoked and update-required systems live in the side device list
- * with their status; its Connect buttons remain as before.
+ * Radar: gentle pulse rings (no sweep wedge, no rotation), this
+ * computer in the centre, and a small tile for every online system —
+ * whatever Discover mode it advertises. Connectable tiles are tappable
+ * (tap to confirm, then connect); connected, reconnecting,
+ * busy-elsewhere, revoked and update-required systems show as disabled
+ * tiles carrying their status. Only offline systems stay off the
+ * radar, in the side device list.
  */
 export function NearbyRadar({
   ownName,
@@ -47,16 +49,15 @@ export function NearbyRadar({
   connectBlocked,
   onSelectPeer,
 }: NearbyRadarProps) {
-  const readyPeers = useMemo(() => peers.filter(isRadarReadyPeer), [peers]);
-  const anyOnline = useMemo(() => peers.some(isOnlineRadarPeer), [peers]);
+  const visiblePeers = useMemo(() => peers.filter(isRadarVisiblePeer), [peers]);
 
   const tilePlacements = useMemo(
-    () => placeRadarTiles(readyPeers.map((peer) => peer.key)),
-    [readyPeers],
+    () => placeRadarTiles(visiblePeers.map((peer) => peer.key)),
+    [visiblePeers],
   );
   const ringPlacements = useMemo(
-    () => (tilePlacements ? null : placeRadarPeers(readyPeers.map((peer) => peer.key))),
-    [readyPeers, tilePlacements],
+    () => (tilePlacements ? null : placeRadarPeers(visiblePeers.map((peer) => peer.key))),
+    [visiblePeers, tilePlacements],
   );
   const placementFor = (key: string) =>
     tilePlacements?.get(key) ?? ringPlacements?.get(key);
@@ -64,7 +65,7 @@ export function NearbyRadar({
   return (
     <section className="dp-radar" aria-label={t("home.radarTitle")}>
       <div
-        className={`dp-radar-stage dp-radar-stage--count-${Math.min(readyPeers.length, 7)}`}
+        className={`dp-radar-stage dp-radar-stage--count-${Math.min(visiblePeers.length, 7)}`}
       >
         {/* static rings plus a slow pulse — deliberately no sweep */}
         <svg
@@ -101,29 +102,48 @@ export function NearbyRadar({
           </span>
         </div>
 
-        {/* ready peer tiles: tap to confirm, then connect */}
-        {readyPeers.map((peer) => {
+        {/* online peer tiles: connectable ones tap to confirm, then connect */}
+        {visiblePeers.map((peer) => {
           const placement = placementFor(peer.key);
           if (!placement) return null;
           const connecting = connectingPeerKey === peer.key;
+          const ready = isRadarReadyPeer(peer);
           const label = connecting
             ? t("home.radarConnecting")
-            : connectBlocked
-              ? t("home.busy")
-              : t("home.radarReady");
+            : peer.status === "connected"
+              ? t("home.radarConnected")
+              : peer.status === "reconnecting"
+                ? t("home.radarReconnecting")
+                : peer.busy
+                  ? t("home.busy")
+                  : peer.status === "revoked"
+                    ? t("home.radarRevoked")
+                    : peer.supportsConsentPairing === false
+                      ? t("home.radarUpdateRequired")
+                      : connectBlocked
+                        ? t("home.busy")
+                        : t("home.radarOnline");
+          const tileDisabled =
+            !ready || connectBlocked || connectingPeerKey !== null;
           return (
             <button
               key={peer.key}
               type="button"
-              className={`dp-radar-tile${connecting ? " dp-radar-tile--connecting" : ""}`}
+              className={`dp-radar-tile${connecting ? " dp-radar-tile--connecting" : ""}${peer.status === "connected" ? " dp-radar-tile--connected" : ""}`}
               style={{ left: `${placement.xPercent}%`, top: `${placement.yPercent}%` }}
-              disabled={connectBlocked || connectingPeerKey !== null}
+              disabled={tileDisabled}
               onClick={() => onSelectPeer(peer)}
-              aria-label={`${t("home.confirmConnectTo")} ${peer.name}. ${label}.`}
+              aria-label={
+                ready && !connectBlocked
+                  ? `${t("home.confirmConnectTo")} ${peer.name}. ${label}.`
+                  : `${peer.name}. ${label}.`
+              }
               title={
-                connectBlocked
+                ready && connectBlocked
                   ? t("home.busyHint")
-                  : `${t("home.confirmConnectTo")} ${peer.name} — ${label}`
+                  : ready
+                    ? `${t("home.confirmConnectTo")} ${peer.name} — ${label}`
+                    : `${peer.name} — ${label}`
               }
             >
               <span className="dp-tile-art" aria-hidden="true">
@@ -133,21 +153,20 @@ export function NearbyRadar({
                   variant={deviceVariantFor(peer.name, peer.key)}
                 />
                 <span
-                  className={`dp-status-dot dp-tile-dot ${connecting ? "dp-status-dot--busy" : "dp-status-dot--on"}`}
+                  className={`dp-status-dot dp-tile-dot ${connecting || peer.busy || peer.status === "reconnecting" ? "dp-status-dot--busy" : "dp-status-dot--on"}`}
                 />
               </span>
               <span className="dp-tile-name">{peer.name}</span>
+              {(!ready || connecting || connectBlocked) && (
+                <span className="dp-tile-status-line">{label}</span>
+              )}
             </button>
           );
         })}
 
-        {readyPeers.length === 0 && (
+        {visiblePeers.length === 0 && (
           <p className="dp-radar-empty" aria-live="polite">
-            {!discoveryEnabled
-              ? t("home.radarDiscoveryOff")
-              : anyOnline
-                ? t("home.radarNoneReady")
-                : t("home.radarSearching")}
+            {discoveryEnabled ? t("home.radarSearching") : t("home.radarDiscoveryOff")}
           </p>
         )}
       </div>

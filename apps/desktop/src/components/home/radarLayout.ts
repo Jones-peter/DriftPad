@@ -46,34 +46,56 @@ export interface RadarPeer {
    * (old clients, mDNS-only sightings).
    */
   discoverMode?: string;
+  /**
+   * Advertised busy state: the peer is in a one-to-one session with
+   * another computer. Still online (shown on the radar), but not
+   * connectable until that session ends.
+   */
+  busy?: boolean;
+  /** Seen by LAN discovery right now (beacon/mDNS), whatever its status. */
+  discovered?: boolean;
 }
 
-/** Online = reachable right now. */
+/** Online = reachable right now: discovered on the LAN, or in a live session. */
 export function isOnlineRadarPeer(peer: RadarPeer): boolean {
   return (
     peer.status === "connected" ||
     peer.status === "reconnecting" ||
     peer.status === "online" ||
-    peer.status === "online-paired"
+    peer.status === "online-paired" ||
+    // Revoked is a trust state, not a presence state: a revoked system
+    // discovery can see right now is still online.
+    (peer.status === "revoked" && peer.discovered === true)
   );
 }
 
 /**
- * Ready to pair = the only peers shown on the radar: online, able to
- * approve a consent pairing, dialable by number, and not known to be
- * busy elsewhere. Connected / reconnecting peers (already in a
- * session), revoked peers, old clients that cannot approve pairing,
- * and peers advertising Connect mode (looking to control another
- * system, not waiting to be controlled) stay in the side list with
- * their status. An unreported Discover mode is not held against a
- * peer: old clients and mDNS-only sightings never advertise one.
+ * Shown on the radar = any online (discoverable) system, whatever mode
+ * it advertises. A peer in "Connect to systems" mode is just as online
+ * as one in "Get connected" mode, so Discover mode never hides a tile;
+ * connected, reconnecting, busy-elsewhere, revoked-but-seen and
+ * update-required systems stay visible too, as disabled tiles carrying
+ * their status. Only offline systems (trusted but not discovered, not
+ * in a live session) stay off the radar, in the side list.
+ */
+export function isRadarVisiblePeer(peer: RadarPeer): boolean {
+  return isOnlineRadarPeer(peer);
+}
+
+/**
+ * Ready to pair = a radar tile that can actually start a connection:
+ * online, able to approve a consent pairing, dialable by number, and
+ * not busy in a session with another computer. The peer's advertised
+ * Discover mode does not matter — approval on the other side is what
+ * gates the connection, and a system in Connect mode can still be
+ * asked (it approves or declines like any other request).
  */
 export function isRadarReadyPeer(peer: RadarPeer): boolean {
   return (
     (peer.status === "online" || peer.status === "online-paired") &&
     peer.supportsConsentPairing !== false &&
     peer.connectionNumber.length > 0 &&
-    peer.discoverMode !== "connect"
+    peer.busy !== true
   );
 }
 
@@ -105,6 +127,8 @@ export function buildRadarPeers(input: {
       status: "online",
       supportsConsentPairing: peer.supports_consent_pairing,
       discoverMode: peer.discover_mode ?? undefined,
+      busy: peer.busy === true,
+      discovered: true,
     };
     byDigits.set(entry.connectionDigits, entry);
   }
@@ -153,6 +177,8 @@ export function buildRadarPeers(input: {
     entry.rttMs = metric.rtt_ms;
     entry.screenNumber = metric.screen_number;
     entry.status = metric.connected ? "connected" : "reconnecting";
+    // In a session with us, not busy elsewhere.
+    entry.busy = false;
   }
 
   const peers = new Set<RadarPeer>([...byDigits.values(), ...byPeerId.values()]);

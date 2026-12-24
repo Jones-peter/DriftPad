@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::{
     CrossingCandidate, CrossingResolution, DeskRect, EdgeHitDecision, InputCounters, KeyRoute,
-    SwitchGate, modifier_bit, modifier_usage, phys_to_dip, resolve_crossing,
+    StampDecision, SwitchGate, modifier_bit, modifier_usage, phys_to_dip, resolve_crossing,
+    suppression_reconcile,
 };
-use driftpad_daemon::{AppSettings, DaemonIpcState, LogLevel, log_line};
+use driftpad_daemon::{AppSettings, DaemonIpcState, DeskLayoutApplyOutcome, LogLevel, log_line};
 use driftpad_net::{
     DeviceIdentity, DiscoveredLanPeer, LinkEndKind, PairingGate, PeerConnection, PeerDataEvent,
     PeerHotEvent, QuicEndpoint, ReconnectDecision, TrustStore, reconnect_decision,
@@ -122,6 +123,19 @@ pub(crate) struct LivePeerMetric {
     /// Both low-level hooks currently installed; `capture_active`
     /// without this means the watchdog is mid-repair.
     pub hook_installed: bool,
+    /// Keys captured via the focus-independent Raw Input sink.
+    /// Growing while `keys_captured_by_hook` is flat means the LL
+    /// hook is dead/not firing for the foreground app.
+    pub keys_captured_raw: u64,
+    /// Duplicate hook/raw key copies dropped by the dedup arbiter.
+    pub keys_deduped: u64,
+    /// OS suppression active right now; must be `true` while remote.
+    pub suppression_active: bool,
+    /// Local cursor held clipped to the park box while remote.
+    pub cursor_clipped: bool,
+    /// Foreground window belongs to DriftPad itself (diagnostic:
+    /// capture must work regardless of local focus).
+    pub foreground_is_own_process: bool,
 }
 
 /// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
@@ -132,6 +146,8 @@ pub(crate) struct LivePeerMetric {
 #[derive(Debug)]
 enum PeerOutbound {
     Control(FastControlMsg),
+    /// Desk arrangement sync frame (variable length, cold path).
+    DeskLayout(ControlFrame),
     Clipboard(ClipboardPayload),
     SendFiles(Vec<PathBuf>),
     /// Stop this peer's supervisor. `Some(reason)` = intentional
@@ -282,6 +298,9 @@ struct InboundClientEntry {
     /// `Some(reason)` = intentional end (send Goodbye); `None` =
     /// silently superseded by a newer inbound session.
     stop_tx: mpsc::UnboundedSender<Option<GoodbyeReason>>,
+    /// Desk arrangement updates to send to the controlling peer, so
+    /// rearranging the desk on the controlled machine syncs live too.
+    desk_tx: mpsc::UnboundedSender<ControlFrame>,
     /// Registration generation: a superseded session ending late
     /// must not unregister (or free the slot of) its replacement.
     generation: u64,
@@ -566,6 +585,11 @@ impl ServerHub {
                             keys_dropped_ring_full: kb.keys_dropped_ring_full,
                             capture_active: kb.capture_active,
                             hook_installed: kb.hook_installed,
+                            keys_captured_raw: kb.keys_captured_raw,
+                            keys_deduped: kb.keys_deduped,
+                            suppression_active: kb.suppression_active,
+                            cursor_clipped: kb.cursor_clipped,
+                            foreground_is_own_process: kb.foreground_is_own_process,
                         }
                     })
                     .collect()
@@ -601,6 +625,11 @@ impl ServerHub {
                     keys_dropped_ring_full: kb.keys_dropped_ring_full,
                     capture_active: kb.capture_active,
                     hook_installed: kb.hook_installed,
+                    keys_captured_raw: kb.keys_captured_raw,
+                    keys_deduped: kb.keys_deduped,
+                    suppression_active: kb.suppression_active,
+                    cursor_clipped: kb.cursor_clipped,
+                    foreground_is_own_process: kb.foreground_is_own_process,
                 });
             }
         }
@@ -612,14 +641,20 @@ impl ServerHub {
     pub(crate) fn register_inbound_client(
         &self,
         peer_id_hex: &str,
-    ) -> (mpsc::UnboundedReceiver<Option<GoodbyeReason>>, u64) {
+    ) -> (
+        mpsc::UnboundedReceiver<Option<GoodbyeReason>>,
+        u64,
+        mpsc::UnboundedReceiver<ControlFrame>,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (desk_tx, desk_rx) = mpsc::unbounded_channel();
         let generation = self.inbound_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.inbound_clients.write()
             && let Some(old) = guard.insert(
                 peer_id_hex.to_owned(),
                 InboundClientEntry {
                     stop_tx: tx,
+                    desk_tx,
                     generation,
                     display_name: String::new(),
                 },
@@ -629,7 +664,68 @@ impl ServerHub {
             // Goodbye on the old link (the session continues).
             let _ = old.stop_tx.send(None);
         }
-        (rx, generation)
+        (rx, generation, desk_rx)
+    }
+
+    /// Queues one desk-layout frame for a connected peer in either
+    /// direction. Returns `false` when no session to that peer exists.
+    pub(crate) fn queue_desk_layout(&self, peer_id_hex: &str, frame: ControlFrame) -> bool {
+        if let Ok(guard) = self.peers.read()
+            && let Some(peer) = guard.get(peer_id_hex)
+        {
+            return peer.tx.send(PeerOutbound::DeskLayout(frame)).is_ok();
+        }
+        if let Ok(guard) = self.inbound_clients.read()
+            && let Some(entry) = guard.get(peer_id_hex)
+        {
+            return entry.desk_tx.send(frame).is_ok();
+        }
+        false
+    }
+
+    /// Sends the current desk arrangement to every connected peer
+    /// (one-to-one sessions: at most one). Called after a local
+    /// arrangement edit was saved; the frame carries the bumped
+    /// stamp, so the peer applies it as the newest layout. Applying
+    /// a remote layout never calls this (no echo loop).
+    pub(crate) fn broadcast_desk_layout(&self, state: &DaemonIpcState) -> usize {
+        let mut peer_ids: Vec<String> = self
+            .peers
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(guard) = self.inbound_clients.read() {
+            for peer_id in guard.keys() {
+                if !peer_ids.contains(peer_id) {
+                    peer_ids.push(peer_id.clone());
+                }
+            }
+        }
+        let mut sent = 0;
+        for peer_id in peer_ids {
+            // While an outbound link is down, queueing every drag
+            // save would burst stale layouts on reconnect; the
+            // initial sync on reconnect sends the final arrangement.
+            let link_down = self
+                .peers
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .get(&peer_id)
+                        .map(|peer| !peer.connected.load(Ordering::Acquire))
+                })
+                .unwrap_or(false);
+            if link_down {
+                continue;
+            }
+            if let Some(frame) = state.desk_layout_update_for(&peer_id)
+                && self.queue_desk_layout(&peer_id, frame)
+            {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Records the controlling peer's display name (from its `Hello`) so
@@ -871,6 +967,14 @@ impl ServerHub {
             let mut active_session_gen: u64 = 0;
             let mut dropped_keys: u64 = 0;
             let mut dropped_buttons: u64 = 0;
+            // Unsuppressed-while-remote events: forwarded after the
+            // race grace (broken suppression) vs dropped inside it.
+            let mut unsuppressed_forwarded: u64 = 0;
+            let mut unsuppressed_race_dropped: u64 = 0;
+            let mut last_reassert_ms: u64 = 0;
+            let mut last_reconcile_ms: u64 = 0;
+            let mut reconcile_repairs: u64 = 0;
+            let mut last_unsuppressed_repair_ms: u64 = 0;
             // Held-modifier mask (HID 0xE0..=0xE7 bits) for EnterScreen.
             let mut held_modifiers_mask: u8 = 0;
             let counters = state.input_counters();
@@ -1177,7 +1281,23 @@ impl ServerHub {
                                 pressed,
                                 suppressed,
                             } => {
-                                if suppressed {
+                                // Routing = gate + capture-time
+                                // suppression stamp (see
+                                // `SwitchGate::stamp_decision`):
+                                // suppressed+remote forwards;
+                                // unsuppressed inside the race grace
+                                // drops (already typed locally);
+                                // unsuppressed after the grace is
+                                // broken suppression — forward anyway
+                                // so typing reaches the remote
+                                // regardless of which local app/text
+                                // field is focused, and repair
+                                // suppression for the next key.
+                                let decision = gate.stamp_decision(suppressed, now_unix_ms());
+                                if matches!(
+                                    decision,
+                                    StampDecision::Forward | StampDecision::ForwardUnsuppressed
+                                ) {
                                     counters.record_key_captured();
                                 }
                                 if let Some(bit) = modifier_bit(usage) {
@@ -1211,23 +1331,58 @@ impl ServerHub {
                                     }
                                     _ => {}
                                 }
-                                // Routing follows the suppression stamp
-                                // from capture time plus the gate:
-                                // - not suppressed: the key already
-                                //   typed locally; never forward it
-                                //   (crossing race double-type).
-                                // - suppressed + remote: forward; the
-                                //   hook already swallowed it locally,
-                                //   so it can only type remotely.
-                                // - suppressed + local: state flipped
-                                //   before drain; counted drop, never
-                                //   a late local type or post-Leave
-                                //   forward.
+                                if decision == StampDecision::DropCrossingRace
+                                    || decision == StampDecision::ForwardUnsuppressed
+                                {
+                                    if decision == StampDecision::DropCrossingRace {
+                                        unsuppressed_race_dropped =
+                                            unsuppressed_race_dropped.saturating_add(1);
+                                        if is_log_worthy_count(unsuppressed_race_dropped) {
+                                            log_line(
+                                                LogLevel::Info,
+                                                "session",
+                                                &format!(
+                                                    "dropped unsuppressed key inside crossing race grace (total={unsuppressed_race_dropped})"
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        unsuppressed_forwarded =
+                                            unsuppressed_forwarded.saturating_add(1);
+                                        if is_log_worthy_count(unsuppressed_forwarded) {
+                                            let kb = native_keyboard_diagnostics();
+                                            log_line(
+                                                LogLevel::Warn,
+                                                "session",
+                                                &format!(
+                                                    "forwarding unsuppressed key while remote: local suppression broken/desynced (suppression_active={} hook_installed={} foreground_is_own_process={} keys_captured_by_hook={} keys_captured_raw={} total={unsuppressed_forwarded}); re-asserting suppression",
+                                                    kb.suppression_active,
+                                                    kb.hook_installed,
+                                                    kb.foreground_is_own_process,
+                                                    kb.keys_captured_by_hook,
+                                                    kb.keys_captured_raw
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    // Repair suppression (re-park/clip/
+                                    // hide + hook probe), throttled so
+                                    // fast typing cannot flood the hook
+                                    // thread with probes.
+                                    let now_ms = now_unix_ms();
+                                    if now_ms.saturating_sub(last_unsuppressed_repair_ms) >= 500 {
+                                        last_unsuppressed_repair_ms = now_ms;
+                                        let _ = capture.set_suppression(true);
+                                    }
+                                }
                                 // A disconnected peer counts as link
                                 // down instead of queueing stale keys
                                 // in the supervisor channel to replay
                                 // after a reconnect.
-                                if suppressed {
+                                if matches!(
+                                    decision,
+                                    StampDecision::Forward | StampDecision::ForwardUnsuppressed
+                                ) {
                                     let pid = gate.active_peer().map(str::to_owned);
                                     let sent = pid.as_deref().is_some_and(|pid| {
                                         hub.peers.read().ok().is_some_and(|guard| {
@@ -1270,9 +1425,21 @@ impl ServerHub {
                                 pressed,
                                 suppressed,
                             } => {
-                                // Same stamp rule as keys: only a
-                                // locally-swallowed click forwards.
-                                if suppressed {
+                                // Same stamp rule as keys.
+                                let decision = gate.stamp_decision(suppressed, now_unix_ms());
+                                if decision == StampDecision::ForwardUnsuppressed {
+                                    unsuppressed_forwarded =
+                                        unsuppressed_forwarded.saturating_add(1);
+                                    let now_ms = now_unix_ms();
+                                    if now_ms.saturating_sub(last_unsuppressed_repair_ms) >= 500 {
+                                        last_unsuppressed_repair_ms = now_ms;
+                                        let _ = capture.set_suppression(true);
+                                    }
+                                }
+                                if matches!(
+                                    decision,
+                                    StampDecision::Forward | StampDecision::ForwardUnsuppressed
+                                ) {
                                     let sent = gate.active_peer().is_some_and(|pid| {
                                         hub.peers.read().ok().is_some_and(|guard| {
                                             guard.get(pid).is_some_and(|p| {
@@ -1309,10 +1476,16 @@ impl ServerHub {
                                 }
                             }
                             RawInputEvent::MouseWheel { dx, dy, suppressed } => {
-                                // Only locally-swallowed scroll
-                                // forwards; local scroll already
-                                // applied on this machine.
-                                if suppressed {
+                                // Same stamp rule as keys: local
+                                // scroll already applied here and
+                                // never forwards; unsuppressed scroll
+                                // after the race grace forwards (and
+                                // the key/button repair path fixes
+                                // suppression).
+                                if matches!(
+                                    gate.stamp_decision(suppressed, now_unix_ms()),
+                                    StampDecision::Forward | StampDecision::ForwardUnsuppressed
+                                ) {
                                     let effective_dy = if invert_scroll {
                                         dy.saturating_neg()
                                     } else {
@@ -1473,6 +1646,26 @@ impl ServerHub {
                                 now_unix_ms(),
                                 Some((cur_mon.id, cx, cy)),
                             );
+                            // Crossing diagnostics: suppression,
+                            // clip/hide, hook health, and whether
+                            // DriftPad itself is the foreground
+                            // app — the exact state that decides
+                            // whether the first keystrokes forward.
+                            let kb = native_keyboard_diagnostics();
+                            log_line(
+                                LogLevel::Info,
+                                "session",
+                                &format!(
+                                    "crossed to {peer_id}: suppression_active={} cursor_clipped={} cursor_hide_depth={} hook_installed={} foreground_is_own_process={} hook_probes sent={} seen={}",
+                                    kb.suppression_active,
+                                    kb.cursor_clipped,
+                                    kb.cursor_hide_depth,
+                                    kb.hook_installed,
+                                    kb.foreground_is_own_process,
+                                    kb.hook_probes_sent,
+                                    kb.hook_probes_seen
+                                ),
+                            );
                             prev_local_cx = None;
                             prev_local_cy = None;
                             active_session_gen = peer_session_gen(&hub, &peer_id).unwrap_or(0);
@@ -1491,6 +1684,51 @@ impl ServerHub {
                             let _ = send_enter_screen(&hub, &pending, baseline);
                             pending_enter = Some(pending);
                         }
+                    }
+                }
+
+                // Suppression reconcile: the gate is the single
+                // source of truth (remote = suppressed, local =
+                // not). Any desync — session-lock handler flipping
+                // the OS flag directly, a lost toggle, backend
+                // restart — is repaired within one loop iteration
+                // instead of persisting until the next crossing
+                // (the "typing does nothing until I return, focus a
+                // text field, and cross again" failure). Runs after
+                // draining inputs so a queued SessionDeactivated
+                // returns the gate local first and is not fought.
+                if let Some(want) = suppression_reconcile(gate.is_remote(), capture.is_suppressed())
+                {
+                    // Throttled: a backend that cannot suppress
+                    // (e.g. secure-input refusal) must not spin the
+                    // loop or flood the log; 250 ms repair latency
+                    // is covered by unsuppressed forwarding meanwhile.
+                    let now_ms = now_unix_ms();
+                    if now_ms.saturating_sub(last_reconcile_ms) >= 250 {
+                        last_reconcile_ms = now_ms;
+                        reconcile_repairs = reconcile_repairs.saturating_add(1);
+                        if is_log_worthy_count(reconcile_repairs) {
+                            log_line(
+                                LogLevel::Warn,
+                                "session",
+                                &format!(
+                                    "suppression desync repaired: gate_remote={} -> set_suppression({want}) (total repairs={reconcile_repairs})",
+                                    gate.is_remote()
+                                ),
+                            );
+                        }
+                        let _ = capture.set_suppression(want);
+                    }
+                }
+                // Remote-cursor visual re-assert (clip released by
+                // a foreground change / cursor re-shown by another
+                // app), throttled; the check itself is two syscalls
+                // and the repair only runs on drift.
+                if gate.is_remote() {
+                    let now_ms = now_unix_ms();
+                    if now_ms.saturating_sub(last_reassert_ms) >= 50 {
+                        last_reassert_ms = now_ms;
+                        let _ = capture.reassert_suppression();
                     }
                 }
             }
@@ -1628,6 +1866,17 @@ impl ServerHub {
         self.ensure_capture_loop(state.clone());
         self.ensure_clipboard_watcher(state.clone());
 
+        // Initial desk sync: queue our arrangement (with its stamp)
+        // for the supervisor to send right after the Hello exchange.
+        // The peer does the same; last-writer-wins decides whose
+        // layout both sides show, and the loser of a stale update is
+        // answered with the winner. Queueing (rather than sending on
+        // `conn` here) keeps it ordered before any local-edit
+        // broadcast that lands during attach.
+        if let Some(frame) = state.desk_layout_update_for(&peer_id_hex) {
+            let _ = self.queue_desk_layout(&peer_id_hex, frame);
+        }
+
         let hub_bg = self.clone();
         let pid_bg = peer_id_hex;
         let edge_tx = self.edge_hit_tx.clone();
@@ -1737,15 +1986,40 @@ impl ServerHub {
                         // intentional-disconnect refusal arrives as
                         // a QUIC close code and stops the supervisor
                         // instead of re-prompting after cooldown.
-                        let hello_ok = new_conn.send_control(&hello_retry).await.is_ok()
-                            && matches!(
-                                tokio::time::timeout(
-                                    Duration::from_secs(45),
-                                    new_conn.recv_control(),
-                                )
-                                .await,
-                                Ok(Ok(ControlFrame::Hello { .. }))
-                            );
+                        let reconnect_hello = if new_conn.send_control(&hello_retry).await.is_ok() {
+                            match tokio::time::timeout(
+                                Duration::from_secs(45),
+                                new_conn.recv_control(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(ControlFrame::Hello {
+                                    display_name,
+                                    monitors,
+                                    ..
+                                })) => Some((display_name, monitors)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let hello_ok = reconnect_hello.is_some();
+                        if let Some((reconnect_name, reconnect_monitors)) = reconnect_hello {
+                            // Refresh the peer's desk entries (monitor
+                            // hotplug while away) and re-sync the
+                            // arrangement: either side may have
+                            // rearranged while disconnected.
+                            if !reconnect_monitors.is_empty() {
+                                state_bg.register_remote_monitors(
+                                    &pid_bg,
+                                    &reconnect_name,
+                                    &reconnect_monitors,
+                                );
+                            }
+                            if let Some(frame) = state_bg.desk_layout_update_for(&pid_bg) {
+                                let _ = new_conn.send_control(&frame).await;
+                            }
+                        }
                         if hello_ok {
                             active_ep = Some(new_ep);
                             active_conn = Some(new_conn);
@@ -1924,6 +2198,11 @@ impl ServerHub {
                                         break;
                                     }
                                 }
+                                PeerOutbound::DeskLayout(frame) => {
+                                    if c.send_control(&frame).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 PeerOutbound::Clipboard(payload) => {
                                     let dc = data_chan.clone();
                                     tauri::async_runtime::spawn(async move {
@@ -2068,6 +2347,24 @@ impl ServerHub {
                                     // auto-reconnect or prompt.
                                     peer_goodbye = Some(reason);
                                     break;
+                                }
+                                Ok(PeerHotEvent::Control(ControlFrame::DeskLayoutUpdate { stamp, placements })) => {
+                                    // Peer rearranged the desk (or this
+                                    // is its initial sync): apply if
+                                    // newer, answer with ours if stale
+                                    // so both sides converge. Applying
+                                    // never re-broadcasts (no echo).
+                                    let outcome = state_bg.apply_remote_desk_layout(&pid_bg, stamp, &placements);
+                                    log_line(
+                                        LogLevel::Info,
+                                        "session",
+                                        &format!("desk layout update from {pid_bg}: {outcome:?}"),
+                                    );
+                                    if outcome == DeskLayoutApplyOutcome::Stale
+                                        && let Some(frame) = state_bg.desk_layout_update_for(&pid_bg)
+                                    {
+                                        let _ = hub_bg.queue_desk_layout(&pid_bg, frame);
+                                    }
                                 }
                                 Ok(_) => {}
                                 Err(_) => break,
@@ -2365,7 +2662,7 @@ pub(crate) async fn run_client_session(
     state: DaemonIpcState,
     app: AppHandle,
 ) {
-    let (mut stop_rx, inbound_generation) = hub.register_inbound_client(&peer_id_hex);
+    let (mut stop_rx, inbound_generation, mut desk_rx) = hub.register_inbound_client(&peer_id_hex);
     let local_monitors = local_monitors_or_fallback();
     let local_name = identity.display_name().to_owned();
     let hello = ControlFrame::Hello {
@@ -2390,18 +2687,41 @@ pub(crate) async fn run_client_session(
         &identity.fingerprint().to_hex()[..32],
         identity.display_name(),
     );
-    let server_name = match tokio::time::timeout(Duration::from_secs(5), conn.recv_control()).await
+    let (server_name, server_monitors) =
+        match tokio::time::timeout(Duration::from_secs(5), conn.recv_control()).await {
+            Ok(Ok(ControlFrame::Hello {
+                display_name,
+                monitors,
+                ..
+            })) if !display_name.is_empty() => (display_name, monitors),
+            _ => (
+                state
+                    .trust_store()
+                    .list_peers()
+                    .into_iter()
+                    .find(|peer| peer.peer_id_hex == peer_id_hex)
+                    .map_or_else(|| "Server".to_owned(), |peer| peer.display_name),
+                Vec::new(),
+            ),
+        };
+    // The controlling computer belongs on this machine's desk too:
+    // without its monitors registered here, this Desk page could not
+    // show (or rearrange) the shared layout at all. Arranged
+    // positions of known monitors survive re-registration.
+    if !server_monitors.is_empty() {
+        state.register_remote_monitors(&peer_id_hex, &server_name, &server_monitors);
+    }
+    // Initial desk sync, mirroring the server side: both send, the
+    // newer stamp wins on both machines.
+    if let Some(frame) = state.desk_layout_update_for(&peer_id_hex)
+        && let Err(err) = conn.send_control(&frame).await
     {
-        Ok(Ok(ControlFrame::Hello { display_name, .. })) if !display_name.is_empty() => {
-            display_name
-        }
-        _ => state
-            .trust_store()
-            .list_peers()
-            .into_iter()
-            .find(|peer| peer.peer_id_hex == peer_id_hex)
-            .map_or_else(|| "Server".to_owned(), |peer| peer.display_name),
-    };
+        log_line(
+            LogLevel::Warn,
+            "session",
+            &format!("initial desk layout sync to {peer_id_hex} failed: {err}"),
+        );
+    }
 
     // This machine is being controlled: surface it in live metrics
     // (direction=inbound + controller name) and flip the persisted role
@@ -2599,6 +2919,12 @@ pub(crate) async fn run_client_session(
                     );
                 }
                 break;
+            }
+            Some(frame) = desk_rx.recv() => {
+                // Local desk rearrangement to sync to the controller.
+                if conn.send_control(&frame).await.is_err() {
+                    break;
+                }
             }
             inbound = conn.recv_next_hot_input() => {
                 match inbound {
@@ -2885,6 +3211,25 @@ pub(crate) async fn run_client_session(
                         }
                         ControlFrame::Identify { screen_number } => {
                             show_desktop_identify_overlay(&app, screen_number, &local_name);
+                        }
+                        ControlFrame::DeskLayoutUpdate { stamp, placements } => {
+                            // Server rearranged the desk (or initial
+                            // sync): apply if newer, answer with ours
+                            // if stale. Applying never re-broadcasts.
+                            let outcome =
+                                state.apply_remote_desk_layout(&peer_id_hex, stamp, &placements);
+                            log_line(
+                                LogLevel::Info,
+                                "session",
+                                &format!(
+                                    "desk layout update from {server_name} ({peer_id_hex}): {outcome:?}"
+                                ),
+                            );
+                            if outcome == DeskLayoutApplyOutcome::Stale
+                                && let Some(frame) = state.desk_layout_update_for(&peer_id_hex)
+                            {
+                                let _ = conn.send_control(&frame).await;
+                            }
                         }
                         ControlFrame::Goodbye { reason } => {
                             // Server ended the session on purpose:

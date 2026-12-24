@@ -29,10 +29,11 @@ pub use ipc::{
     default_data_dir, read_ipc_line, write_ipc_line,
 };
 pub use motion::{
-    DEFAULT_MOTION_MIN_INTERVAL_MS, DEFAULT_POINTER_GAIN_PERCENT, EnterDecision, EnterTracker,
-    HOOK_PROBE_MISS_LIMIT, HookWatchdog, MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT,
-    MotionCoalescer, MotionSource, MotionSourceArbiter, PointerGain, clamp_pointer_gain_percent,
-    classify_enter, is_log_worthy_count,
+    CursorHideBalance, DEFAULT_MOTION_MIN_INTERVAL_MS, DEFAULT_POINTER_GAIN_PERCENT, EnterDecision,
+    EnterTracker, HOOK_PROBE_MISS_LIMIT, HookWatchdog, KEY_SOURCE_DEDUP_MS, KeySourceArbiter,
+    MAX_CURSOR_HIDE_DEPTH, MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT, MotionCoalescer,
+    MotionSource, MotionSourceArbiter, PARK_CLIP_HALF_PX, PARK_INSET_PX, PointerGain,
+    clamp_pointer_gain_percent, classify_enter, is_log_worthy_count, park_clip_rect, park_point,
 };
 pub use policy::{
     ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,
@@ -171,6 +172,27 @@ pub trait InputCaptureBackend {
     /// # Errors
     /// Returns [`PlatformError`] if the capture hook failed.
     fn warm(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Whether local OS input suppression is currently active in the
+    /// backend. The capture loop reconciles this against the
+    /// switching gate every iteration (remote must mean suppressed,
+    /// local must mean not), so a desync is repaired immediately
+    /// instead of persisting until the next crossing.
+    fn is_suppressed(&self) -> bool {
+        false
+    }
+
+    /// Re-asserts the remote-cursor visuals (parked, clipped,
+    /// hidden local cursor) if the OS state drifted — e.g. a
+    /// foreground change released the cursor clip or another app
+    /// re-showed the cursor. Cheap when nothing drifted; no-op
+    /// while local. Default: nothing to re-assert.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the capture hook failed.
+    fn reassert_suppression(&mut self) -> Result<(), PlatformError> {
         Ok(())
     }
 
@@ -547,6 +569,32 @@ pub struct KeyboardDiagnostics {
     /// `capture_active && !hook_installed` means Windows removed the
     /// hooks and the watchdog has not reinstalled them yet.
     pub hook_installed: bool,
+    /// Keys captured via the Raw Input keyboard sink (the
+    /// focus-independent second source). Growing while
+    /// `keys_captured_by_hook` is flat means the LL hook is dead or
+    /// not firing for the current foreground app and Raw Input is
+    /// carrying the remote keyboard.
+    pub keys_captured_raw: u64,
+    /// Duplicate key copies dropped by the hook/raw dedup arbiter.
+    /// Expected to grow roughly with `keys_captured_by_hook` while
+    /// typing remote (both sources see each press; one is dropped).
+    pub keys_deduped: u64,
+    /// Whether OS suppression is active right now. While the cursor
+    /// is remote this must be `true`; `false` there is the desync
+    /// that made typing vanish into the local foreground app.
+    pub suppression_active: bool,
+    /// Whether we currently hold the local cursor clipped to the
+    /// park box (remote) — `false` while remote means the clip was
+    /// released (foreground change) and the cursor can wander.
+    pub cursor_clipped: bool,
+    /// `ShowCursor(FALSE)` depth we currently hold; must return to
+    /// 0 after returning local or the cursor stays invisible.
+    pub cursor_hide_depth: u32,
+    /// Whether the foreground window belongs to this process.
+    /// Keyboard capture must work either way; this distinguishes
+    /// "DriftPad itself was focused" from other local apps when
+    /// localizing a dead-keyboard report.
+    pub foreground_is_own_process: bool,
 }
 
 /// Returns [`KeyboardDiagnostics`] for this machine.

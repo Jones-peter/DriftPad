@@ -16,10 +16,24 @@ export interface AppSettings {
   panic_hotkey: string;
 }
 
+/**
+ * Last-writer-wins version stamp of the desk arrangement. The backend
+ * bumps it on a local arrangement edit and adopts the peer's stamp
+ * when a synced layout arrives; the UI echoes it back on save so the
+ * backend can tell a fresh edit from a stale snapshot. Absent on old
+ * backends (treat as never-arranged).
+ */
+export interface DeskLayoutStamp {
+  updated_at_unix_ms: number;
+  origin_peer_id_hex: string;
+  seq: number;
+}
+
 export interface DaemonPersistentConfig {
   role: "server" | "client";
   machine_name: string;
   desk_monitors: DeskMonitorEntry[];
+  desk_layout_stamp?: DeskLayoutStamp;
   settings: AppSettings;
 }
 
@@ -61,6 +75,13 @@ export interface DiscoveredLanPeer {
    * Advisory display info only.
    */
   discover_mode?: string | null;
+  /**
+   * Advertised busy state from the UDP beacon: true while the peer is
+   * in a one-to-one session with another computer. Advisory only — the
+   * transport busy-rejection is authoritative. Absent on old clients
+   * and mDNS-only sightings.
+   */
+  busy?: boolean;
 }
 
 /** A connection request waiting for this user's approval (auto-rejects in 30s). */
@@ -159,6 +180,7 @@ export function createFallbackSnapshot(): UiSnapshotData {
           online: false,
         },
       ],
+      desk_layout_stamp: { updated_at_unix_ms: 0, origin_peer_id_hex: "", seq: 0 },
       settings: {
         corner_dead_zone_dip: 8,
         natural_scroll: false,
@@ -454,6 +476,12 @@ export interface LivePeerMetric {
   motion_coalesced: number;
   enter_acked: boolean;
   injection_failures: number;
+  /** Keyboard-path diagnostics (optional on old backends). */
+  keys_captured_raw?: number;
+  keys_deduped?: number;
+  suppression_active?: boolean;
+  cursor_clipped?: boolean;
+  foreground_is_own_process?: boolean;
 }
 
 export interface TransferProgressEvent {

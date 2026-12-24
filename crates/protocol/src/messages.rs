@@ -28,6 +28,14 @@ pub const MIN_SCALE_PERCENT: u16 = 25;
 pub const MAX_SCALE_PERCENT: u16 = 1_000;
 /// Maximum valid mouse button index (exclusive; buttons `0..8`).
 pub const MAX_MOUSE_BUTTONS: u8 = 8;
+/// Maximum number of monitor placements in one [`ControlFrame::DeskLayoutUpdate`]
+/// (two peers in a one-to-one session, each capped at [`MAX_MONITORS_PER_PEER`]).
+pub const MAX_DESK_PLACEMENTS: usize = 2 * MAX_MONITORS_PER_PEER;
+/// Maximum absolute desk coordinate in logical DIPs. Real desks span a
+/// few tens of thousands of DIPs; this bound keeps untrusted layout
+/// updates from parking monitors at i32 extremes where seam math and
+/// the desk canvas break down.
+pub const MAX_DESK_COORD_DIP: i32 = 1_000_000;
 
 /// Unique 128-bit peer identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -340,6 +348,61 @@ impl From<FastControlMsg> for ControlFrame {
     }
 }
 
+/// Last-writer-wins version stamp for a desk arrangement.
+///
+/// Ordering is `(updated_at_unix_ms, origin_peer_id, seq)`: the wall
+/// clock of the machine where the user last arranged the desk decides,
+/// the origin peer id breaks exact ties deterministically (both sides
+/// compute the same winner), and `seq` orders same-millisecond edits
+/// from one origin. Senders bump `updated_at_unix_ms` past any stamp
+/// they have already applied (hybrid logical clock), so an edit made
+/// after seeing a peer's layout always wins over it even when the two
+/// machines' clocks disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeskLayoutStamp {
+    /// Wall-clock time of the edit, milliseconds since the Unix epoch.
+    /// `0` means "never arranged by a user" (default placement).
+    pub updated_at_unix_ms: u64,
+    /// Peer that made the edit; for a never-arranged layout this is the
+    /// sender itself, so the tie-break still picks one side's default.
+    pub origin_peer_id: PeerId,
+    /// Per-origin edit sequence number.
+    pub seq: u64,
+}
+
+/// One monitor's arranged position on the shared virtual desk, in the
+/// sender's desk coordinate frame (logical DIPs). Receivers re-anchor
+/// the whole layout by translation so their own monitors stay put;
+/// relative geometry is preserved exactly (see daemon desk sync).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeskMonitorPlacement {
+    /// Peer that owns the monitor.
+    pub owner_peer_id: PeerId,
+    /// Owner-local monitor identifier.
+    pub monitor_id: MonitorId,
+    /// Arranged left edge in desk DIPs (sender's frame).
+    pub desk_x_dip: i32,
+    /// Arranged top edge in desk DIPs (sender's frame).
+    pub desk_y_dip: i32,
+}
+
+impl DeskMonitorPlacement {
+    /// Validates untrusted placement coordinates.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidDeskLayout`] when a coordinate
+    /// exceeds [`MAX_DESK_COORD_DIP`] in magnitude.
+    pub const fn validate(&self) -> Result<(), ProtocolError> {
+        if self.desk_x_dip < -MAX_DESK_COORD_DIP || self.desk_x_dip > MAX_DESK_COORD_DIP {
+            return Err(ProtocolError::InvalidDeskLayout("desk_x_dip out of range"));
+        }
+        if self.desk_y_dip < -MAX_DESK_COORD_DIP || self.desk_y_dip > MAX_DESK_COORD_DIP {
+            return Err(ProtocolError::InvalidDeskLayout("desk_y_dip out of range"));
+        }
+        Ok(())
+    }
+}
+
 /// Reliable ordered control stream message (QUIC Stream A).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlFrame {
@@ -434,6 +497,21 @@ pub enum ControlFrame {
         /// Why the session is ending.
         reason: GoodbyeReason,
     },
+    /// Desk arrangement sync: the sender's full arranged layout for
+    /// this pair of computers (both machines' monitors), sent on
+    /// connect and whenever the user rearranges the desk locally.
+    /// The receiver applies it only if `stamp` beats its own stored
+    /// stamp (last-writer-wins); a receiver holding a newer layout
+    /// replies with its own update so the sender converges. Applying
+    /// an update never triggers a re-send (no echo loop): only local
+    /// edits and the stale-reply path originate updates.
+    DeskLayoutUpdate {
+        /// Version stamp of this arrangement; see [`DeskLayoutStamp`].
+        stamp: DeskLayoutStamp,
+        /// Arranged positions in the sender's desk frame (bounded to
+        /// [`MAX_DESK_PLACEMENTS`], owners are the two session peers).
+        placements: Vec<DeskMonitorPlacement>,
+    },
 }
 
 /// Errors produced when validating, encoding, or decoding untrusted wire messages.
@@ -485,6 +563,14 @@ pub enum ProtocolError {
     },
     /// Monitor geometry failed bounds or overflow validation.
     InvalidMonitorSpec(&'static str),
+    /// Desk layout update failed validation (empty, duplicate
+    /// placement, or coordinate out of range).
+    InvalidDeskLayout(&'static str),
+    /// Desk placement count exceeded [`MAX_DESK_PLACEMENTS`].
+    TooManyDeskPlacements {
+        /// Actual placement count.
+        count: usize,
+    },
 }
 
 impl fmt::Display for ProtocolError {
@@ -521,6 +607,13 @@ impl fmt::Display for ProtocolError {
                 write!(f, "monitor count {count} exceeds {MAX_MONITORS_PER_PEER}")
             }
             Self::InvalidMonitorSpec(reason) => write!(f, "invalid monitor spec: {reason}"),
+            Self::InvalidDeskLayout(reason) => write!(f, "invalid desk layout: {reason}"),
+            Self::TooManyDeskPlacements { count } => {
+                write!(
+                    f,
+                    "desk placement count {count} exceeds {MAX_DESK_PLACEMENTS}"
+                )
+            }
         }
     }
 }

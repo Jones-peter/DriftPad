@@ -85,7 +85,28 @@ async fn save_ui_config(
     bridge: State<'_, DesktopBridgeState>,
     config: DaemonPersistentConfig,
 ) -> Result<IpcResponse, String> {
-    Ok(bridge.dispatch(DaemonCommand::SaveConfig { config }).await)
+    // Desk live sync: a save that moved a monitor bumps the layout
+    // stamp in the backend; broadcast the new arrangement to the
+    // connected peer so both Desk pages show the same layout. The
+    // embedded state owns the live session, so mirror the desk
+    // positions into it first (a no-op when the save already landed
+    // there; covers an external daemon serving the save), then
+    // compare stamps to tell a real local edit from a settings-only
+    // or stale save, which must not broadcast.
+    let stamp_before = bridge.embedded_state.desk_layout_stamp();
+    let submitted_stamp = config.desk_layout_stamp.clone();
+    let submitted_desk = config.desk_monitors.clone();
+    let response = bridge.dispatch(DaemonCommand::SaveConfig { config }).await;
+    bridge
+        .embedded_state
+        .apply_local_desk_positions(&submitted_desk, &submitted_stamp);
+    let stamp_after = bridge.embedded_state.desk_layout_stamp();
+    if stamp_after != stamp_before
+        && stamp_after.origin_peer_id_hex == bridge.embedded_state.local_peer_id_hex()
+    {
+        bridge.hub.broadcast_desk_layout(&bridge.embedded_state);
+    }
+    Ok(response)
 }
 
 #[tauri::command]

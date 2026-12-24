@@ -6,7 +6,7 @@
  *                      connection (the other side approves every time).
  * - "get-connected"  — this computer is the client: it shows its own
  *                      connection number and waits for requests, which
- *                      surface here for approval.
+ *                      always pop up as an approval modal (App.tsx).
  *
  * The chosen mode is a UI preference persisted in localStorage and
  * pushed best-effort to the backend (`set_discover_mode`), which stores

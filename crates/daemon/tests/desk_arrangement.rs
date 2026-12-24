@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used)]
 
 use driftpad_daemon::{
-    AppSettings, DaemonCommand, DaemonIpcState, DaemonPersistentConfig, DeskMonitorEntry,
-    IpcEnvelope, IpcResponse,
+    AppSettings, DaemonCommand, DaemonIpcState, DaemonPersistentConfig, DeskLayoutStamp,
+    DeskMonitorEntry, IpcEnvelope, IpcResponse,
 };
 use driftpad_net::{PairingGate, TrustStore};
 use driftpad_protocol::{MonitorId, MonitorSpec};
@@ -40,6 +40,7 @@ fn temp_state(tag: &str) -> (DaemonIpcState, std::path::PathBuf) {
             is_local: true,
             online: true,
         }],
+        desk_layout_stamp: DeskLayoutStamp::default(),
         settings: AppSettings::default(),
     }
     .save_to_dir(&dir)
@@ -161,4 +162,156 @@ fn role_flips_between_server_and_client() {
     assert_eq!(config.role, "server", "outbound connect promotes to server");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn snapshot_config(state: &DaemonIpcState) -> DaemonPersistentConfig {
+    let snap = state.handle(IpcEnvelope {
+        token: "desk-test-token".to_owned(),
+        command: DaemonCommand::GetUiSnapshot,
+    });
+    let IpcResponse::UiSnapshot { config, .. } = snap else {
+        panic!("expected UiSnapshot");
+    };
+    *config
+}
+
+fn save_config(state: &DaemonIpcState, config: DaemonPersistentConfig) {
+    let saved = state.handle(IpcEnvelope {
+        token: "desk-test-token".to_owned(),
+        command: DaemonCommand::SaveConfig { config },
+    });
+    assert!(matches!(saved, IpcResponse::Ok { .. }), "{saved:?}");
+}
+
+fn peer_pos(state: &DaemonIpcState, peer: &str) -> (i32, i32) {
+    let desk = state.desk_monitors();
+    let entry = desk.iter().find(|m| m.peer_id_hex == peer).unwrap();
+    (entry.desk_x_dip, entry.desk_y_dip)
+}
+
+#[test]
+fn desk_layout_syncs_live_between_two_machines_and_persists() {
+    use driftpad_daemon::DeskLayoutApplyOutcome;
+    use driftpad_protocol::ControlFrame;
+
+    let (a, dir_a) = temp_state("sync-a");
+    let (b, dir_b) = temp_state("sync-b");
+    let a_hex = a.local_peer_id_hex().to_owned();
+    let b_hex = b.local_peer_id_hex().to_owned();
+    assert_eq!(a_hex.len(), 32);
+    assert_ne!(a_hex, b_hex);
+
+    // Connect: each side registers the other's monitors (as Hello
+    // exchange does), using the real local monitor ids.
+    let a_local_id = snapshot_config(&a).desk_monitors[0].monitor_id;
+    let b_local_id = snapshot_config(&b).desk_monitors[0].monitor_id;
+    a.register_remote_monitors(&b_hex, "B", &[monitor(b_local_id)]);
+    b.register_remote_monitors(&a_hex, "A", &[monitor(a_local_id)]);
+
+    // Snapshot B's UI would hold before the sync (stale-save check).
+    let b_stale_snapshot = snapshot_config(&b);
+
+    // User on A arranges B on the LEFT and saves (drag commit path).
+    let mut a_cfg = snapshot_config(&a);
+    for m in &mut a_cfg.desk_monitors {
+        if m.peer_id_hex == b_hex {
+            m.desk_x_dip = -1920;
+            m.desk_y_dip = 0;
+        }
+    }
+    save_config(&a, a_cfg);
+    assert_eq!(a.desk_layout_stamp().origin_peer_id_hex, a_hex);
+
+    // Live sync frame A -> B: B must show A on its RIGHT (mirror
+    // perspective), anchored on B's own monitor.
+    let frame = a.desk_layout_update_for(&b_hex).unwrap();
+    let ControlFrame::DeskLayoutUpdate { stamp, placements } = frame else {
+        panic!("expected desk layout update");
+    };
+    assert_eq!(
+        b.apply_remote_desk_layout(&a_hex, stamp, &placements),
+        DeskLayoutApplyOutcome::Applied
+    );
+    let (bx, by) = peer_pos(&b, &a_hex);
+    let b_local = b.desk_monitors().into_iter().find(|m| m.is_local).unwrap();
+    assert_eq!(
+        (bx - b_local.desk_x_dip, by - b_local.desk_y_dip),
+        (1920, 0),
+        "B on A's left means A on B's right"
+    );
+    assert_eq!(b.desk_layout_stamp().origin_peer_id_hex, a_hex);
+
+    // Re-sending the same frame is a duplicate, not an echo trigger.
+    assert_eq!(
+        b.apply_remote_desk_layout(&a_hex, stamp, &placements),
+        DeskLayoutApplyOutcome::Duplicate
+    );
+
+    // Synced layout + stamp persisted to B's config.json.
+    let reloaded = DaemonPersistentConfig::load_or_default(&dir_b);
+    assert_eq!(reloaded.desk_layout_stamp.origin_peer_id_hex, a_hex);
+    let reloaded_peer = reloaded
+        .desk_monitors
+        .iter()
+        .find(|m| m.peer_id_hex == a_hex)
+        .unwrap();
+    assert_eq!(
+        (reloaded_peer.desk_x_dip, reloaded_peer.desk_y_dip),
+        (bx, by)
+    );
+
+    // A stale UI save from B's pre-sync snapshot (e.g. a settings
+    // toggle) must not resurrect the old arrangement.
+    save_config(&b, b_stale_snapshot);
+    assert_eq!(
+        peer_pos(&b, &a_hex),
+        (bx, by),
+        "stale save kept synced layout"
+    );
+    assert_eq!(b.desk_layout_stamp().origin_peer_id_hex, a_hex);
+
+    // User on B now arranges A ABOVE B; sync back B -> A must show B
+    // BELOW A, and B's edit wins despite arriving second.
+    let mut b_cfg = snapshot_config(&b);
+    let (blx, bly) = {
+        let local = b_cfg.desk_monitors.iter().find(|m| m.is_local).unwrap();
+        (local.desk_x_dip, local.desk_y_dip)
+    };
+    for m in &mut b_cfg.desk_monitors {
+        if m.peer_id_hex == a_hex {
+            m.desk_x_dip = blx;
+            m.desk_y_dip = bly - 1080;
+        }
+    }
+    save_config(&b, b_cfg);
+    assert_eq!(b.desk_layout_stamp().origin_peer_id_hex, b_hex);
+    let frame = b.desk_layout_update_for(&a_hex).unwrap();
+    let ControlFrame::DeskLayoutUpdate { stamp, placements } = frame else {
+        panic!("expected desk layout update");
+    };
+    assert_eq!(
+        a.apply_remote_desk_layout(&b_hex, stamp, &placements),
+        DeskLayoutApplyOutcome::Applied
+    );
+    let (ax, ay) = peer_pos(&a, &b_hex);
+    let a_local = a.desk_monitors().into_iter().find(|m| m.is_local).unwrap();
+    assert_eq!(
+        (ax - a_local.desk_x_dip, ay - a_local.desk_y_dip),
+        (0, 1080),
+        "A above B means B below A"
+    );
+
+    // A's older layout re-sent now is stale at B (reply path).
+    let frame = a.desk_layout_update_for(&b_hex).unwrap();
+    let ControlFrame::DeskLayoutUpdate { stamp, placements } = frame else {
+        panic!("expected desk layout update");
+    };
+    // A adopted B's stamp, so this is a duplicate of B's own layout.
+    assert_eq!(
+        b.apply_remote_desk_layout(&a_hex, stamp, &placements),
+        DeskLayoutApplyOutcome::Duplicate
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
