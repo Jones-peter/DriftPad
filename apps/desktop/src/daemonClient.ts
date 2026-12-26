@@ -14,6 +14,20 @@ export interface AppSettings {
   lan_discovery_enabled: boolean;
   auto_reconnect: boolean;
   panic_hotkey: string;
+  /**
+   * Update channel: "stable" (default) checks the latest full
+   * GitHub release; "beta" also considers pre-releases. Persisted
+   * natively in the daemon config (`settings.update_channel`).
+   * Absent on old backends = "stable".
+   */
+  update_channel?: "stable" | "beta";
+  /**
+   * Flash the taskbar / bounce the dock icon when a connection
+   * request needs approval. Persisted natively in the daemon
+   * config (`settings.connection_request_notifications`).
+   * Absent on old backends = true.
+   */
+  connection_request_notifications?: boolean;
 }
 
 /**
@@ -194,6 +208,8 @@ export function createFallbackSnapshot(): UiSnapshotData {
         lan_discovery_enabled: true,
         auto_reconnect: true,
         panic_hotkey: "Ctrl+Alt+Shift+Esc",
+        update_channel: "stable",
+        connection_request_notifications: true,
       },
     },
     platform_report: {
@@ -370,7 +386,11 @@ export async function deletePeer(peerIdHex: string): Promise<void> {
 
 export interface UpdateCheckResult {
   currentVersion: string;
+  /** Channel checked ("stable" | "beta"); absent on old backends. */
+  channel?: UpdateChannel;
   latestTag: string;
+  /** Version of the latest release when known (rolling beta included). */
+  latestVersion?: string | null;
   publishedAt: string;
   releaseUrl: string;
   installerUrl: string | null;
@@ -392,15 +412,32 @@ export async function downloadAndInstallUpdate(
   });
 }
 
+/** Parses `vX.Y.Z` / `X.Y.Z-beta.N`; null for rolling tags like `beta`. */
+export function parseVersion(
+  raw: string,
+): { core: [number, number, number]; beta: number | null } | null {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/.exec(raw.trim());
+  if (!match) return null;
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    beta: match[4] === undefined ? null : Number(match[4]),
+  };
+}
+
+/** Semver order incl. prereleases: 1.1.0-beta.2 < 1.1.0-beta.10 < 1.1.0. */
 export function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const pb = b.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (!pa || !pb) return 0;
   for (let i = 0; i < 3; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
+    const da = pa.core[i] ?? 0;
+    const db = pb.core[i] ?? 0;
     if (da !== db) return da > db ? 1 : -1;
   }
-  return 0;
+  if (pa.beta === pb.beta) return 0;
+  if (pa.beta === null) return 1;
+  if (pb.beta === null) return -1;
+  return pa.beta > pb.beta ? 1 : -1;
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -411,42 +448,92 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
-export async function checkForGithubUpdate(currentVersion: string): Promise<UpdateCheckResult> {
+export type UpdateChannel = "stable" | "beta";
+
+/** Normalizes a persisted channel value; anything unknown is stable. */
+export function parseUpdateChannel(value: string | null | undefined): UpdateChannel {
+  return value === "beta" ? "beta" : "stable";
+}
+
+interface GithubRelease {
+  tag_name?: string;
+  published_at?: string;
+  html_url?: string;
+  prerelease?: boolean;
+  draft?: boolean;
+  assets?: Array<{ name?: string; browser_download_url?: string }>;
+}
+
+export async function checkForGithubUpdate(
+  currentVersion: string,
+  channel: UpdateChannel = "stable",
+): Promise<UpdateCheckResult> {
+  // Preferred path: the Rust backend (`check_for_update` command ->
+  // driftpad_daemon::update) resolves the channel, compares versions
+  // (beta.N aware), and picks this OS/arch's installer. The fetch
+  // implementation below remains as the browser-preview fallback.
+  if (isTauriRuntime()) {
+    return invoke<UpdateCheckResult>("check_for_update", { channel });
+  }
   const headers = { Accept: "application/vnd.github+json" };
-  let resp = await fetch(
-    "https://api.github.com/repos/Jones-peter/DriftPad/releases/latest",
-    { headers },
-  );
-  if (!resp.ok) {
-    resp = await fetch(
-      "https://api.github.com/repos/Jones-peter/DriftPad/releases/tags/continuous",
+  let latest: GithubRelease | null = null;
+  if (channel === "beta") {
+    // Beta channel: newest published release, pre-releases included.
+    const resp = await fetch(
+      "https://api.github.com/repos/Jones-peter/DriftPad/releases?per_page=10",
       { headers },
     );
+    if (resp.ok) {
+      const releases = (await resp.json()) as GithubRelease[];
+      latest =
+        releases.find((r) => !r.draft && /^v?\d+\.\d+\.\d+/.test(r.tag_name ?? "")) ??
+        releases.find((r) => !r.draft) ??
+        null;
+    }
   }
-  if (!resp.ok) {
-    throw new Error(`GitHub release check returned HTTP ${resp.status}`);
+  if (!latest) {
+    let resp = await fetch(
+      "https://api.github.com/repos/Jones-peter/DriftPad/releases/latest",
+      { headers },
+    );
+    if (!resp.ok) {
+      resp = await fetch(
+        "https://api.github.com/repos/Jones-peter/DriftPad/releases/tags/continuous",
+        { headers },
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(`GitHub release check returned HTTP ${resp.status}`);
+    }
+    latest = (await resp.json()) as GithubRelease;
   }
-  const latest = (await resp.json()) as {
-    tag_name?: string;
-    published_at?: string;
-    html_url?: string;
-    assets?: Array<{ name?: string; browser_download_url?: string }>;
-  };
   const tag = latest.tag_name ?? `v${currentVersion}`;
   const assets = latest.assets ?? [];
-  const winSetup = assets.find((a) => (a.name ?? "").toLowerCase().endsWith("-setup.exe"));
+  const platform =
+    typeof navigator !== "undefined" ? navigator.platform.toLowerCase() : "";
+  const installerSuffixes = platform.includes("mac")
+    ? [".dmg"]
+    : platform.includes("linux")
+      ? [".appimage", ".deb"]
+      : ["-setup.exe", ".msi"];
+  const installer = installerSuffixes
+    .map((suffix) =>
+      assets.find((a) => (a.name ?? "").toLowerCase().endsWith(suffix)),
+    )
+    .find((a) => a !== undefined);
   const shaSums = assets.find((a) => (a.name ?? "").toUpperCase() === "SHA256SUMS.TXT");
-  const isSemverTag = /^v?\d+\.\d+\.\d+$/.test(tag);
-  const hasUpdate = isSemverTag
+  const hasUpdate = parseVersion(tag)
     ? compareSemver(tag, currentVersion) > 0
-    : tag === "continuous";
+    : channel === "beta" && (tag === "beta" || tag === "continuous");
 
   return {
     currentVersion,
+    channel,
     latestTag: tag,
+    latestVersion: parseVersion(tag) ? tag.replace(/^v/, "") : null,
     publishedAt: latest.published_at ?? "",
     releaseUrl: latest.html_url ?? "https://github.com/Jones-peter/DriftPad/releases",
-    installerUrl: winSetup?.browser_download_url ?? null,
+    installerUrl: installer?.browser_download_url ?? null,
     sha256SumsUrl: shaSums?.browser_download_url ?? null,
     hasUpdate,
   };
@@ -708,4 +795,36 @@ export async function subscribeSharesChanged(
   }
   const { listen } = await import("@tauri-apps/api/event");
   return listen("driftpad://shares-changed", () => onChanged());
+}
+
+/**
+ * Start-on-login state. The OS registration itself is the source of
+ * truth (Windows Run key / macOS LaunchAgent / Linux autostart
+ * .desktop file, managed by the desktop shell); there is no config
+ * mirror to drift out of sync.
+ */
+export async function fetchAutostartEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("get_autostart_enabled");
+}
+
+/** Registers/unregisters start-on-login; resolves to the new state. */
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return enabled;
+  return invoke<boolean>("set_autostart_enabled", { enabled });
+}
+
+/**
+ * Asks the OS to get the user's attention (taskbar flash on
+ * Windows, dock bounce on macOS) for a connection request that
+ * auto-rejects in 30s. Best-effort: never throws into the UI.
+ */
+export async function requestConnectionAttention(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { getCurrentWindow, UserAttentionType } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().requestUserAttention(UserAttentionType.Critical);
+  } catch {
+    // Attention request is advisory; the approval modal still shows.
+  }
 }

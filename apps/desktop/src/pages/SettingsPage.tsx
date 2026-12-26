@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import {
   GroupedIconBadge,
@@ -8,13 +8,14 @@ import {
 } from "../components/ui/GroupedSection";
 import {
   ActivityIcon,
+  ChevronRightIcon,
   ClipboardIcon,
   ComputerIcon,
   CursorSwitchIcon,
-  DeskIcon,
-  KeyboardIcon,
+  GlobeIcon,
   NetworkIcon,
   SearchIcon,
+  SettingsIcon,
   ShieldIcon,
   SlidersIcon,
 } from "../components/ui/Icons";
@@ -27,7 +28,10 @@ import {
   downloadAndInstallUpdate,
   exportAuditLogJson,
   exportRedactedDiagnostics,
+  fetchAutostartEnabled,
   openExternalUrl,
+  parseUpdateChannel,
+  setAutostartEnabled,
   type DaemonPersistentConfig,
   type UiSnapshotData,
   type UpdateCheckResult,
@@ -51,26 +55,38 @@ interface CategoryMeta {
 
 const SIDEBAR_CATEGORIES: CategoryMeta[] = [
   { id: "all", label: "All Settings", tone: "slate", icon: <SlidersIcon size={15} /> },
+  { id: "general", label: t("settings.cat.general"), tone: "slate", icon: <SettingsIcon size={15} /> },
   { id: "switching", label: t("settings.cat.switching"), tone: "blue", icon: <CursorSwitchIcon size={15} /> },
-  { id: "keyboard", label: t("settings.cat.keyboard"), tone: "teal", icon: <KeyboardIcon size={15} /> },
   { id: "clipboard", label: t("settings.cat.clipboard"), tone: "green", icon: <ClipboardIcon size={15} /> },
   { id: "network", label: t("settings.cat.network"), tone: "blue", icon: <NetworkIcon size={15} /> },
   { id: "security", label: t("settings.cat.security"), tone: "red", icon: <ShieldIcon size={15} /> },
-  { id: "appearance", label: t("settings.cat.appearance"), tone: "amber", icon: <DeskIcon size={15} /> },
-  { id: "diagnostics", label: t("settings.cat.diagnostics"), tone: "slate", icon: <ActivityIcon size={15} /> },
+  { id: "updates", label: t("settings.cat.updates"), tone: "teal", icon: <GlobeIcon size={15} /> },
+  { id: "diagnostics", label: t("settings.cat.diagnostics"), tone: "amber", icon: <ActivityIcon size={15} /> },
 ];
 
 const CATEGORY_ORDER: SettingCategory[] = [
+  "general",
   "switching",
-  "keyboard",
   "clipboard",
   "network",
   "security",
-  "appearance",
+  "updates",
   "diagnostics",
 ];
 
 const SETTINGS_CATALOG: SettingCatalogItem[] = [
+  {
+    id: "start_on_login",
+    category: "general",
+    title: "Start DriftPad on login",
+    description: "Launch DriftPad automatically when you sign in to this computer.",
+  },
+  {
+    id: "connection_request_notifications",
+    category: "general",
+    title: "Connection request alerts",
+    description: "Flash the taskbar or bounce the dock icon when a computer asks to connect.",
+  },
   {
     id: "corner_dead_zone_dip",
     category: "switching",
@@ -85,7 +101,7 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
   },
   {
     id: "natural_scroll",
-    category: "keyboard",
+    category: "switching",
     title: "Invert remote scroll direction",
     description: "Flip vertical scroll wheel direction when controlling a remote machine.",
   },
@@ -127,9 +143,9 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
   },
   {
     id: "panic_hotkey",
-    category: "security",
-    title: "Local panic hotkey",
-    description: "Immediately releases all held keys and returns control locally without network.",
+    category: "switching",
+    title: "Return-control hotkey",
+    description: "Fixed shortcut that releases all held keys and returns control to this computer.",
   },
   {
     id: "audit_export",
@@ -144,21 +160,27 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     description: "Export OS capabilities, layout geometry, and link settings with zero private data.",
   },
   {
+    id: "update_channel",
+    category: "updates",
+    title: "Update channel",
+    description: "Stable gets full releases only. Beta also gets pre-releases with newer features.",
+  },
+  {
     id: "check_updates",
-    category: "diagnostics",
-    title: "Check GitHub Releases for updates",
-    description: "Opt-in check against github.com/Jones-peter/DriftPad/releases (never runs automatically).",
+    category: "updates",
+    title: "Check for updates",
+    description: "Opt-in check against GitHub Releases for the selected channel (never runs automatically).",
   },
 ];
 
 const CATEGORY_ICON_MAP: Record<SettingCategory, { tone: IconTone; icon: ReactNode }> = {
+  general: { tone: "slate", icon: <SettingsIcon size={15} /> },
   switching: { tone: "blue", icon: <CursorSwitchIcon size={15} /> },
-  keyboard: { tone: "teal", icon: <KeyboardIcon size={15} /> },
   clipboard: { tone: "green", icon: <ClipboardIcon size={15} /> },
   network: { tone: "blue", icon: <NetworkIcon size={15} /> },
   security: { tone: "red", icon: <ShieldIcon size={15} /> },
-  appearance: { tone: "amber", icon: <DeskIcon size={15} /> },
-  diagnostics: { tone: "slate", icon: <ActivityIcon size={15} /> },
+  updates: { tone: "teal", icon: <GlobeIcon size={15} /> },
+  diagnostics: { tone: "amber", icon: <ActivityIcon size={15} /> },
 };
 
 interface SettingsPageProps {
@@ -182,6 +204,24 @@ export function SettingsPage({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [installMessage, setInstallMessage] = useState<string | null>(null);
+  // Start-on-login: the OS registration is the source of truth.
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchAutostartEnabled()
+      .then((enabled) => {
+        if (active) setAutostart(enabled);
+      })
+      .catch(() => {
+        if (active) setAutostart(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const isSearching = settingsQuery.trim().length > 0;
 
@@ -210,51 +250,59 @@ export function SettingsPage({
     switch (item.id) {
       case "corner_dead_zone_dip":
         return (
-          <input
-            type="number"
-            min={0}
-            max={48}
-            disabled={locked}
-            className="dp-input dp-input--compact dp-mono"
-            aria-label={item.title}
-            value={s.corner_dead_zone_dip}
-            onChange={(e) =>
-              onUpdateConfig((cfg) => ({
-                ...cfg,
-                settings: { ...cfg.settings, corner_dead_zone_dip: Number(e.target.value) || 0 },
-              }))
-            }
-          />
+          <span className="dp-ios-slider-wrap">
+            <input
+              type="range"
+              min={0}
+              max={48}
+              step={1}
+              disabled={locked}
+              className="dp-ios-slider"
+              aria-label={item.title}
+              value={s.corner_dead_zone_dip}
+              onChange={(e) =>
+                onUpdateConfig((cfg) => ({
+                  ...cfg,
+                  settings: { ...cfg.settings, corner_dead_zone_dip: Number(e.target.value) || 0 },
+                }))
+              }
+            />
+            <span className="dp-ios-value dp-mono">{s.corner_dead_zone_dip} DIP</span>
+          </span>
         );
       case "pointer_gain_percent":
         return (
-          <input
-            type="number"
-            min={25}
-            max={400}
-            step={25}
-            disabled={locked}
-            className="dp-input dp-input--compact dp-mono"
-            aria-label={item.title}
-            value={s.pointer_gain_percent ?? 175}
-            onChange={(e) =>
-              onUpdateConfig((cfg) => ({
-                ...cfg,
-                settings: {
-                  ...cfg.settings,
-                  pointer_gain_percent: Math.min(
-                    400,
-                    Math.max(25, Number(e.target.value) || 175),
-                  ),
-                },
-              }))
-            }
-          />
+          <span className="dp-ios-slider-wrap">
+            <input
+              type="range"
+              min={25}
+              max={400}
+              step={25}
+              disabled={locked}
+              className="dp-ios-slider"
+              aria-label={item.title}
+              value={s.pointer_gain_percent ?? 175}
+              onChange={(e) =>
+                onUpdateConfig((cfg) => ({
+                  ...cfg,
+                  settings: {
+                    ...cfg.settings,
+                    pointer_gain_percent: Math.min(
+                      400,
+                      Math.max(25, Number(e.target.value) || 175),
+                    ),
+                  },
+                }))
+              }
+            />
+            <span className="dp-ios-value dp-mono">{s.pointer_gain_percent ?? 175}%</span>
+          </span>
         );
       case "clipboard_direction":
         return (
+          <span className="dp-ios-select-wrap">
           <select
-            className="dp-select dp-select--compact"
+            className="dp-ios-select"
             disabled={locked}
             aria-label={item.title}
             value={s.clipboard_direction}
@@ -270,11 +318,14 @@ export function SettingsPage({
             <option value="receive_only">Receive only</option>
             <option value="off">Off</option>
           </select>
+          <ChevronRightIcon size={14} />
+          </span>
         );
       case "file_transfer_direction":
         return (
+          <span className="dp-ios-select-wrap">
           <select
-            className="dp-select dp-select--compact"
+            className="dp-ios-select"
             disabled={locked}
             aria-label={item.title}
             value={s.file_transfer_direction}
@@ -290,6 +341,68 @@ export function SettingsPage({
             <option value="receive_only">Receive only</option>
             <option value="off">Off</option>
           </select>
+          <ChevronRightIcon size={14} />
+          </span>
+        );
+      case "update_channel":
+        return (
+          <span className="dp-ios-select-wrap">
+            <select
+              className="dp-ios-select"
+              disabled={locked}
+              aria-label={item.title}
+              value={parseUpdateChannel(s.update_channel)}
+              onChange={(e) =>
+                onUpdateConfig((cfg) => ({
+                  ...cfg,
+                  settings: {
+                    ...cfg.settings,
+                    update_channel: parseUpdateChannel(e.target.value),
+                  },
+                }))
+              }
+            >
+              <option value="stable">Stable</option>
+              <option value="beta">Beta</option>
+            </select>
+            <ChevronRightIcon size={14} />
+          </span>
+        );
+      case "start_on_login":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked || autostart === null || autostartBusy}
+            checked={autostart ?? false}
+            onChange={(next) => {
+              setAutostartBusy(true);
+              setAutostartError(null);
+              setAutostart(next);
+              setAutostartEnabled(next)
+                .then((applied) => setAutostart(applied))
+                .catch((err: unknown) => {
+                  setAutostart(!next);
+                  setAutostartError(
+                    err instanceof Error ? err.message : "Could not change start-on-login.",
+                  );
+                })
+                .finally(() => setAutostartBusy(false));
+            }}
+          />
+        );
+      case "connection_request_notifications":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.connection_request_notifications ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, connection_request_notifications: next },
+              }))
+            }
+          />
         );
       case "max_file_mb":
         return (
@@ -361,7 +474,10 @@ export function SettingsPage({
               setCheckingUpdate(true);
               setUpdateError(null);
               try {
-                const info = await checkForGithubUpdate(snapshot.version);
+                const info = await checkForGithubUpdate(
+                  snapshot.version,
+                  parseUpdateChannel(snapshot.config.settings.update_channel),
+                );
                 setUpdateResult(info);
               } catch (err) {
                 setUpdateResult(null);
@@ -437,7 +553,10 @@ export function SettingsPage({
                 }}
               >
                 <GroupedIconBadge tone={cat.tone}>{cat.icon}</GroupedIconBadge>
-                <span>{cat.label}</span>
+                <span className="dp-ios-nav-label">{cat.label}</span>
+                <span className="dp-ios-chevron" aria-hidden="true">
+                  <ChevronRightIcon size={14} />
+                </span>
               </button>
             );
           })}
@@ -609,6 +728,12 @@ export function SettingsPage({
           })
         )}
 
+        {autostartError && (
+          <div style={{ marginTop: "0.75rem" }}>
+            <NoticeBanner tone="warn">{autostartError}</NoticeBanner>
+          </div>
+        )}
+
         {updateError && (
           <div style={{ marginTop: "0.75rem" }}>
             <NoticeBanner tone="warn">{updateError}</NoticeBanner>
@@ -683,13 +808,35 @@ export function SettingsPage({
           </GroupedSection>
         )}
 
-        {!isSearching && (selectedCategory === "all" || selectedCategory === "diagnostics") && (
+        {!isSearching &&
+          (selectedCategory === "all" ||
+            selectedCategory === "updates" ||
+            selectedCategory === "diagnostics") && (
           <GroupedSection title={t("settings.about")}>
             <GroupedRow
               icon={<DriftpadLogo size={28} />}
               title="DriftPad"
               description={`One keyboard and mouse across your systems · protocol v${snapshot.protocol_version}`}
               trailing={<span className="dp-mono">v{snapshot.version}</span>}
+            />
+            <GroupedRow
+              icon={
+                <GroupedIconBadge tone="blue">
+                  <GlobeIcon size={15} />
+                </GroupedIconBadge>
+              }
+              title={t("app.developedBy")}
+              description="jonespeter.in"
+              trailing={
+                <button
+                  type="button"
+                  className="dp-ios-action"
+                  onClick={() => void openExternalUrl("https://jonespeter.in")}
+                >
+                  <span>Visit</span>
+                  <ChevronRightIcon size={14} />
+                </button>
+              }
             />
           </GroupedSection>
         )}

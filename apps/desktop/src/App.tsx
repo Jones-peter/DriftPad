@@ -7,6 +7,7 @@ import { StatusBar } from "./components/shell/StatusBar";
 import { ActionButton } from "./components/ui/ActionButton";
 import { Mascot } from "./components/ui/Mascot";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
+import { UpdateBanner } from "./components/UpdateBanner";
 import {
   connectByConnectionNumber,
   createFallbackSnapshot,
@@ -20,6 +21,7 @@ import {
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
+  requestConnectionAttention,
   respondToPairingRequest,
   revokePeer,
   sendPathsToPeer,
@@ -482,6 +484,17 @@ function MainApp() {
     return () => window.clearInterval(id);
   }, [pendingPairing]);
 
+  // Flash taskbar / bounce dock for an approval request (30s to
+  // answer) unless the user turned connection notifications off.
+  const notificationsEnabled =
+    snapshot.config.settings.connection_request_notifications ?? true;
+  const pendingPairingId = pendingPairing?.id;
+  useEffect(() => {
+    if (pendingPairingId !== undefined && notificationsEnabled) {
+      void requestConnectionAttention();
+    }
+  }, [pendingPairingId, notificationsEnabled]);
+
   const respondToPendingPairing = async (accept: boolean) => {
     if (!pendingPairing || pairingResponding) return;
     const request = pendingPairing;
@@ -639,6 +652,15 @@ function MainApp() {
         </div>
       </div>
 
+      {/* Startup update check: silent when up to date/offline,
+          dismissible, and only rendered after the snapshot loaded
+          (isLoading gate above) so it checks exactly once with the
+          real version/channel. Settings keeps the manual check. */}
+      <UpdateBanner
+        currentVersion={snapshot.version}
+        updateChannel={snapshot.config.settings.update_channel}
+      />
+
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
       {/* Approval modal everywhere: every page, every mode — including
@@ -742,6 +764,10 @@ function MainApp() {
         {activeTab === "arrange" && (
           <DeskPage
             monitors={snapshot.config.desk_monitors}
+            connectedPeerIds={liveMetrics
+              .filter((m) => m.connected)
+              .map((m) => m.peer_id_hex)}
+            onGoHome={() => setActiveTab("home")}
             onMonitorsChange={(next) => {
               lastDeskEditRef.current = Date.now();
               updateConfig((cfg) => ({ ...cfg, desk_monitors: next }));

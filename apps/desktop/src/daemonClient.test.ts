@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isSessionRequest, type PendingPairingRequest } from "./daemonClient";
+import {
+  isSessionRequest,
+  parseUpdateChannel,
+  type PendingPairingRequest,
+} from "./daemonClient";
 
 const base: PendingPairingRequest = {
   id: 1,
@@ -17,5 +21,15 @@ describe("isSessionRequest", () => {
     // Old backends omit kind: treat as a new pairing request.
     expect(isSessionRequest(base)).toBe(false);
     expect(isSessionRequest({ ...base, kind: "bogus" })).toBe(false);
+  });
+});
+
+describe("parseUpdateChannel", () => {
+  it("defaults to stable and only accepts beta explicitly", () => {
+    expect(parseUpdateChannel(undefined)).toBe("stable");
+    expect(parseUpdateChannel(null)).toBe("stable");
+    expect(parseUpdateChannel("stable")).toBe("stable");
+    expect(parseUpdateChannel("nightly")).toBe("stable");
+    expect(parseUpdateChannel("beta")).toBe("beta");
   });
 });

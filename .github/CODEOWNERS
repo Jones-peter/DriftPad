@@ -1,0 +1,42 @@
+# DriftPad code owners.
+# The maintainer reviews everything; the paths below are called out
+# explicitly because they are security-sensitive (pairing, input
+# injection, file sharing, CI) and must never merge without owner review.
+# See CONTRIBUTING.md ("Security-sensitive areas") and docs/MAINTAINER.md.
+
+# Default: maintainer owns the whole repository.
+* @jones-peter
+
+# --- Security-sensitive: network, pairing, trust, protocol ---
+/crates/net/ @jones-peter
+/crates/protocol/ @jones-peter
+
+# --- Security-sensitive: OS input capture/injection, clipboard, policy ---
+/crates/platform/ @jones-peter
+
+# --- Security-sensitive: file/folder sharing and transfer ---
+/crates/transfer/ @jones-peter
+
+# --- Daemon: config, managed policy, audit log, local IPC ---
+/crates/daemon/ @jones-peter
+/crates/cli/ @jones-peter
+/crates/core/ @jones-peter
+
+# --- Desktop app, including the session/share bridges to the engine ---
+/apps/desktop/ @jones-peter
+
+# --- CI, release pipeline, and dependency policy ---
+/.github/workflows/ @jones-peter
+/.github/ @jones-peter
+/deny.toml @jones-peter
+/Cargo.toml @jones-peter
+/Cargo.lock @jones-peter
+/package.json @jones-peter
+/pnpm-lock.yaml @jones-peter
+
+# --- Docs and site (claims must stay verifiable) ---
+/site/ @jones-peter
+/docs/ @jones-peter
+/README.md @jones-peter
+/SECURITY.md @jones-peter
+/CONTRIBUTING.md @jones-peter

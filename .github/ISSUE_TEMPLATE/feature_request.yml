@@ -1,0 +1,62 @@
+name: Feature request
+description: Suggest an improvement or a new capability for DriftPad.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. DriftPad aims to stay compact and honest about
+        what works where, so the clearest requests describe the real desk
+        setup and problem first, and the proposed solution second.
+
+        **Security problem?** Do not file it here. Report privately via
+        GitHub Security Advisories — see SECURITY.md in the repo root.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do with your computers, and what gets in the way today? Describe your setup (machines, OSes, monitors) if it matters.
+      placeholder: "I switch between a Windows desktop and a Linux laptop all day, and …"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should DriftPad do? For UI ideas, attach a sketch or mockup if you have one — compact and clean beats feature-stuffed.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use now, or other designs you thought of and why they fall short.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Pairing / connection / discovery
+        - Mouse crossing / switching
+        - Keyboard input
+        - Clipboard sync
+        - File send / network sharing / transfers
+        - Desk arrangement
+        - Settings / policy
+        - Installer / updater
+        - Docs / website
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be willing to help implement or test this on real machines.
+          required: false
+        - label: I searched existing issues and this is not a duplicate.
+          required: true

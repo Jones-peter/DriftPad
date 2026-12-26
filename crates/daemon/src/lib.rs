@@ -5,6 +5,7 @@ pub mod config;
 pub mod desk_sync;
 pub mod ipc;
 pub mod logging;
+pub mod update;
 
 use driftpad_core::{DeviceRole, SwitchState};
 use driftpad_protocol::ProtocolVersion;

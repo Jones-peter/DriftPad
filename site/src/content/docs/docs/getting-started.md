@@ -3,7 +3,7 @@ title: Getting Started
 description: Connect two computers on your local network — Connect to systems on one side, Get connected and approve on the other.
 ---
 
-DriftPad is an open-source software KVM for **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
+DriftPad is an open-source app to share one mouse and keyboard between **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
 
 Windows is the reference platform. Linux X11 has a backend; Linux Wayland input is not working yet, and macOS is untested on hardware with no installer (build from source). See the [support matrix](../support-matrix/).
 

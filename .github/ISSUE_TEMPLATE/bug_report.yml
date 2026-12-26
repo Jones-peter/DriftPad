@@ -1,0 +1,99 @@
+name: Bug report
+description: Something in DriftPad does not work as documented.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please redact pairing codes, private keys,
+        clipboard contents, and personal file paths from logs and
+        screenshots before posting.
+
+        **Security problem?** Do not file it here. Report privately via
+        GitHub Security Advisories — see SECURITY.md in the repo root.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+      placeholder: "Paired my two Windows PCs, moved the mouse to the right edge…"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, in order, starting from launching DriftPad on both machines. Note which machine is the controller (mouse/keyboard owner) and which is controlled.
+      placeholder: |
+        1. On PC A (controller): …
+        2. On PC B (controlled): …
+        3. …
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Pairing / connection / discovery
+        - Mouse crossing / switching
+        - Keyboard input
+        - Clipboard sync
+        - File send / network sharing / transfers
+        - Desk arrangement
+        - Settings / policy
+        - Installer / updater
+        - Docs / website
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DriftPad version and channel
+      description: Version and whether it is the stable release, a beta/prerelease, or a continuous build — on each machine if they differ.
+      placeholder: "v1.0.0 stable on both / continuous build 2026-12-26"
+    validations:
+      required: true
+  - type: textarea
+    id: machines
+    attributes:
+      label: Machines and operating systems
+      description: OS and version for every machine involved, how they are connected (same Wi-Fi, wired, VPN), and monitor layout if relevant.
+      placeholder: |
+        PC A: Windows 11 24H2, two 1080p monitors side by side, wired
+        PC B: Windows 11 23H2, one 1440p monitor, Wi-Fi
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics and logs
+      description: |
+        Paste the output of `driftpad doctor` (and `driftpad status` if
+        relevant). Attach the relevant part of `logs/driftpad.log` from
+        DriftPad's data directory if you can. Redact pairing codes,
+        connection numbers you do not want public, file names/paths, and
+        anything from your clipboard.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recording
+      description: For UI problems, drag images in here. Redact anything private first.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I am on the latest stable or beta build, or I explained above why I cannot update.
+          required: true
+        - label: This is not a security vulnerability (those go through the private advisory route in SECURITY.md).
+          required: true

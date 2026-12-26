@@ -1,9 +1,29 @@
 ---
 title: Download & Install
-description: Installers for Windows and Linux, macOS status, and how to verify a download.
+description: One-line install commands, installers for Windows and Linux, macOS status, and how to verify a download.
 ---
 
-## Download
+## One-line install
+
+```bash
+# Linux
+curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh
+
+# Linux, beta channel
+curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh -s -- --beta
+```
+
+```powershell
+# Windows PowerShell
+irm https://jones-peter.github.io/DriftPad/install.ps1 | iex
+
+# Windows PowerShell, beta channel
+& ([scriptblock]::Create((irm https://jones-peter.github.io/DriftPad/install.ps1))) -Beta
+```
+
+The commands install the **stable** release by default. `--beta` / `-Beta` selects the **beta** prerelease instead; until the first beta prerelease is published, the beta flag falls back to the current continuous build. If you would rather not pipe a script into a shell, open the script URL in a browser and read it first, or use the installer files below — the Windows `.msi` / `.exe` installer remains available either way. Builds are unsigned (see below), whichever route you take.
+
+## Download the installer instead
 
 Installers are published on the [DriftPad release page on GitHub](https://github.com/Jones-peter/DriftPad/releases/tag/continuous), built by GitHub Actions.
 

@@ -10,7 +10,7 @@ PackageName: Driftpad
 PackageUrl: https://jones-peter.github.io/DriftPad/
 License: MIT OR Apache-2.0
 LicenseUrl: https://github.com/Jones-peter/DriftPad/blob/main/LICENSE-MIT
-ShortDescription: Open-source software KVM for sharing one mouse, keyboard, clipboard, and files over encrypted LAN QUIC.
+ShortDescription: Open-source app for sharing one mouse, keyboard, clipboard, and files over encrypted LAN QUIC.
 InstallerType: nullsoft
 Installers:
   - Architecture: x64

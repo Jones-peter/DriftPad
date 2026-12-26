@@ -15,6 +15,14 @@ fn default_pointer_gain_percent() -> u32 {
     driftpad_platform::DEFAULT_POINTER_GAIN_PERCENT
 }
 
+fn default_update_channel() -> String {
+    crate::update::UpdateChannel::Stable.as_str().to_owned()
+}
+
+fn default_connection_request_notifications() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +58,16 @@ pub struct AppSettings {
     /// Display label for the fixed panic hotkey (Ctrl+Alt+Shift+Esc,
     /// hardcoded in the session bridge; not user-rebindable).
     pub panic_hotkey: String,
+    /// Release channel for in-app update checks (`"stable"` default, or
+    /// `"beta"` for rolling prereleases; see `crate::update` and
+    /// docs/RELEASING.md). Unknown values are treated as stable.
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// Flash the taskbar / bounce the dock icon when a connection
+    /// request needs approval (default `true`). The approval prompt
+    /// itself always shows; this only controls the attention cue.
+    #[serde(default = "default_connection_request_notifications")]
+    pub connection_request_notifications: bool,
 }
 
 impl Default for AppSettings {
@@ -67,6 +85,8 @@ impl Default for AppSettings {
             lan_discovery_enabled: true,
             auto_reconnect: true,
             panic_hotkey: "Ctrl+Alt+Shift+Esc".to_owned(),
+            update_channel: default_update_channel(),
+            connection_request_notifications: default_connection_request_notifications(),
         }
     }
 }
@@ -419,6 +439,8 @@ mod tests {
         assert_eq!(s.listen_port, 24800);
         assert_eq!(s.clipboard_direction, "bidirectional");
         assert!(s.lan_discovery_enabled && s.auto_reconnect);
+        assert_eq!(s.update_channel, "stable");
+        assert!(s.connection_request_notifications);
     }
 
     #[test]
@@ -486,11 +508,15 @@ mod tests {
         settings.remove("file_transfer_direction");
         settings.remove("max_file_mb");
         settings.remove("blocked_extensions");
+        settings.remove("update_channel");
+        settings.remove("connection_request_notifications");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
         assert_eq!(loaded.settings.max_file_mb, 0);
         assert!(loaded.settings.blocked_extensions.is_empty());
+        assert_eq!(loaded.settings.update_channel, "stable");
+        assert!(loaded.settings.connection_request_notifications);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -515,6 +541,8 @@ mod pointer_gain_tests {
         }"#;
         let parsed: AppSettings = serde_json::from_str(old).expect("old config parses");
         assert_eq!(parsed.pointer_gain_percent, 175);
+        assert_eq!(parsed.update_channel, "stable");
+        assert!(parsed.connection_request_notifications);
         let custom = AppSettings {
             pointer_gain_percent: 250,
             ..AppSettings::default()

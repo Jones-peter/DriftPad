@@ -630,11 +630,119 @@ pub fn close_native_identify_overlay() {
     }
 }
 
-/// Downloads a Driftpad installer from the official GitHub Releases URL, verifies its SHA-256
-/// digest against `SHA256SUMS.txt` when available, and launches the installer.
+/// Finds the expected SHA-256 (lowercase hex) for `file_name` in
+/// `SHA256SUMS.txt` content (`<hash>  <name>` or `<hash> *<name>` lines).
+#[must_use]
+pub fn expected_sha256_from_sums(sums_text: &str, file_name: &str) -> Option<String> {
+    sums_text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        // Sums files may carry paths; compare on the file name only.
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if name.eq_ignore_ascii_case(file_name) && hash.len() == 64 {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+fn curl_download(url: &str, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let program = "curl.exe";
+    #[cfg(not(target_os = "windows"))]
+    let program = "curl";
+    let mut command = std::process::Command::new(program);
+    command.args([
+        "-fsSL",
+        "--retry",
+        "2",
+        "-H",
+        "User-Agent: driftpad-updater",
+        "-o",
+        &dest.to_string_lossy(),
+        url,
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "download failed for {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+fn sha256_of_file(path: &std::path::Path) -> std::io::Result<String> {
+    let path_str = path.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    let (program, args) = (
+        "powershell.exe",
+        vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLowerInvariant()",
+                path_str.replace('\'', "''")
+            ),
+        ],
+    );
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("shasum", vec!["-a".to_owned(), "256".to_owned(), path_str]);
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let (program, args) = ("sha256sum", vec![path_str]);
+    let mut command = std::process::Command::new(program);
+    command.args(&args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "could not compute SHA-256 of {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let hash = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if hash.len() == 64 {
+        Ok(hash)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected SHA-256 output for {}", path.display()),
+        ))
+    }
+}
+
+/// Downloads a Driftpad installer from the official GitHub Releases URL,
+/// verifies its SHA-256 digest against `SHA256SUMS.txt`, and launches it
+/// (Windows `.exe`/`.msi`, Linux `.AppImage`, macOS `.dmg` via `open`;
+/// a Linux `.deb` is downloaded and its path reported, since installing
+/// it needs sudo the app must not take silently).
+///
+/// Verification is mandatory whenever a sums URL is supplied: a missing
+/// entry, a failed sums download, or a hash mismatch all abort before
+/// launch. (Previously those cases silently skipped verification while
+/// still reporting "Verified".)
 ///
 /// # Errors
-/// Returns [`std::io::Error`] if the URL is not official, download fails, or SHA-256 verification fails.
+/// Returns [`std::io::Error`] if the URL is not official, the download
+/// fails, or SHA-256 verification fails.
 pub fn download_verified_update_and_launch(
     installer_url: &str,
     sha256sums_url: Option<&str>,
@@ -661,85 +769,94 @@ pub fn download_verified_update_and_launch(
     std::fs::create_dir_all(&update_dir)?;
     let installer_path = update_dir.join(file_name);
 
+    curl_download(installer_url, &installer_path)?;
+
+    let verified = match sha256sums_url {
+        Some(sums_url) => {
+            if !sums_url.starts_with(ALLOWED_PREFIX) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SHA256SUMS URL must point to official GitHub Releases",
+                ));
+            }
+            let sums_path = update_dir.join("SHA256SUMS.txt");
+            curl_download(sums_url, &sums_path)?;
+            let sums_text = std::fs::read_to_string(&sums_path)?;
+            let expected = expected_sha256_from_sums(&sums_text, file_name).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("SHA256SUMS.txt has no entry for {file_name}; refusing to launch"),
+                )
+            })?;
+            let actual = sha256_of_file(&installer_path)?;
+            if actual != expected {
+                let _ = std::fs::remove_file(&installer_path);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "SHA-256 verification failed for {file_name} (expected {expected}, got {actual})"
+                    ),
+                ));
+            }
+            true
+        }
+        None => false,
+    };
+    let verified_note = if verified {
+        "SHA-256 verified. "
+    } else {
+        "WARNING: no SHA256SUMS.txt was provided, so the download is unverified. "
+    };
+
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".deb") {
+        return Ok(format!(
+            "{verified_note}Downloaded {file_name} to {}. Install it with: sudo apt install {}",
+            installer_path.display(),
+            installer_path.display()
+        ));
+    }
+    if lower.ends_with(".appimage") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&installer_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::process::Command::new(&installer_path).spawn()?;
+        return Ok(format!(
+            "{verified_note}Launched {file_name}. If it does not start, FUSE (libfuse2) may be missing."
+        ));
+    }
+    if lower.ends_with(".dmg") {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&installer_path)
+                .spawn()?;
+            return Ok(format!(
+                "{verified_note}Opened {file_name}; drag Driftpad into Applications to finish updating."
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            open_url_in_browser(installer_url)?;
+            return Ok(format!(
+                "{verified_note}Opened download for {file_name} in your browser."
+            ));
+        }
+    }
+    // Windows NSIS/MSI (and anything else executable on Windows).
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let dl = std::process::Command::new("curl.exe")
-            .args([
-                "-fsSL",
-                "--retry",
-                "2",
-                "-o",
-                &installer_path.to_string_lossy(),
-                installer_url,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?;
-        if !dl.status.success() {
-            return Err(std::io::Error::other(format!(
-                "installer download failed: {}",
-                String::from_utf8_lossy(&dl.stderr).trim()
-            )));
-        }
-
-        if let Some(sums_url) = sha256sums_url
-            && sums_url.starts_with(ALLOWED_PREFIX)
-        {
-            let sums_path = update_dir.join("SHA256SUMS.txt");
-            let sums_dl = std::process::Command::new("curl.exe")
-                .args(["-fsSL", "-o", &sums_path.to_string_lossy(), sums_url])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if let Ok(out) = sums_dl
-                && out.status.success()
-                && let Ok(sums_text) = std::fs::read_to_string(&sums_path)
-            {
-                let expected = sums_text.lines().find_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    let hash = parts.next()?;
-                    let name = parts.next()?;
-                    if name.eq_ignore_ascii_case(file_name) {
-                        Some(hash.to_ascii_lowercase())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(expected_hash) = expected {
-                    let hash_cmd = format!(
-                        "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLowerInvariant()",
-                        installer_path.to_string_lossy().replace('\'', "''")
-                    );
-                    let h_out = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &hash_cmd])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()?;
-                    let actual_hash = String::from_utf8_lossy(&h_out.stdout).trim().to_owned();
-                    if actual_hash != expected_hash {
-                        let _ = std::fs::remove_file(&installer_path);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "SHA-256 verification failed for {file_name} (expected {expected_hash}, got {actual_hash})"
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-
         std::process::Command::new(&installer_path).spawn()?;
-        Ok(format!(
-            "Verified {file_name} (SHA-256) and launched installer."
-        ))
+        Ok(format!("{verified_note}Launched installer {file_name}."))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = sha256sums_url;
-        let _ = installer_path;
         open_url_in_browser(installer_url)?;
-        Ok(format!("Opened download for {file_name} in your browser."))
+        Ok(format!(
+            "{verified_note}Opened download for {file_name} in your browser."
+        ))
     }
 }
 
@@ -803,5 +920,32 @@ mod tests {
         fake.release_all().unwrap();
         assert!(fake.injected_held().is_empty());
         assert!(!probe_current_session().os.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::expected_sha256_from_sums;
+
+    #[test]
+    fn sums_lookup_handles_plain_star_and_path_entries() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  Driftpad_1.0.0_x64-setup.exe\n{} *Driftpad_1.0.0_amd64.AppImage\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            expected_sha256_from_sums(&sums, "Driftpad_1.0.0_x64-setup.exe"),
+            Some(hash)
+        );
+        assert_eq!(
+            expected_sha256_from_sums(&sums, "driftpad_1.0.0_amd64.appimage"),
+            Some("b".repeat(64))
+        );
+        assert_eq!(expected_sha256_from_sums(&sums, "missing.dmg"), None);
+        assert_eq!(
+            expected_sha256_from_sums("not-a-hash  x.exe", "x.exe"),
+            None
+        );
     }
 }

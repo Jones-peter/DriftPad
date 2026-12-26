@@ -216,7 +216,7 @@ fn build_client_config(
     Ok(client_cfg)
 }
 
-/// QUIC endpoint capable of both one-time SPAKE2 pairing and pinned mTLS KVM sessions.
+/// QUIC endpoint capable of both one-time SPAKE2 pairing and pinned mTLS input sessions.
 ///
 /// Cloning shares the underlying UDP endpoint, identity, trust store, and
 /// pairing gate, so a caller can attempt a pinned session and still fall

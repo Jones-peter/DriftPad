@@ -1,3 +1,4 @@
+import { openExternalUrl } from "../../daemonClient";
 import { t } from "../../i18n";
 
 interface StatusBarProps {
@@ -51,6 +52,15 @@ export function StatusBar({
         <span className="dp-status-item dp-mono">{panicHotkey}</span>
         <span className="dp-sep" aria-hidden="true" />
         <span className="dp-status-item dp-mono">v{version}</span>
+        <span className="dp-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="dp-status-credit"
+          title="https://jonespeter.in"
+          onClick={() => void openExternalUrl("https://jonespeter.in")}
+        >
+          {t("app.developedBy")}
+        </button>
       </div>
     </footer>
   );

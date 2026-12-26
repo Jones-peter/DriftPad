@@ -1,10 +1,11 @@
 ---
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/jetbrains-mono";
+import { DRIFTPAD_CHANNEL, DRIFTPAD_VERSION } from "../version";
 
 const title = "DriftPad — one mouse and keyboard, across the desk";
 const description =
-  "DriftPad is an open-source software KVM for two computers on one desk. One computer connects, the other approves every connection. Mouse, keyboard and clipboard cross over encrypted QUIC on your local network, and files are shared to a network shelf for download on demand. No account, no relay server.";
+  "DriftPad is an open-source app to share one mouse and keyboard between two computers on one desk. One computer connects, the other approves every connection. Mouse, keyboard and clipboard cross over encrypted QUIC on your local network, and files are shared to a network shelf for download on demand. No account, no relay server.";
 const rawBase = import.meta.env.BASE_URL || "/";
 const baseUrl = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 const releaseUrl = "https://github.com/Jones-peter/DriftPad/releases/tag/continuous";
@@ -938,6 +939,29 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
         color: var(--ink-2);
       }
 
+      .install-cmds {
+        margin-top: 1.8rem;
+        border: 1px solid var(--hair);
+        background: var(--sheet);
+        padding: 1.1rem 1.2rem;
+      }
+      .install-cmds h3 { margin: 0 0 0.4rem; font-size: 1.02rem; letter-spacing: -0.01em; }
+      .install-cmds p { margin: 0.4rem 0; color: var(--muted); font-size: 0.94rem; max-width: 72ch; }
+      .install-cmds pre {
+        margin: 0.7rem 0 0.2rem;
+        padding: 0.75rem 0.9rem;
+        background: #efeee9;
+        border: 1px solid var(--hair);
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        line-height: 1.7;
+      }
+      .install-cmds .cmd-label {
+        font-family: var(--font-mono); font-size: 0.7rem; letter-spacing: 0.07em;
+        text-transform: uppercase; color: var(--muted); margin-top: 0.9rem;
+      }
+
       .dl-note {
         margin: 1.8rem 0 0;
         color: var(--muted);
@@ -1034,7 +1058,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
       <!-- ============================ HERO ============================ -->
       <section class="hero wrap">
         <div class="hero-meta">
-          <span><b>Software KVM</b> — local network only</span>
+          <span><b>One mouse &amp; keyboard, two computers</b> — local network only</span>
           <span>Windows reference platform</span>
           <span>MIT or Apache-2.0</span>
           <span class="right">No account · No relay server</span>
@@ -1363,7 +1387,7 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                 <p>
                   Lock clipboard direction, transfer limits, blocked extensions and LAN discovery
                   with an offline <code>policy.json</code> or Windows GPO registry policy
-                  (<code>HKLM\SOFTWARE\Policies\DriftPad</code>). Device allow-lists restrict who
+                  (<code>HKLM\SOFTWARE\Policies\Driftpad</code>). Device allow-lists restrict who
                   may pair at all, and <code>driftpad audit-export</code> produces a
                   tamper-evident, BLAKE3-chained log of pairings, connections and file digests —
                   never keystrokes, clipboard text or file contents.
@@ -1554,8 +1578,9 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <p>
                     Anyone on the LAN can see that a DriftPad computer exists — that is what
                     discovery is for. Connecting is different: a person at the Get connected
-                    computer approves every connection, with a code shown on both screens,
-                    before a single keystroke moves. If that computer is already connected to
+                    computer approves every connection before a single keystroke moves — a new
+                    computer also shows a confirmation code to match on both screens, while a
+                    computer that has connected before is labelled as already paired. If that computer is already connected to
                     someone else, it is busy and refuses.
                   </p>
                   <p class="mono-note">
@@ -1663,8 +1688,11 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
                   <summary>Do I need an account?</summary>
                   <p>
                     No. There is no sign-up and no server in between. Each computer generates its
-                    own key locally; the only thing that ever leaves the machine is the encrypted
-                    link to the computer next to it.
+                  own key locally. On your local network it advertises its name, connection
+                  number and mode so the other computer can find it, and the session itself
+                  runs over the encrypted link to that computer. The only internet contact is
+                  one you start yourself: checking for or downloading an update from GitHub.
+                  See the <a href={`${baseUrl}docs/privacy/`}>Privacy Policy</a>.
                   </p>
                 </details>
                 <details>
@@ -1765,7 +1793,27 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
               </div>
             </div>
 
-            <p class="dl-note">
+            <div class="install-cmds">
+            <h3>Or install from a terminal</h3>
+            <p>
+              One-line installers fetch the <strong>stable</strong> release by default; the
+              beta flag selects the <strong>beta</strong> prerelease instead (until the first
+              beta prerelease is published, it falls back to the current continuous build). Prefer a file? The Windows <code>.msi</code> /
+              <code>.exe</code> installer above stays available — builds are unsigned either
+              way, so SmartScreen will warn. As with any install script, you can open the URL
+              in a browser and read it before running it.
+            </p>
+            <p class="cmd-label">Linux shell</p>
+            <pre>curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh
+# beta channel:
+curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh -s -- --beta</pre>
+            <p class="cmd-label">Windows PowerShell</p>
+            <pre>irm https://jones-peter.github.io/DriftPad/install.ps1 | iex
+# beta channel:
+&amp; ([scriptblock]::Create((irm https://jones-peter.github.io/DriftPad/install.ps1))) -Beta</pre>
+          </div>
+
+          <p class="dl-note">
               First run: open DriftPad on both computers. Choose <strong>Get connected</strong>
               on the computer to be controlled and <strong>Connect to systems</strong> on the other, approve
               the prompt, and arrange the desk.
@@ -1788,9 +1836,14 @@ const repoUrl = "https://github.com/Jones-peter/DriftPad";
           <p class="footer-small" style="margin: 0.7rem 0 0;">
             Developed by <a href="https://jonespeter.in">Jones Peter</a>
           </p>
+          <p class="footer-small" style="margin: 0.35rem 0 0;">
+            DriftPad v{DRIFTPAD_VERSION} · {DRIFTPAD_CHANNEL} channel
+          </p>
         </div>
         <nav class="footer-links" aria-label="Footer">
           <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
+          <a href={`${baseUrl}docs/privacy/`}>Privacy</a>
+          <a href={`${baseUrl}docs/terms/`}>Terms</a>
           <a href={repoUrl}>GitHub</a>
           <a href={`${repoUrl}/blob/main/LICENSE-MIT`}>License (MIT / Apache-2.0)</a>
         </nav>

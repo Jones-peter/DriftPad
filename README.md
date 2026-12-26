@@ -4,7 +4,7 @@
 
 > **Your computers, one desk.**
 
-Driftpad is an open-source software KVM. Share one mouse and keyboard across computers on your local network over encrypted QUIC (TLS 1.3, pinned peer keys), with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
+Driftpad is an open-source app for sharing one mouse and keyboard across computers on your local network over encrypted QUIC (TLS 1.3, pinned peer keys), with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
 
 **Platform status, honestly:** Windows is the reference platform. Linux X11 has a backend; Linux Wayland capture/injection is a stub that reports the portal permissions it would need (it does not work yet). macOS code exists but is untested on hardware and has no installer — build from source. Native cross-edge file drag is not implemented on any platform (use send-files / Drop Shelf). Builds are unsigned. See `ARCHITECTURE.md` for what actually runs where.
 

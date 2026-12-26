@@ -22,6 +22,7 @@ driftpad-platform.workspace = true
 driftpad-protocol.workspace = true
 driftpad-transfer.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tauri.workspace = true
 tokio.workspace = true
 
