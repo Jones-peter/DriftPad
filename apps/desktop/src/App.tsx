@@ -16,11 +16,14 @@ import {
   fetchDiscoveredLanPeers,
   fetchLivePeerMetrics,
   fetchPendingPairingRequest,
+  estimateSpeedBps,
   fetchUiSnapshot,
   isSessionRequest,
+  loadFileAccessByDefault,
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
+  polledJsonEqual,
   requestConnectionAttention,
   respondToPairingRequest,
   revokePeer,
@@ -208,7 +211,7 @@ function devTransfersSessionMock() {
 function devTransfersMock(): QueuedTransfer[] {
   if (!devPreviewFlag("transfersMock")) return [];
   return [
-    { id: "mock-1", name: "design-assets.zip", sizeBytes: 48_200_000, target: "Home PC", progress: 72, status: "queued" },
+    { id: "mock-1", name: "design-assets.zip", sizeBytes: 48_200_000, target: "Home PC", progress: 72, status: "queued", bytesDone: 34_704_000, speedBps: 8_400_000 },
     { id: "mock-2", name: "invoice-q4.pdf", sizeBytes: 312_000, target: "Home PC", progress: 100, status: "verified" },
   ];
 }
@@ -279,6 +282,15 @@ function MainApp() {
       : null,
   );
   const [pairingResponding, setPairingResponding] = useState(false);
+  // Approval popup "Can access my shared files" checkbox, keyed by
+  // request id so a new request never flashes (or submits) the
+  // previous request's choice; unset = the backend's per-request
+  // default (Settings default, or the peer's current permission on
+  // a session re-approval).
+  const [pairingFileAccessChoice, setPairingFileAccessChoice] = useState<{
+    requestId: number;
+    value: boolean;
+  } | null>(null);
   // Discover mode (Connect / Get connected), persisted locally; a live
   // session overrides it in HomePage. Dev ?mode= forces it for previews.
   const [discoverMode, setDiscoverMode] = useState<DiscoverMode>(() => {
@@ -308,6 +320,11 @@ function MainApp() {
   const lastDeskEditRef = useRef(0);
   const persistTimerRef = useRef<number | undefined>(undefined);
   const hydratedRef = useRef(false);
+  // Transfer-progress coalescing: the backend emits per chunk, but
+  // the UI shows an integer percent, so non-terminal updates are
+  // applied at most ~5x/s per transfer (terminal states always).
+  const transferProgressAtRef = useRef(new Map<string, number>());
+  const transferFailedToastedRef = useRef(new Set<string>());
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -362,7 +379,25 @@ function MainApp() {
         stampChanged && deskRecentlyEdited ? prevStamp : loadedStamp,
     };
     configRef.current = mergedConfig;
-    return { ...loaded, config: mergedConfig };
+    const merged = { ...loaded, config: mergedConfig };
+    // Health uptime/input counters tick on every poll; they are only
+    // shown as a doctor line in Settings, so they must not force a
+    // whole-app re-render every 1.5s while idle. Everything else
+    // (incl. health.paired_peers/quic_listening) still refreshes.
+    const stripVolatileHealth = (snap: UiSnapshotData) => ({
+      ...snap,
+      health: {
+        ...snap.health,
+        uptime_secs: 0,
+        input_motion_datagrams: 0,
+        input_key_events: 0,
+        input_button_events: 0,
+        input_control_messages: 0,
+      },
+    });
+    return polledJsonEqual(stripVolatileHealth(prev), stripVolatileHealth(merged))
+      ? prev
+      : merged;
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
@@ -397,35 +432,91 @@ function MainApp() {
       }
     });
 
+    // One tick at a time: a slow invoke must not stack overlapping
+    // polls whose replies can land out of order and resurrect stale
+    // state. While the window is hidden only the pairing poll runs
+    // (an approval request still has to flash the taskbar within its
+    // 30s window); radar/snapshot/metrics are invisible then and
+    // refresh on the first tick after the window returns.
+    let pollInFlight = false;
     const pollId = window.setInterval(() => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      const jobs: Promise<unknown>[] = [
+        fetchPendingPairingRequest().then((req) => {
+          // undefined = transient invoke failure: keep showing the modal.
+          if (active && req !== undefined && !devPreviewFlag("pairingMock")) {
+            setPendingPairing((prev) => (polledJsonEqual(prev, req) ? prev : req));
+          }
+        }),
+      ];
       // Refresh the snapshot too, so inbound pairings/connections show up on
       // the home radar (trusted-peer names, own status) without a manual action.
-      if (!devMock) {
-        void fetchUiSnapshot().then((loaded) => {
-          if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
-        });
-        void fetchDiscoveredLanPeers().then((nearby) => {
-          if (active) setDiscoveredPeers(nearby);
-        });
-        void fetchLivePeerMetrics().then((metrics) => {
-          if (active) setLiveMetrics(metrics);
-        });
+      if (!devMock && !document.hidden) {
+        jobs.push(
+          fetchUiSnapshot().then((loaded) => {
+            if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
+          }),
+          fetchDiscoveredLanPeers().then((nearby) => {
+            if (active) {
+              setDiscoveredPeers((prev) => (polledJsonEqual(prev, nearby) ? prev : nearby));
+            }
+          }),
+          fetchLivePeerMetrics().then((metrics) => {
+            if (!active) return;
+            // Diagnostic counters (motion coalescing, key capture,
+            // injection failures) change constantly during a session
+            // and are not displayed; only identity/connected/rtt and
+            // direction drive the UI, so they alone decide freshness.
+            const stripDiagnostics = (list: LivePeerMetric[]) =>
+              list.map((m) => ({
+                ...m,
+                motion_coalesced: 0,
+                enter_acked: true,
+                injection_failures: 0,
+                keys_captured_raw: 0,
+                keys_deduped: 0,
+                suppression_active: false,
+                cursor_clipped: false,
+                foreground_is_own_process: false,
+              }));
+            setLiveMetrics((prev) =>
+              polledJsonEqual(stripDiagnostics(prev), stripDiagnostics(metrics))
+                ? prev
+                : metrics,
+            );
+          }),
+        );
       }
-      void fetchPendingPairingRequest().then((req) => {
-        // undefined = transient invoke failure: keep showing the modal.
-        if (active && req !== undefined && !devPreviewFlag("pairingMock")) {
-          setPendingPairing(req);
-        }
+      void Promise.allSettled(jobs).finally(() => {
+        pollInFlight = false;
       });
     }, 1500);
 
     let unlistenTransfer: (() => void) | undefined;
     void subscribeTransferProgress((ev: TransferProgressEvent) => {
+      const terminal =
+        ev.status === "verified" || ev.status === "failed" || ev.status === "paused";
+      const appliedAt = Date.now();
+      if (!terminal && appliedAt - (transferProgressAtRef.current.get(ev.id) ?? 0) < 200) {
+        return;
+      }
+      transferProgressAtRef.current.set(ev.id, appliedAt);
+      if (transferProgressAtRef.current.size > 256) {
+        // Bound the bookkeeping on very long sessions.
+        for (const stale of [...transferProgressAtRef.current.keys()].slice(0, 128)) {
+          transferProgressAtRef.current.delete(stale);
+        }
+      }
       if (ev.status === "failed") {
-        pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+        if (!transferFailedToastedRef.current.has(ev.id)) {
+          transferFailedToastedRef.current.add(ev.id);
+          pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+        }
+      } else {
+        transferFailedToastedRef.current.delete(ev.id);
       }
       setTransfers((prev) => {
-        const pct = ev.total_bytes > 0 ? Math.round((ev.bytes_done * 100) / ev.total_bytes) : 100;
         const status: QueuedTransfer["status"] =
           ev.status === "verified"
             ? "verified"
@@ -434,7 +525,28 @@ function MainApp() {
               : ev.status === "paused"
                 ? "paused"
                 : "queued";
+        // Unknown total (0) while transferring is 0%, not 100%; clamp
+        // overshoot so progressbar aria values stay in range.
+        const pct =
+          status === "verified"
+            ? 100
+            : ev.total_bytes > 0
+              ? Math.min(100, Math.max(0, Math.round((ev.bytes_done * 100) / ev.total_bytes)))
+              : 0;
         const idx = prev.findIndex((tItem) => tItem.id === ev.id);
+        const before = idx >= 0 ? prev[idx] : undefined;
+        if (
+          before &&
+          before.progress === pct &&
+          before.status === status &&
+          before.bytesDone === ev.bytes_done &&
+          before.name === ev.file_name &&
+          before.target === ev.target &&
+          before.sizeBytes === ev.total_bytes
+        ) {
+          return prev;
+        }
+        const nowMs = Date.now();
         const updated: QueuedTransfer = {
           id: ev.id,
           name: ev.file_name,
@@ -442,16 +554,36 @@ function MainApp() {
           target: ev.target,
           progress: pct,
           status,
+          bytesDone: ev.bytes_done,
+          speedBps:
+            status === "queued"
+              ? estimateSpeedBps(
+                  before?.bytesDone !== undefined && before.updatedAtMs !== undefined
+                    ? {
+                        bytesDone: before.bytesDone,
+                        atMs: before.updatedAtMs,
+                        speedBps: before.speedBps,
+                      }
+                    : undefined,
+                  ev.bytes_done,
+                  nowMs,
+                )
+              : undefined,
+          updatedAtMs: nowMs,
         };
         if (idx >= 0) {
           const copy = [...prev];
           copy[idx] = updated;
           return copy;
         }
-        return [updated, ...prev];
+        // Bound session history; backend history covers the rest.
+        return [updated, ...prev].slice(0, 50);
       });
     }).then((fn) => {
-      unlistenTransfer = fn;
+      // Unmounted (or StrictMode-remounted) before listen() resolved:
+      // remove the listener immediately instead of leaking it.
+      if (!active) fn();
+      else unlistenTransfer = fn;
     });
 
     return () => {
@@ -485,7 +617,7 @@ function MainApp() {
     setPairingNowS(Math.floor(Date.now() / 1000));
     const id = window.setInterval(
       () => setPairingNowS(Math.floor(Date.now() / 1000)),
-      500,
+      1000,
     );
     return () => window.clearInterval(id);
   }, [pendingPairing]);
@@ -501,13 +633,42 @@ function MainApp() {
     }
   }, [pendingPairingId, notificationsEnabled]);
 
+  // The backend's per-request default wins: for a session
+  // re-approval it is the peer's current permission, so a peer the
+  // user previously unchecked stays unchecked. The Settings toggle
+  // is only the fallback for old backends that send no default.
+  const pairingFileAccess =
+    pendingPairing && pairingFileAccessChoice?.requestId === pendingPairing.id
+      ? pairingFileAccessChoice.value
+      : (pendingPairing?.file_access_default ??
+        loadFileAccessByDefault(snapshot.config.settings.default_file_access));
+  const setPairingFileAccess = (value: boolean) => {
+    if (pendingPairing) {
+      setPairingFileAccessChoice({ requestId: pendingPairing.id, value });
+    }
+  };
+  // Move focus into the approval dialog when it appears so keyboard
+  // users land on it instead of the page behind it.
+  const pairingDialogRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (pendingPairingId !== undefined && !isLoading) {
+      pairingDialogRef.current?.focus();
+    }
+  }, [pendingPairingId, isLoading]);
+
   const respondToPendingPairing = async (accept: boolean) => {
     if (!pendingPairing || pairingResponding) return;
     const request = pendingPairing;
     setPairingResponding(true);
     try {
-      const resolved = await respondToPairingRequest(request.id, accept);
-      setPendingPairing(null);
+      const resolved = await respondToPairingRequest(
+        request.id,
+        accept,
+        accept && pairingFileAccess,
+      );
+      // Only clear if this is still the request on screen; a newer
+      // request that arrived while responding must stay visible.
+      setPendingPairing((prev) => (prev?.id === request.id ? null : prev));
       if (!resolved) {
         // The 30s window closed (or it was already resolved) before the
         // click landed — never claim a pairing happened when it did not.
@@ -536,7 +697,7 @@ function MainApp() {
     return () => document.removeEventListener("keydown", onKeyDown);
     // respondToPendingPairing reads current state; rebind per request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPairing, pairingResponding]);
+  }, [pendingPairing, pairingResponding, pairingFileAccess]);
 
   /**
    * Applies a config edit locally and persists it via save_ui_config.
@@ -580,17 +741,31 @@ function MainApp() {
     persistConfigSoon(nextConfig);
   };
 
+  const session = useMemo(
+    () =>
+      deriveSessionRole({
+        configRole: snapshot.config.role,
+        peers: snapshot.peers,
+        metrics: liveMetrics,
+        discovered: discoveredPeers,
+      }),
+    [snapshot.config.role, snapshot.peers, liveMetrics, discoveredPeers],
+  );
+  const deviceCount = useMemo(
+    () =>
+      buildRadarPeers({
+        discovered: discoveredPeers,
+        trusted: snapshot.peers,
+        metrics: liveMetrics,
+      }).length,
+    [discoveredPeers, snapshot.peers, liveMetrics],
+  );
+
   if (isLoading) {
     return <SplashScreen />;
   }
 
   const liveConnectedCount = liveMetrics.filter((m) => m.connected).length;
-  const session = deriveSessionRole({
-    configRole: snapshot.config.role,
-    peers: snapshot.peers,
-    metrics: liveMetrics,
-    discovered: discoveredPeers,
-  });
   const peerNames = (peers: typeof session.controlling) =>
     peers
       .map((peer) => (peer.connected ? peer.name : `${peer.name} (reconnecting)`))
@@ -607,11 +782,6 @@ function MainApp() {
     ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
     : 0;
 
-  const deviceCount = buildRadarPeers({
-    discovered: discoveredPeers,
-    trusted: snapshot.peers,
-    metrics: liveMetrics,
-  }).length;
 
   return (
     <div className="dp-shell">
@@ -701,10 +871,13 @@ function MainApp() {
             role="alertdialog"
             aria-modal="true"
             aria-label="Connection request"
+            aria-describedby="dp-pairing-desc"
+            tabIndex={-1}
+            ref={pairingDialogRef}
           >
             <Mascot pose="approval" size={MASCOT_SIZE.modal} />
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
-            <p className="dp-modal-sub">
+            <p className="dp-modal-sub" id="dp-pairing-desc">
               {isSessionRequest(pendingPairing)
                 ? "This computer is already paired, but approval is required every time. It will control this computer's mouse and keyboard."
                 : "This is a new computer. It will control this computer's mouse and keyboard."}
@@ -739,6 +912,18 @@ function MainApp() {
                 </span>
               </div>
             )}
+            <label className="dp-modal-checkbox">
+              <input
+                type="checkbox"
+                checked={pairingFileAccess}
+                disabled={pairingResponding || session.controlling.length > 0}
+                onChange={(e) => setPairingFileAccess(e.target.checked)}
+              />
+              <span>
+                <strong>{t("approval.fileAccess")}</strong>
+                <small>{t("approval.fileAccessHint")}</small>
+              </span>
+            </label>
             <div className="dp-modal-actions">
               <ActionButton
                 disabled={pairingResponding}
@@ -851,18 +1036,18 @@ function MainApp() {
             onTogglePauseAll={async () => {
               const next = !transfersPaused;
               setTransfersPausedState(next);
-              await setTransfersPaused(next);
-              pushToast("info", next ? "Transfers paused" : "Transfers resumed");
+              try {
+                await setTransfersPaused(next);
+                pushToast("info", next ? "Transfers paused" : "Transfers resumed");
+              } catch (err) {
+                setTransfersPausedState(!next);
+                pushToast(
+                  "error",
+                  next ? "Could not pause transfers" : "Could not resume transfers",
+                  err instanceof Error ? err.message : "The action did not complete.",
+                );
+              }
             }}
-            onToggleTransferPause={(id) =>
-              setTransfers((prev) =>
-                prev.map((item) =>
-                  item.id === id
-                    ? { ...item, status: item.status === "paused" ? "queued" : "paused" }
-                    : item,
-                ),
-              )
-            }
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />

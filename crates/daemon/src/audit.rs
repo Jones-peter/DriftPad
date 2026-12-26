@@ -4,8 +4,8 @@
 //! sanitized file name, byte size, and BLAKE3 digest) — NEVER keystrokes, clipboard contents,
 //! or file contents.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,8 +144,11 @@ impl AuditLogger {
             .lock()
             .map_err(|_| io::Error::other("audit logger mutex poisoned"))?;
 
-        let existing = self.read_all_unlocked()?;
-        let (sequence, prev_blake3_hex) = match existing.last() {
+        // Only the tail record is needed to extend the chain.
+        // Reading/parsing the whole log here made every append
+        // O(log size) in time and memory (O(n^2) over the log's
+        // life, and the log is append-only with no rotation).
+        let (sequence, prev_blake3_hex) = match self.last_record_unlocked()? {
             Some(last) => (
                 last.sequence.saturating_add(1),
                 last.record_blake3_hex.clone(),
@@ -194,12 +197,16 @@ impl AuditLogger {
     }
 
     fn read_all_unlocked(&self) -> io::Result<Vec<AuditRecord>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&self.path)?;
+        // Stream line by line: the previous read_to_string held the
+        // whole log plus the parsed Vec in memory at once.
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let mut out = Vec::new();
-        for line in raw.lines() {
+        for line in BufReader::new(file).lines() {
+            let line = line?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -209,6 +216,43 @@ impl AuditLogger {
             out.push(rec);
         }
         Ok(out)
+    }
+
+    /// Last record in the log, read from the file tail (expanding
+    /// the window only if the final line is longer than it), so
+    /// appending stays O(record) however large the log grows.
+    fn last_record_unlocked(&self) -> io::Result<Option<AuditRecord>> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut window = len.min(64 * 1024);
+        loop {
+            let start = len - window;
+            file.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::with_capacity(window as usize);
+            Read::by_ref(&mut file).take(window).read_to_end(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf);
+            // The final non-empty line is complete iff the window
+            // reaches the file start or a newline precedes it.
+            let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+            if let Some(last) = lines.next_back()
+                && (start == 0 || text[..text.len() - last.len()].contains('\n'))
+            {
+                let rec: AuditRecord = serde_json::from_str(last.trim())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(Some(rec));
+            }
+            if start == 0 {
+                return Ok(None);
+            }
+            window = len.min(window.saturating_mul(4));
+        }
     }
 
     /// Verifies the sequence monotonicity and BLAKE3 tamper-evidence hash chain of `records`.
@@ -288,6 +332,24 @@ mod tests {
         records[0].timestamp_unix_s = records[0].timestamp_unix_s.saturating_add(1);
         assert!(!AuditLogger::verify_chain(&records));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_extends_chain_from_tail() {
+        let dir = std::env::temp_dir().join(format!("dp-audit-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logger = AuditLogger::new(dir.clone());
+        // Enough records that the log exceeds the tail window.
+        for ttl in 0..400u64 {
+            let rec = logger
+                .append(AuditEventKind::PairingWindowOpened { ttl_secs: ttl })
+                .unwrap();
+            assert_eq!(rec.sequence, ttl + 1);
+        }
+        let records = logger.read_all().unwrap();
+        assert_eq!(records.len(), 400);
+        assert!(AuditLogger::verify_chain(&records));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

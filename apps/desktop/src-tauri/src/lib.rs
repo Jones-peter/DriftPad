@@ -48,6 +48,9 @@ impl DesktopBridgeState {
         // only (broadcast for discovery, never a secret). Unknown peers pair
         // only after the user accepts a prompt on this machine.
         embedded_state.pairing_gate().set_consent_enabled(true);
+        embedded_state
+            .pairing_gate()
+            .set_file_access_default(embedded_state.effective_settings().default_file_access);
         let hub = ServerHub::new();
         // Mirror hub session lifecycle into the gate's session
         // slots so inbound attempts busy-reject while this machine
@@ -267,6 +270,12 @@ async fn save_ui_config(
     // there; covers an external daemon serving the save), then
     // compare stamps to tell a real local edit from a settings-only
     // or stale save, which must not broadcast.
+    // Settings toggle: default for the approval popup's file-access
+    // checkbox on new connections.
+    bridge
+        .embedded_state
+        .pairing_gate()
+        .set_file_access_default(config.settings.default_file_access);
     let stamp_before = bridge.embedded_state.desk_layout_stamp();
     let submitted_stamp = config.desk_layout_stamp.clone();
     let submitted_desk = config.desk_monitors.clone();
@@ -601,23 +610,42 @@ async fn pair_with_peer(
 fn get_pending_pairing_request(
     bridge: State<'_, DesktopBridgeState>,
 ) -> Option<PendingPairingRequest> {
+    // Keep the checkbox default in step with the Settings toggle.
+    bridge
+        .embedded_state
+        .pairing_gate()
+        .set_file_access_default(
+            bridge
+                .embedded_state
+                .effective_settings()
+                .default_file_access,
+        );
     bridge.embedded_state.pairing_gate().pending_request()
 }
 
 /// Accepts or rejects the pending approval request `request_id`
 /// (pairing or direct session; see `PendingPairingRequest.kind`).
-/// Accepting pins the peer's certificate and grants the one session
-/// that follows; the next connection prompts again.
+/// `file_access` is the popup's "Can access my shared files" checkbox
+/// (omitted = the request's `file_access_default`); on accept it is
+/// persisted as that peer's file access permission. Accepting pins
+/// the peer's certificate and grants the one session that follows;
+/// the next connection prompts again.
 #[tauri::command]
 fn respond_to_pairing_request(
     bridge: State<'_, DesktopBridgeState>,
     request_id: u64,
     accept: bool,
+    file_access: Option<bool>,
 ) -> bool {
+    // The decision (including the checkbox) is applied by the
+    // pairing/transport flow only once the session is actually
+    // reserved/claimed, and the listener persists the trust store
+    // there; applying it here would change the stored permission
+    // even for a connection that then busy-rejects.
     bridge
         .embedded_state
         .pairing_gate()
-        .resolve_consent(request_id, accept)
+        .resolve_consent_with_file_access(request_id, accept, file_access)
 }
 
 #[tauri::command]
@@ -645,6 +673,10 @@ fn send_files_to_peer(
 async fn get_share_state(
     bridge: State<'_, DesktopBridgeState>,
 ) -> Result<share_bridge::ShareStatePayload, String> {
+    bridge
+        .hub
+        .shares()
+        .set_trust_store(bridge.embedded_state.trust_store().clone());
     Ok(bridge.hub.shares().snapshot().await)
 }
 
@@ -690,19 +722,129 @@ async fn unshare_item(
     Ok(bridge.hub.shares().unshare(&item_id, &app).await)
 }
 
-/// Downloads a shared item from its owner system into Downloads/Driftpad.
+/// Downloads a shared item from its owner system into
+/// Downloads/Driftpad. `rel_path` omitted = whole item (original
+/// behaviour); `rel_path: ""` = whole shared folder as one `.zip`;
+/// `rel_path: "a/b"` = that file, or that sub-folder as `b.zip`.
 #[tauri::command]
 async fn download_shared_item(
     app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
     owner_peer_id_hex: String,
     item_id: String,
+    rel_path: Option<String>,
 ) -> Result<String, String> {
     bridge
         .hub
         .shares()
-        .download(&owner_peer_id_hex, &item_id, &app, &bridge.embedded_state)
+        .download(
+            &owner_peer_id_hex,
+            &item_id,
+            rel_path.as_deref(),
+            &app,
+            &bridge.embedded_state,
+        )
         .await
+}
+
+/// Lists one directory level inside a shared folder (`rel_path: ""`
+/// is the folder root, `"a/b"` a sub-folder). Returns
+/// `{ entries: [{ name, is_dir, size_bytes }], truncated }`; entries
+/// are capped at 500 with `truncated: true` for larger folders.
+#[tauri::command]
+async fn browse_shared_item(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: String,
+) -> Result<share_bridge::BrowseResultPayload, String> {
+    bridge
+        .hub
+        .shares()
+        .browse(
+            &owner_peer_id_hex,
+            &item_id,
+            &rel_path,
+            &app,
+            &bridge.embedded_state,
+        )
+        .await
+}
+
+/// Bounded preview of one shared file without downloading it.
+/// Returns `{ kind: "text"|"image", mime, file_name, size_bytes,
+/// truncated, text?, data_base64? }`: text is capped at 32 KiB,
+/// images at 128 KiB of original bytes (larger images must be
+/// downloaded). `rel_path: ""` previews a shared file itself;
+/// `"a/b.txt"` a file inside a shared folder.
+#[tauri::command]
+async fn preview_shared_item(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: String,
+) -> Result<driftpad_transfer::SharePreview, String> {
+    bridge
+        .hub
+        .shares()
+        .preview(
+            &owner_peer_id_hex,
+            &item_id,
+            &rel_path,
+            &app,
+            &bridge.embedded_state,
+        )
+        .await
+}
+
+/// Downloads a shared item (or sub-path) and puts the saved
+/// file/folder on the OS clipboard as a file list for pasting in
+/// Explorer/Finder/a file manager. `rel_path` as in
+/// `download_shared_item`.
+#[tauri::command]
+async fn copy_shared_item_to_clipboard(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: Option<String>,
+) -> Result<String, String> {
+    bridge
+        .hub
+        .shares()
+        .copy_to_clipboard(
+            &owner_peer_id_hex,
+            &item_id,
+            rel_path.as_deref(),
+            &app,
+            &bridge.embedded_state,
+        )
+        .await
+}
+
+/// Toggles one system's access to one of my shared items. The first
+/// toggle materializes the allowed set from currently connected
+/// systems; systems connecting later start disallowed for that item
+/// until toggled on. Re-announces immediately.
+#[tauri::command]
+async fn set_share_access(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    item_id: String,
+    peer_id_hex: String,
+    allowed: bool,
+) -> Result<bool, String> {
+    bridge
+        .hub
+        .shares()
+        .set_trust_store(bridge.embedded_state.trust_store().clone());
+    Ok(bridge
+        .hub
+        .shares()
+        .set_share_access(&item_id, &peer_id_hex, allowed, &app)
+        .await)
 }
 
 #[tauri::command]
@@ -1020,13 +1162,14 @@ pub fn run() -> Result<(), tauri::Error> {
                             // session ending, whichever direction it
                             // was and however it ended. `busy` is kept
                             // in step for the beacon payload/old peers.
-                            let in_session = busy_hub.active_session_peer().is_some();
+                            let in_session = busy_hub.has_active_session();
                             busy_handle
                                 .store(in_session, std::sync::atomic::Ordering::Release);
                             broadcast_paused_handle
                                 .store(in_session, std::sync::atomic::Ordering::Release);
                             if let Ok(src) = src_map.read()
                                 && let Ok(mut dst) = dst_map.write()
+                                && *dst != *src
                             {
                                 dst.clone_from(&src);
                             }
@@ -1087,6 +1230,9 @@ pub fn run() -> Result<(), tauri::Error> {
                                         "approved peer {peer_hex} connected inbound; role=client"
                                     ),
                                 );
+                                // Persist any file-access change from
+                                // the approval checkbox.
+                                let _ = trust.save_to_dir(&data_dir);
                                 listener_state.set_role_client();
                                 let _ = listener_state.audit_logger().append(
                                     AuditEventKind::PeerConnected {
@@ -1192,6 +1338,10 @@ pub fn run() -> Result<(), tauri::Error> {
             share_paths,
             unshare_item,
             download_shared_item,
+            browse_shared_item,
+            preview_shared_item,
+            copy_shared_item_to_clipboard,
+            set_share_access,
             pick_folder_for_share,
             pick_files_for_transfer,
             open_downloads_folder,

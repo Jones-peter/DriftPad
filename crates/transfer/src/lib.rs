@@ -21,11 +21,16 @@ pub use sanitize::{
     MAX_RELATIVE_PATH_BYTES, MAX_RELATIVE_PATH_DEPTH, sanitize_file_name, sanitize_relative_path,
 };
 pub use share::{
-    CachedPeerShares, MAX_SHARE_FILES, MAX_SHARE_FRAME_BYTES, MAX_SHARE_NAME_BYTES,
-    MAX_SHARE_TOTAL_BYTES, MAX_SHARED_ITEMS, RemoteShareCache, SHARE_PROTOCOL_VERSION, ShareList,
-    ShareMessage, ShareRegistry, SharedItemInfo, authorize_download, read_share_message,
-    receive_shared_item, serve_shared_item, validate_download_offer, validate_share_list,
-    validate_shared_item, write_share_message,
+    BrowseEntry, CachedPeerShares, MAX_BROWSE_ENTRIES, MAX_PREVIEW_IMAGE_BYTES,
+    MAX_PREVIEW_TEXT_BYTES, MAX_REMOTE_SHARE_OWNERS, MAX_SHARE_ALLOWED_PEERS, MAX_SHARE_DIRS,
+    MAX_SHARE_FILES, MAX_SHARE_FRAME_BYTES, MAX_SHARE_NAME_BYTES, MAX_SHARE_TOTAL_BYTES,
+    MAX_SHARED_ITEMS, RemoteShareCache, SHARE_PROTOCOL_VERSION, ShareList, ShareMessage,
+    SharePreview, ShareRegistry, SharedItemInfo, authorize_browse, authorize_download,
+    authorize_preview, browse_shared_item, preview_shared_item, read_share_message,
+    receive_shared_item, resolve_shared_subpath, scan_shared_path, serve_shared_download,
+    serve_shared_item, validate_browse_entries, validate_download_offer, validate_share_list,
+    validate_share_preview, validate_share_rel_path, validate_shared_item,
+    validate_subpath_download_item, write_share_message,
 };
 
 /// Direction policy for clipboard or file transfers between paired devices.

@@ -30,9 +30,11 @@ import {
   exportAuditLogJson,
   exportRedactedDiagnostics,
   fetchAutostartEnabled,
+  loadFileAccessByDefault,
   openExternalUrl,
   parseUpdateChannel,
   setAutostartEnabled,
+  storeFileAccessByDefault,
   type DaemonPersistentConfig,
   type UiSnapshotData,
   type UpdateCheckResult,
@@ -117,6 +119,12 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     category: "clipboard",
     title: "File transfer direction",
     description: "Control whether file and folder transfers are bidirectional, one-way, or disabled.",
+  },
+  {
+    id: "default_file_access",
+    category: "clipboard",
+    title: t("settings.fileAccessByDefault"),
+    description: t("settings.fileAccessByDefaultHint"),
   },
   {
     id: "max_file_mb",
@@ -403,6 +411,23 @@ export function SettingsPage({
                 settings: { ...cfg.settings, connection_request_notifications: next },
               }))
             }
+          />
+        );
+      case "default_file_access":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={loadFileAccessByDefault(s.default_file_access)}
+            onChange={(next) => {
+              // Mirror locally too: old backends drop the unknown
+              // settings field on save/snapshot (see daemonClient).
+              storeFileAccessByDefault(next);
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, default_file_access: next },
+              }));
+            }}
           />
         );
       case "max_file_mb":

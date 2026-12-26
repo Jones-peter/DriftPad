@@ -159,7 +159,12 @@ pub struct LatencySummary {
 
 fn build_transport_config() -> Result<Arc<TransportConfig>, NetError> {
     let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    // App heartbeat already proves liveness every 250 ms while a
+    // session is up; QUIC keep-alive only needs to cover phases
+    // without it (pairing/handshake) and a stalled app loop, well
+    // inside the 10 s idle timeout below. 500 ms here just added
+    // redundant PING wakeups on both machines.
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
     let idle = IdleTimeout::try_from(Duration::from_secs(10))
         .map_err(|e| NetError::Quic(format!("invalid idle timeout: {e}")))?;
     transport.max_idle_timeout(Some(idle));
@@ -472,6 +477,7 @@ impl QuicEndpoint {
                 Err(NetError::SessionBusy)
             };
         }
+        let mut approved_file_access: Option<bool> = None;
         if pairing_gate.consent_enabled() {
             if pairing_gate.session_prompt_cooldown_active(&fp_hex) {
                 return Err(NetError::PairingFailed(
@@ -486,11 +492,14 @@ impl QuicEndpoint {
             if pairing_gate.session_busy_for_inbound(&fp_hex) {
                 return Err(NetError::SessionBusy);
             }
-            let peer_name = trust_store
+            let (peer_name, current_file_access) = trust_store
                 .list_peers()
                 .into_iter()
                 .find(|peer| peer.fingerprint == *peer_fp)
-                .map_or_else(|| "Paired computer".to_owned(), |peer| peer.display_name);
+                .map_or_else(
+                    || ("Paired computer".to_owned(), true),
+                    |peer| (peer.display_name, peer.file_access),
+                );
             let confirmation_code = export_tls_binding(conn).map_or_else(
                 |_| "------".to_owned(),
                 |binding| {
@@ -504,12 +513,19 @@ impl QuicEndpoint {
                     conn.remote_address().to_string(),
                     confirmation_code,
                     "session",
+                    // Checkbox starts at the peer's current permission.
+                    Some(current_file_access),
                 )
                 .map_err(|_| NetError::SessionBusy)?;
             let decision = tokio::time::timeout(pairing_gate.consent_timeout(), decision_rx).await;
             match decision {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
+                Ok(Ok(decision)) if decision.accept => {
+                    // Applied only after the session claim below
+                    // succeeds, so a busy-rejected attempt cannot
+                    // change the peer's stored permission.
+                    approved_file_access = Some(decision.file_access);
+                }
+                Ok(Ok(_)) => {
                     pairing_gate.record_session_prompt_declined(&fp_hex);
                     return Err(NetError::PairingFailed("connection declined by host user"));
                 }
@@ -523,6 +539,11 @@ impl QuicEndpoint {
             }
         }
         if pairing_gate.claim_inbound_session(&fp_hex) {
+            if let Some(file_access) = approved_file_access {
+                // Persist the approval checkbox for this connection
+                // (the desktop shell saves the trust store).
+                trust_store.set_file_access_by_fingerprint_hex(&fp_hex, file_access);
+            }
             Ok(())
         } else {
             Err(NetError::SessionBusy)

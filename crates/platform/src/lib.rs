@@ -199,6 +199,14 @@ pub trait InputCaptureBackend {
         Ok(())
     }
 
+    /// Requests (or releases) high-resolution OS timers for the
+    /// session's millisecond motion sleeps. On Windows this is
+    /// `timeBeginPeriod(1)`, which measurably raises idle power
+    /// draw, so it must be held only while a peer session is live
+    /// — never for the whole capture lifetime (capture is warmed
+    /// at app start, long before any session). Default: nothing.
+    fn set_high_resolution_timers(&mut self, _active: bool) {}
+
     /// Polls the next queued [`RawInputEvent`] without blocking.
     ///
     /// # Errors
@@ -263,6 +271,13 @@ pub trait InputInjectionBackend {
     /// # Errors
     /// Returns [`PlatformError`] if the OS rejects synthetic input release.
     fn release_all(&mut self) -> Result<(), PlatformError>;
+
+    /// Requests (or releases) high-resolution OS timers for the
+    /// receiver's millisecond smoothing tick. On Windows this is
+    /// `timeBeginPeriod(1)` and its idle power cost, so it is held
+    /// only while this machine is the active remote, not for the
+    /// whole connected-but-local session. Default: nothing.
+    fn set_high_resolution_timers(&mut self, _active: bool) {}
 }
 
 /// Creates the native OS monitor backend for the current target platform.
@@ -659,6 +674,11 @@ fn curl_download(url: &str, dest: &std::path::Path) -> std::io::Result<()> {
     let mut command = std::process::Command::new(program);
     command.args([
         "-fsSL",
+        // Bound disk use: installers are tens of MiB; a compromised
+        // or misdirected download must not fill the temp volume.
+        // (Also caps SHA256SUMS.txt, which is a few KiB.)
+        "--max-filesize",
+        "536870912",
         "--retry",
         "2",
         "-H",

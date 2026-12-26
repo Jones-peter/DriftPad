@@ -58,6 +58,16 @@ pub struct TrustedPeer {
     /// Last known reachable LAN `ip:port` for instant reconnection on launch.
     #[serde(default)]
     pub last_lan_address: Option<String>,
+    /// Per-connection file access permission, chosen in the approval
+    /// popup ("Can access my shared files"). `false` = control only:
+    /// this peer gets no share list, browse, or download access to
+    /// this system's shared files. Existing peers default to `true`.
+    #[serde(default = "default_file_access")]
+    pub file_access: bool,
+}
+
+fn default_file_access() -> bool {
+    true
 }
 
 impl TrustedPeer {
@@ -74,6 +84,7 @@ impl TrustedPeer {
             paired_at_unix_s,
             revoked: false,
             last_lan_address: None,
+            file_access: true,
         }
     }
 
@@ -249,6 +260,53 @@ impl TrustStore {
         })
     }
 
+    /// Whether `peer_id_hex` is a paired, non-revoked peer with file
+    /// access permission. Unknown/revoked peers have no file access.
+    #[must_use]
+    pub fn file_access(&self, peer_id_hex: &str) -> bool {
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
+        self.inner
+            .read()
+            .map(|guard| {
+                // Fail closed if duplicate peer-id entries ever
+                // disagree (same 128-bit id, different fingerprint):
+                // every matching entry must allow access.
+                let mut found = false;
+                let mut allowed = true;
+                for peer in guard.values().filter(|p| p.peer_id_hex == peer_id_hex) {
+                    found = true;
+                    allowed &= !peer.revoked && peer.file_access;
+                }
+                found && allowed
+            })
+            .unwrap_or(false)
+    }
+
+    /// Sets the file access permission for a paired peer. Returns
+    /// `false` when the peer is unknown. Caller persists with
+    /// [`TrustStore::save_to_dir`].
+    pub fn set_file_access(&self, peer_id_hex: &str, allowed: bool) -> bool {
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
+        };
+        let mut found = false;
+        for peer in guard.values_mut() {
+            if peer.peer_id_hex == peer_id_hex {
+                peer.file_access = allowed;
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// [`TrustStore::set_file_access`] addressed by full fingerprint
+    /// hex (the form approval requests carry).
+    pub fn set_file_access_by_fingerprint_hex(&self, fingerprint_hex: &str, allowed: bool) -> bool {
+        let peer_id_hex: String = fingerprint_hex.chars().take(32).collect();
+        self.set_file_access(&peer_id_hex, allowed)
+    }
+
     /// Returns a snapshot of all known peers (active and revoked).
     #[must_use]
     pub fn list_peers(&self) -> Vec<TrustedPeer> {
@@ -292,6 +350,21 @@ pub struct PendingPairingRequest {
     /// differs ("wants to pair" vs "wants to connect").
     #[serde(default = "default_consent_kind")]
     pub kind: String,
+    /// Initial state for the approval popup's "Can access my shared
+    /// files" checkbox: the settings default for a new connection, or
+    /// the peer's current permission for a session re-approval.
+    #[serde(default = "default_file_access")]
+    pub file_access_default: bool,
+}
+
+/// Host user's decision on a consent request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentDecision {
+    /// Whether the connection is approved at all.
+    pub accept: bool,
+    /// "Can access my shared files" checkbox state (only meaningful
+    /// when `accept` is true; persisted as the peer's file access).
+    pub file_access: bool,
 }
 
 fn default_consent_kind() -> String {
@@ -301,7 +374,7 @@ fn default_consent_kind() -> String {
 struct PendingConsent {
     request: PendingPairingRequest,
     expires_at: Instant,
-    responder: tokio::sync::oneshot::Sender<bool>,
+    responder: tokio::sync::oneshot::Sender<ConsentDecision>,
 }
 
 impl core::fmt::Debug for PendingConsent {
@@ -350,6 +423,9 @@ struct PairingGateInner {
     /// host app (the desktop listener); other endpoints stay closed.
     consent_enabled: bool,
     consent_timeout: Duration,
+    /// Settings default for the approval popup's file-access
+    /// checkbox on new connections (synced by the desktop shell).
+    file_access_default: bool,
     pending: Option<PendingConsent>,
     next_request_id: u64,
     rate_limiter: crate::rate_limit::PairingRateLimiter,
@@ -386,6 +462,7 @@ impl Default for PairingGate {
             inner: Arc::new(Mutex::new(PairingGateInner {
                 one_time: None,
                 consent_enabled: false,
+                file_access_default: true,
                 consent_timeout: Duration::from_secs(
                     driftpad_protocol::PAIRING_CONSENT_TIMEOUT_SECS,
                 ),
@@ -434,6 +511,23 @@ impl PairingGate {
         if let Ok(mut guard) = self.inner.lock() {
             guard.consent_timeout = timeout;
         }
+    }
+
+    /// Sets the settings default for the file-access checkbox shown
+    /// on new-connection approval prompts.
+    pub fn set_file_access_default(&self, allowed: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.file_access_default = allowed;
+        }
+    }
+
+    /// Current file-access checkbox default for new connections.
+    #[must_use]
+    pub fn file_access_default(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.file_access_default)
+            .unwrap_or(true)
     }
 
     /// Current consent prompt timeout.
@@ -491,6 +585,9 @@ impl PairingGate {
     /// # Errors
     /// Returns [`NetError::PairingClosed`] if consent is disabled or another
     /// request is already pending.
+    /// `file_access_default` is the approval checkbox's initial state:
+    /// pass `None` for the gate's settings default (new connection),
+    /// or the peer's current permission (session re-approval).
     pub fn begin_consent_request(
         &self,
         peer_name: String,
@@ -498,7 +595,8 @@ impl PairingGate {
         remote_address: String,
         confirmation_code: String,
         kind: &str,
-    ) -> Result<(u64, tokio::sync::oneshot::Receiver<bool>), NetError> {
+        file_access_default: Option<bool>,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<ConsentDecision>), NetError> {
         let Ok(mut guard) = self.inner.lock() else {
             return Err(NetError::PairingClosed);
         };
@@ -531,6 +629,7 @@ impl PairingGate {
                 confirmation_code,
                 expires_at_unix_s,
                 kind: kind.to_owned(),
+                file_access_default: file_access_default.unwrap_or(guard.file_access_default),
             },
             expires_at: Instant::now() + timeout,
             responder: tx,
@@ -552,9 +651,22 @@ impl PairingGate {
         guard.pending.as_ref().map(|p| p.request.clone())
     }
 
-    /// Resolves the pending request `id` with the host user's decision.
-    /// Returns `false` if there is no such (unexpired) pending request.
+    /// Resolves the pending request `id` with the host user's decision,
+    /// keeping the file-access checkbox at its default. Returns
+    /// `false` if there is no such (unexpired) pending request.
     pub fn resolve_consent(&self, id: u64, accept: bool) -> bool {
+        self.resolve_consent_with_file_access(id, accept, None)
+    }
+
+    /// [`PairingGate::resolve_consent`] with the approval popup's
+    /// "Can access my shared files" checkbox state (`None` keeps the
+    /// request's default).
+    pub fn resolve_consent_with_file_access(
+        &self,
+        id: u64,
+        accept: bool,
+        file_access: Option<bool>,
+    ) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
@@ -566,7 +678,11 @@ impl PairingGate {
             return false;
         }
         if let Some(pending) = guard.pending.take() {
-            let _ = pending.responder.send(accept);
+            let decision = ConsentDecision {
+                accept,
+                file_access: file_access.unwrap_or(pending.request.file_access_default),
+            };
+            let _ = pending.responder.send(decision);
         }
         true
     }
@@ -1136,6 +1252,7 @@ mod pairing_gate_tests {
                 "1.2.3.4:1".into(),
                 "123456".into(),
                 "pairing",
+                None,
             )
             .is_err()
         );
@@ -1147,6 +1264,7 @@ mod pairing_gate_tests {
                 "1.2.3.4:1".into(),
                 "123456".into(),
                 "pairing",
+                None,
             )
             .unwrap();
         // Only one pending prompt at a time.
@@ -1157,6 +1275,7 @@ mod pairing_gate_tests {
                 "1.2.3.5:1".into(),
                 "654321".into(),
                 "pairing",
+                None,
             )
             .is_err()
         );
@@ -1167,7 +1286,13 @@ mod pairing_gate_tests {
         // Wrong id does not resolve; correct id delivers the decision.
         assert!(!gate.resolve_consent(id + 99, true));
         assert!(gate.resolve_consent(id, true));
-        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ConsentDecision {
+                accept: true,
+                file_access: true
+            })
+        );
         assert!(gate.pending_request().is_none());
     }
 
@@ -1183,6 +1308,7 @@ mod pairing_gate_tests {
                 "1.2.3.4:1".into(),
                 "123456".into(),
                 "pairing",
+                None,
             )
             .unwrap();
         std::thread::sleep(Duration::from_millis(10));
@@ -1193,6 +1319,85 @@ mod pairing_gate_tests {
         assert!(
             !gate.resolve_consent(id, true),
             "expired prompt cannot be accepted"
+        );
+    }
+
+    #[test]
+    fn file_access_permission_defaults_persists_and_gates() {
+        // Existing trusted_peers.json without the field defaults to allowed.
+        let store = TrustStore::new();
+        let fp = CertFingerprint([7u8; 32]);
+        let mut peer = TrustedPeer::new(fp, "Laptop".to_owned());
+        assert!(peer.file_access);
+        let json = serde_json::to_string(&vec![peer.clone()]).unwrap();
+        let stripped = json.replace(",\"file_access\":true", "");
+        let loaded: Vec<TrustedPeer> = serde_json::from_str(&stripped).unwrap();
+        assert!(loaded[0].file_access, "old peers keep file access");
+
+        store.pin_peer(peer.clone());
+        assert!(store.file_access(&peer.peer_id_hex));
+        assert!(store.set_file_access(&peer.peer_id_hex, false));
+        assert!(!store.file_access(&peer.peer_id_hex));
+        assert!(!store.set_file_access(&"0".repeat(32), true));
+        assert!(!store.file_access(&"0".repeat(32)), "unknown = no access");
+        // Round-trips through disk.
+        let dir = std::env::temp_dir().join(format!("driftpad-trust-fa-{}", std::process::id()));
+        store.save_to_dir(&dir).unwrap();
+        let reloaded = TrustStore::load_from_dir(&dir).unwrap();
+        assert!(!reloaded.file_access(&peer.peer_id_hex));
+        // Revoked peers lose file access even if the flag is set.
+        assert!(reloaded.set_file_access(&peer.peer_id_hex, true));
+        assert!(reloaded.revoke_by_peer_id_hex(&peer.peer_id_hex));
+        assert!(!reloaded.file_access(&peer.peer_id_hex));
+        peer.file_access = false;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consent_decision_carries_file_access_checkbox() {
+        let gate = PairingGate::new();
+        gate.set_consent_enabled(true);
+        gate.set_file_access_default(false);
+        let (id, mut rx) = gate
+            .begin_consent_request(
+                "Laptop".into(),
+                "ab".into(),
+                "1.2.3.4:1".into(),
+                "123456".into(),
+                "pairing",
+                None,
+            )
+            .unwrap();
+        // Settings default reaches the popup payload.
+        assert!(!gate.pending_request().unwrap().file_access_default);
+        // User checks the box anyway: decision carries it.
+        assert!(gate.resolve_consent_with_file_access(id, true, Some(true)));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ConsentDecision {
+                accept: true,
+                file_access: true
+            })
+        );
+        // Session re-approval starts from the peer's current permission.
+        let (id, mut rx) = gate
+            .begin_consent_request(
+                "Laptop".into(),
+                "ab".into(),
+                "1.2.3.4:1".into(),
+                "123456".into(),
+                "session",
+                Some(true),
+            )
+            .unwrap();
+        assert!(gate.pending_request().unwrap().file_access_default);
+        assert!(gate.resolve_consent(id, true));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ConsentDecision {
+                accept: true,
+                file_access: true
+            })
         );
     }
 
