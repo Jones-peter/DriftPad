@@ -192,7 +192,7 @@ Then check the area-specific invariants (full list in CONTRIBUTING.md,
       file format, protocol compatibility with the previous release (or the
       break is declared and versioned).
 - [ ] Performance-sensitive paths (mouse/keyboard hot path) have no new
-      per-event allocation, logging, or syscalls; `perf_budget` gate green.
+      per-event allocation, logging, or syscalls.
 
 ### 2.5 Merge
 

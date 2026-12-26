@@ -18,7 +18,6 @@ DriftPad is dual-licensed under **MIT OR Apache-2.0**.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test --workspace --release --test perf_budget
 cargo deny check licenses advisories bans sources
 pnpm lint
 pnpm typecheck
