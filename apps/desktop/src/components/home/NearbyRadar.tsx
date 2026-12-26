@@ -19,8 +19,8 @@ interface NearbyRadarProps {
   discoveryEnabled: boolean;
   /** All known peers; the radar shows every online one, whatever its mode. */
   peers: RadarPeer[];
-  /** Key of the peer currently connecting, if any. */
-  connectingPeerKey: string | null;
+  /** Keys of peers currently connecting (parallel connects allowed). */
+  connectingPeerKeys: ReadonlySet<string>;
   /**
    * True only at the controlled-systems cap: online tiles stay
    * visible but cannot start another connection. Controlling other
@@ -46,7 +46,7 @@ export function NearbyRadar({
   listening,
   discoveryEnabled,
   peers,
-  connectingPeerKey,
+  connectingPeerKeys,
   connectBlocked,
   onSelectPeer,
 }: NearbyRadarProps) {
@@ -107,7 +107,7 @@ export function NearbyRadar({
         {visiblePeers.map((peer) => {
           const placement = placementFor(peer.key);
           if (!placement) return null;
-          const connecting = connectingPeerKey === peer.key;
+          const connecting = connectingPeerKeys.has(peer.key);
           const ready = isRadarReadyPeer(peer);
           const label = connecting
             ? t("home.radarConnecting")
@@ -122,10 +122,11 @@ export function NearbyRadar({
                     : peer.supportsConsentPairing === false
                       ? t("home.radarUpdateRequired")
                       : connectBlocked
-                        ? t("home.busy")
+                        ? t("home.atMax")
                         : t("home.radarOnline");
-          const tileDisabled =
-            !ready || connectBlocked || connectingPeerKey !== null;
+          // Only this tile's own in-flight connect disables it;
+          // adding another client in parallel stays possible.
+          const tileDisabled = !ready || connectBlocked || connecting;
           return (
             <button
               key={peer.key}

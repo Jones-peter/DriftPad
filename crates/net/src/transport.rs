@@ -164,12 +164,20 @@ fn build_transport_config() -> Result<Arc<TransportConfig>, NetError> {
         .map_err(|e| NetError::Quic(format!("invalid idle timeout: {e}")))?;
     transport.max_idle_timeout(Some(idle));
     // Motion datagrams are 32-byte cumulative counters: a stale one is
-    // worthless once a newer one exists. Keep the queues tiny (2 KiB,
-    // ~64 datagrams) so a burst or a stalled peer drops superseded
-    // motion instead of replaying seconds of buffered cursor lag; the
-    // previous 64 KiB could queue ~2000 stale datagrams.
-    transport.datagram_receive_buffer_size(Some(2_048));
-    transport.datagram_send_buffer_size(2_048);
+    // worthless once a newer one exists, and quinn drops the *oldest*
+    // queued datagram when a buffer fills, so a tiny buffer loses no
+    // distance/scroll (the newest cumulative counters always survive)
+    // while bounding queued lag. At the 500/s coalescing cap, 512 B
+    // of send buffer is at most ~16 datagrams (~32 ms) that can sit
+    // ahead of the latest under congestion (e.g. a file transfer
+    // filling the congestion window); the previous 2 KiB could queue
+    // ~4x that, and the original 64 KiB ~2000 stale datagrams.
+    // Receive side is slightly larger so a scheduling hiccup on the
+    // receiver does not drop the newest datagram before the
+    // drain-to-latest loop runs; anything buffered is drained to the
+    // latest anyway, never replayed.
+    transport.datagram_receive_buffer_size(Some(1_024));
+    transport.datagram_send_buffer_size(512);
     Ok(Arc::new(transport))
 }
 
@@ -379,6 +387,27 @@ impl QuicEndpoint {
         &self,
         remote_addr: SocketAddr,
     ) -> Result<PeerConnection, NetError> {
+        self.connect_pinned_to(remote_addr, None).await
+    }
+
+    /// Like [`Self::connect_pinned`], but the peer at `remote_addr`
+    /// must be exactly `expected_peer_id_hex` (when given). The
+    /// reconnect supervisor redials a remembered LAN address: if
+    /// DHCP handed that address to a *different* paired system, a
+    /// plain pinned connect would prompt that system and then drive
+    /// it while the UI still names the original client — input,
+    /// clipboard and desk layout delivered to the wrong machine.
+    /// Identity is checked from the TLS certificate before the
+    /// control stream opens, so the wrong host is never prompted.
+    ///
+    /// # Errors
+    /// Returns [`NetError::UntrustedPeer`] if the peer is unpinned,
+    /// revoked, or not the expected peer.
+    pub async fn connect_pinned_to(
+        &self,
+        remote_addr: SocketAddr,
+        expected_peer_id_hex: Option<&str>,
+    ) -> Result<PeerConnection, NetError> {
         let connecting = self
             .endpoint
             .connect(remote_addr, "driftpad.local")
@@ -387,7 +416,10 @@ impl QuicEndpoint {
             .await
             .map_err(|e| NetError::Quic(format!("pinned QUIC handshake failed: {e}")))?;
         let peer_fp = peer_cert_fingerprint(&conn)?;
-        if !self.trust_store.is_trusted(&peer_fp) {
+        if !self.trust_store.is_trusted(&peer_fp)
+            || expected_peer_id_hex
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&peer_fp.to_hex()[..32]))
+        {
             conn.close(2u32.into(), b"untrusted");
             return Err(NetError::UntrustedPeer);
         }

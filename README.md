@@ -47,9 +47,10 @@ Prefer an installer file? Grab the Windows `.msi` / `.exe` or the Linux
 `.deb` / `.AppImage` from the
 [releases page](https://github.com/Jones-peter/DriftPad/releases/latest).
 Install on **every** computer you want on the desk, on the same local
-network, and keep them on the same version. Downloads are verified against the release's
-`SHA256SUMS.txt`; builds are **unsigned**, so Windows SmartScreen will warn
-on first install.
+network, and keep them on the same version. The one-line installers verify
+downloads against the release's `SHA256SUMS.txt` (verify installer files
+against it yourself); builds are **unsigned**, so Windows SmartScreen will
+warn on first install.
 
 ## How it works
 
@@ -62,15 +63,17 @@ on first install.
    is **busy** and refuses until it disconnects.
 3. **Drift.** Arrange all systems on the Desk tab, then move the cursor
    across screen edges — mouse and keyboard cross from system to system.
-   Clipboard follows everywhere, files are shared on the local network
-   shelf, and a hotkey (or per-system Disconnect) brings control back.
+   Clipboard follows (direction is configurable in Settings), files are
+   shared on the local network shelf, and a hotkey — or Disconnect on one
+   system in the Connected systems list, leaving the others connected —
+   brings control back.
 
 ## Features
 
 | | |
 | --- | --- |
 | **Mouse & keyboard** | One controller drives multiple systems; edge crossing between all of them, multi-monitor desk arrangement that syncs live to every connected system |
-| **Clipboard** | Copy on one system, paste on any other connected system |
+| **Clipboard** | Copy on one system, paste on any other connected system (text and images; direction configurable) |
 | **Files & folders** | Local file sharing platform: share into the network shelf for every connected system, or send directly; resumable transfers with BLAKE3 verification |
 | **Consent pairing** | The controlled computer approves every connection; pairing is pinned to device keys |
 | **Local & encrypted** | LAN discovery, QUIC with TLS 1.3, no account and no cloud relay |

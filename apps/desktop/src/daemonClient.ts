@@ -109,10 +109,10 @@ export interface PendingPairingRequest {
   expires_at_unix_s: number;
   /**
    * "pairing" = new computer asking to connect (confirmation code is
-   * shown for comparison); "session" = already-paired peer asking to
-   * connect again — approval is still required every time, but the
-   * initiator shows no matching code, so the UI must not ask the user
-   * to compare one. Absent on old backends: treat as "pairing".
+   * shown on this host only — the initiator UI never displays it, so
+   * the UI must not ask the user to compare codes); "session" =
+   * already-paired peer asking to connect again — approval is still
+   * required every time. Absent on old backends: treat as "pairing".
    */
   kind?: "pairing" | "session" | string;
 }

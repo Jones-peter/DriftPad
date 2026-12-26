@@ -175,6 +175,9 @@ export function buildRadarPeers(input: {
       if (digits) byDigits.set(digits, entry);
       byPeerId.set(metric.peer_id_hex, entry);
     }
+    // Duplicate metrics for one session: a stale reconnecting report
+    // must not flip a connected tile back to reconnecting.
+    if (entry.status === "connected" && !metric.connected) continue;
     entry.rttMs = metric.rtt_ms;
     entry.screenNumber = metric.screen_number;
     entry.status = metric.connected ? "connected" : "reconnecting";

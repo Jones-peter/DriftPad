@@ -259,13 +259,21 @@ pub async fn pair_as_server_with_prefix(
             return Err(NetError::PairingFailed("client key confirmation mismatch"));
         }
 
+        // Claim the one-time window atomically before confirming:
+        // a concurrent attempt that also proved the code must lose
+        // here instead of pinning a second peer off the same code.
+        if !pairing_gate.consume() {
+            conn.close(1u32.into(), b"pairing_failed");
+            return Err(NetError::PairingFailed(
+                "one-time pairing code was already used",
+            ));
+        }
         send.write_all(expected_server_tag.as_bytes())
             .await
             .map_err(|e| NetError::Quic(format!("send server confirm tag failed: {e}")))?;
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
-        pairing_gate.consume();
         // Explicit one-time-code pairing supersedes an earlier
         // intentional-disconnect tombstone for this peer.
         pairing_gate.clear_intentional_disconnect(&client_fp.to_hex());
@@ -344,13 +352,21 @@ pub async fn pair_as_server(
             return Err(NetError::PairingFailed("client key confirmation mismatch"));
         }
 
+        // Claim the one-time window atomically before confirming:
+        // a concurrent attempt that also proved the code must lose
+        // here instead of pinning a second peer off the same code.
+        if !pairing_gate.consume() {
+            conn.close(1u32.into(), b"pairing_failed");
+            return Err(NetError::PairingFailed(
+                "one-time pairing code was already used",
+            ));
+        }
         send.write_all(expected_server_tag.as_bytes())
             .await
             .map_err(|e| NetError::Quic(format!("send server confirm tag failed: {e}")))?;
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
 
-        pairing_gate.consume();
         // Explicit one-time-code pairing supersedes an earlier
         // intentional-disconnect tombstone for this peer.
         pairing_gate.clear_intentional_disconnect(&client_fp.to_hex());
@@ -637,10 +653,14 @@ pub async fn handle_pairing_request_as_server(
                 ));
             }
             pairing_gate.grant_session(&client_fp.to_hex());
-            write_pairing_message(&mut send, &accept_msg).await?;
-            pairing_gate.record_pairing_success(&rate_key);
+            // Pin before sending Accept: the initiator dials its
+            // granted pinned session the moment Accept arrives, and
+            // that dial must never race ahead of the pin and bounce
+            // off as "untrusted" after the host already approved.
             let peer = TrustedPeer::new(client_fp, display_name);
             trust_store.pin_peer(peer.clone());
+            write_pairing_message(&mut send, &accept_msg).await?;
+            pairing_gate.record_pairing_success(&rate_key);
             Ok(peer)
         }
         Ok(Ok(false)) => {

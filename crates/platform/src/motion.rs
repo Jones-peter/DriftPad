@@ -171,9 +171,21 @@ impl PointerGain {
             return (0, 0);
         }
         let dist_counts = f64::from(dx).hypot(f64::from(dy));
-        // Clamp dt: sub-ms batches must not read as infinite speed, and a
-        // long pause must read as (near-)zero speed, not divide by the
-        // whole pause and then EMA-blend with a stale flick velocity.
+        // Same-millisecond batch (the caller's clock is whole ms, so
+        // sub-ms batches share a timestamp): no time has measurably
+        // elapsed, so it must not move the velocity estimate at all.
+        // Clamping dt to 1 ms and EMA-blending anyway let a burst of
+        // same-ms batches inflate the estimate toward flick gain with
+        // no real time passing. The batch still scales at the current
+        // factor, so no distance is lost.
+        if self.last_apply_ms == Some(now_ms) {
+            let factor_milli = pointer_accel_factor_milli(self.velocity_cps);
+            let effective_gain_milli = self.gain_milli * factor_milli / 1000;
+            return self.scale(dx, dy, effective_gain_milli);
+        }
+        // Clamp dt: a long pause must read as (near-)zero speed, not
+        // divide by the whole pause and then EMA-blend with a stale
+        // flick velocity.
         let dt_ms = self
             .last_apply_ms
             .map_or(8, |last| now_ms.saturating_sub(last))
@@ -283,6 +295,20 @@ impl MotionCoalescer {
         if now_ms < deadline {
             return None;
         }
+        let datagram = self.pending.take()?;
+        self.last_sent_ms = Some(now_ms);
+        self.sent_count = self.sent_count.saturating_add(1);
+        Some(datagram)
+    }
+
+    /// Returns the pending datagram immediately, bypassing the rate
+    /// cap. Call before sending a mouse button: the button travels on
+    /// the ordered control stream, which is not ordered against
+    /// datagrams, so a click must never overtake the motion that
+    /// positions it just because that motion was still inside the
+    /// 2 ms coalescing window. The cap window restarts from `now_ms`,
+    /// so this cannot be used to burst past the cap afterwards.
+    pub fn flush_now(&mut self, now_ms: u64) -> Option<MotionDatagram> {
         let datagram = self.pending.take()?;
         self.last_sent_ms = Some(now_ms);
         self.sent_count = self.sent_count.saturating_add(1);
@@ -574,11 +600,17 @@ impl MotionSmoother {
     }
 
     fn take_emitted_delta(&mut self) -> (i32, i32) {
-        // Floor division is consistent for negative cumulative positions;
-        // emitted pixels are monotonic toward the target and bounded by
-        // it, so the injected cursor never passes the target pixel.
-        let new_x = self.applied_x_milli_px.div_euclid(1000);
-        let new_y = self.applied_y_milli_px.div_euclid(1000);
+        // Emit only whole pixels completed in the direction of travel
+        // (truncate the applied position toward the last emitted
+        // pixel). Plain floor division rounds negative positions
+        // away from the emitted pixel: applied -9.5 px emitted -10,
+        // so if the hand then reversed to a -9 target the injected
+        // cursor sat 1 px past the latest target. Truncating toward
+        // the emitted pixel keeps the cursor on the near side of the
+        // applied position in both directions and both signs, so it
+        // can lag the target by <1 px but never pass it.
+        let new_x = trunc_toward_emitted(self.applied_x_milli_px, self.emitted_x_px);
+        let new_y = trunc_toward_emitted(self.applied_y_milli_px, self.emitted_y_px);
         let dx = new_x - self.emitted_x_px;
         let dy = new_y - self.emitted_y_px;
         self.emitted_x_px = new_x;
@@ -587,6 +619,18 @@ impl MotionSmoother {
             dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         )
+    }
+}
+
+/// Whole pixel nearest `applied_milli_px` on the `emitted_px` side:
+/// floor when moving up from the emitted pixel, ceil when moving
+/// down from it. See [`MotionSmoother::take_emitted_delta`].
+const fn trunc_toward_emitted(applied_milli_px: i64, emitted_px: i64) -> i64 {
+    if applied_milli_px >= emitted_px.saturating_mul(1000) {
+        applied_milli_px.div_euclid(1000)
+    } else {
+        // Ceil division for possibly-negative values.
+        applied_milli_px.saturating_add(999).div_euclid(1000)
     }
 }
 
@@ -1322,6 +1366,24 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_flush_now_bypasses_cap_for_click_and_restarts_window() {
+        let mut c = MotionCoalescer::default();
+        assert!(c.offer(1000, datagram(1, 10)).is_some());
+        // Inside the 2 ms window: pending, not yet due.
+        assert_eq!(c.offer(1001, datagram(2, 20)), None);
+        assert_eq!(c.flush_due(1001), None);
+        // A click must not overtake this motion: flush it now.
+        assert_eq!(c.flush_now(1001), Some(datagram(2, 20)));
+        assert_eq!(c.flush_now(1001), None, "nothing left pending");
+        assert_eq!(c.sent_count(), 2);
+        // The cap window restarts at the flush, so the next offer
+        // inside 2 ms is coalesced again (no burst loophole).
+        assert_eq!(c.offer(1002, datagram(3, 30)), None);
+        assert_eq!(c.next_flush_ms(), Some(1003));
+        assert_eq!(c.flush_due(1003), Some(datagram(3, 30)));
+    }
+
+    #[test]
     fn arbiter_mouse_raw_wins_regardless_of_order() {
         // Hook first, then raw, for the same physical move: hook is held
         // during probing, raw latches and emits once. No double count.
@@ -1648,6 +1710,25 @@ mod tests {
     }
 
     #[test]
+    fn accel_same_ms_batches_do_not_inflate_velocity() {
+        let mut gain = PointerGain::default();
+        // One ordinary batch establishes the estimate.
+        gain.apply_at(1_000, 2, 0);
+        let velocity = gain.velocity_cps();
+        assert!(velocity > 0);
+        // A burst of further batches inside the same millisecond
+        // (sub-ms capture wakes sharing a whole-ms timestamp) must
+        // not EMA-climb toward flick gain: no time has passed.
+        for _ in 0..50 {
+            gain.apply_at(1_000, 20, 0);
+        }
+        assert_eq!(gain.velocity_cps(), velocity);
+        // Once time advances, the estimate moves again.
+        gain.apply_at(1_004, 20, 0);
+        assert!(gain.velocity_cps() > velocity);
+    }
+
+    #[test]
     fn drain_to_latest_keeps_newest_seq_including_wraparound() {
         let a = datagram(10, 100);
         let b = datagram(12, 300);
@@ -1794,6 +1875,32 @@ mod tests {
         assert!(!sm.is_settled());
         let step = sm.tick(104).0;
         assert!(step > 0 && step < 40);
+    }
+
+    #[test]
+    fn smoother_negative_reversal_never_passes_latest_target() {
+        // Regression: floor-division emission put the cursor at -10
+        // while the applied position was only -9.5, so reversing to
+        // a -9 target left the cursor 1 px past it. Emission now
+        // truncates toward the last emitted pixel.
+        let mut sm = MotionSmoother::new();
+        sm.reset_to(0, 0, 0);
+        // First step toward -24 lands at applied ~= -9.5 px: the
+        // emitted cursor must be -9 (near side), not -10.
+        let mut pos = sm.on_target(-24, 0, 4).0;
+        assert_eq!(pos, -9, "emitted past the applied position");
+        // Hand reverses to -9: cursor must never sit beyond it, and
+        // must settle exactly on it.
+        let mut now = 8;
+        pos += sm.on_target(-9, 0, now).0;
+        assert!(pos >= -9, "passed reversed target: pos={pos}");
+        while !sm.is_settled() {
+            now += 4;
+            pos += sm.tick(now).0;
+            assert!(pos >= -9, "passed reversed target: pos={pos}");
+            assert!(now < 2_000, "must settle in finite ticks");
+        }
+        assert_eq!(pos, -9);
     }
 
     #[test]

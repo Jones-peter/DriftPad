@@ -16,7 +16,7 @@ A computer **already controlled by another system is busy** and refuses other co
 
 Every connection requires explicit approval on the Get connected computer — **including connections from a computer that has connected before**. Being known from an earlier session never skips the prompt.
 
-The prompt shows who is asking. For a **new** computer it also shows a confirmation code that must match on both screens; for a computer that has connected before, the prompt says so and there is no code to compare — approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
+The prompt shows who is asking, and from which local address. For a **new** computer it also shows a confirmation code; for a computer that has connected before, the prompt says so — either way, approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
 
 ![Get connected screen showing the 9-digit connection number and waiting for connection requests](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/get-connected.svg)
 

@@ -721,13 +721,21 @@ fn start_mdns_advertisement_watcher(
                         Err(_) => std::thread::sleep(Duration::from_secs(2)),
                     }
                 } else {
-                    if let Ok(status_rx) = daemon.unregister(&fullname) {
-                        // Wait for the goodbye to flush so a fast
-                        // resume cannot re-register over an
-                        // in-flight unregister.
-                        let _ = status_rx.recv_timeout(Duration::from_secs(2));
+                    match daemon.unregister(&fullname) {
+                        Ok(status_rx) => {
+                            // Wait for the goodbye to flush so a fast
+                            // resume cannot re-register over an
+                            // in-flight unregister.
+                            let _ = status_rx.recv_timeout(Duration::from_secs(2));
+                            registered = false;
+                        }
+                        // Daemon queue full / shutting down: stay
+                        // `registered` and retry while still paused
+                        // instead of silently advertising through
+                        // the whole session; the stop check above
+                        // ends us on drop.
+                        Err(_) => std::thread::sleep(Duration::from_secs(2)),
                     }
-                    registered = false;
                 }
             }
             std::thread::sleep(Duration::from_millis(250));

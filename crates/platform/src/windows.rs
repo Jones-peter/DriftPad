@@ -1069,10 +1069,11 @@ unsafe extern "system" fn raw_input_wnd_proc(
     }
 }
 
-/// Requested Windows timer resolution while capture is active. The
-/// default ~15.6 ms scheduler tick would make the session's 2 ms
-/// motion-coalescer flush sleep overshoot by up to a full tick,
-/// turning the rate cap into visible cursor lag.
+/// Requested Windows timer resolution while capture or injection is
+/// active. The default ~15.6 ms scheduler tick would make the
+/// session's 2 ms motion-coalescer flush sleep (controlling side)
+/// and 4 ms smoothing tick sleep (controlled side) overshoot by up
+/// to a full tick, turning both into visible cursor lag.
 const TIMER_RESOLUTION_MS: u32 = 1;
 
 /// RAII guard for `timeBeginPeriod`/`timeEndPeriod`: raises this
@@ -1427,6 +1428,13 @@ pub struct WindowsInjectionBackend {
     cached_monitors: Vec<MonitorSpec>,
     virtual_bounds: (i32, i32, i32, i32),
     last_monitor_refresh: Instant,
+    // The controlled machine may never start capture (no outbound
+    // session), so the capture backend's timer guard cannot cover
+    // it: without this, the receiver's 4 ms smoothing tick sleep
+    // overshoots by up to the default ~15.6 ms scheduler tick and
+    // interpolation steps arrive in visible bursts. Held for the
+    // injection/session lifetime, restored on drop.
+    _timer_resolution: TimerResolutionGuard,
 }
 
 impl Default for WindowsInjectionBackend {
@@ -1448,6 +1456,7 @@ impl WindowsInjectionBackend {
             cached_monitors: initial,
             virtual_bounds: bounds,
             last_monitor_refresh: Instant::now(),
+            _timer_resolution: TimerResolutionGuard::begin(),
         }
     }
 

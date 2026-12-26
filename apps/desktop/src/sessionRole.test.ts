@@ -105,6 +105,33 @@ describe("deriveSessionRole", () => {
     expect(role.controlledBy).toHaveLength(0);
   });
 
+  it("dedupes duplicate metrics and sorts clients by screen number", () => {
+    const role = deriveSessionRole({
+      configRole: "server",
+      peers: [homePc],
+      metrics: [
+        metric({
+          peer_id_hex: "b".repeat(32),
+          direction: "outbound",
+          display_name: "System C",
+          screen_number: 3,
+          connected: false,
+        }),
+        metric({ direction: "outbound", display_name: "System B", screen_number: 2 }),
+        // Duplicate of System C, now connected: one row, connected wins.
+        metric({
+          peer_id_hex: "b".repeat(32),
+          direction: "outbound",
+          display_name: "System C",
+          screen_number: 3,
+          connected: true,
+        }),
+      ],
+    });
+    expect(role.controlling.map((peer) => peer.name)).toEqual(["System B", "System C"]);
+    expect(role.controlling[1]?.connected).toBe(true);
+  });
+
   it("keeps reconnecting peers in their role bucket", () => {
     const role = deriveSessionRole({
       configRole: "client",

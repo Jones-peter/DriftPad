@@ -52,6 +52,10 @@ export function deriveSessionRole(input: {
 }): SessionRole {
   const controlling: SessionPeer[] = [];
   const controlledBy: SessionPeer[] = [];
+  // One row per peer per direction: duplicate metrics for the same
+  // session (poll overlap, reconnect flap) must not render duplicate
+  // connected-list rows or inflate the client count towards the cap.
+  const seen = new Map<string, SessionPeer>();
 
   for (const metric of input.metrics) {
     const inbound = metricIsInbound(metric, input.configRole);
@@ -72,9 +76,24 @@ export function deriveSessionRole(input: {
       screenNumber: metric.screen_number,
       connected: metric.connected,
     };
+    const key = `${inbound ? "in" : "out"}:${peer.peerIdHex}`;
+    const existing = seen.get(key);
+    if (existing) {
+      // A connected report wins over a stale reconnecting duplicate.
+      if (peer.connected && !existing.connected) Object.assign(existing, peer);
+      continue;
+    }
+    seen.set(key, peer);
     if (inbound) controlledBy.push(peer);
     else controlling.push(peer);
   }
+
+  // Stable order across polls so connected-list rows do not jump:
+  // controlled systems by screen number, then name.
+  controlling.sort(
+    (a, b) => a.screenNumber - b.screenNumber || a.name.localeCompare(b.name),
+  );
+  controlledBy.sort((a, b) => a.name.localeCompare(b.name));
 
   const kind =
     controlling.length > 0 && controlledBy.length > 0

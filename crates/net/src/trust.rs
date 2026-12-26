@@ -944,12 +944,27 @@ impl PairingGate {
         }
     }
 
-    /// Consumes and closes a one-time pairing window after successful key pinning.
-    pub fn consume(&self) {
-        if let Ok(mut guard) = self.inner.lock()
-            && let Some(w) = guard.one_time.as_mut()
-        {
-            w.consumed = true;
+    /// Atomically consumes a one-time pairing window: returns `true`
+    /// only for the first caller while the window is still live
+    /// (unconsumed, unexpired, attempts left). Concurrent SPAKE2
+    /// attempts that both read the code before either finished must
+    /// not both pin: the loser gets `false` and must refuse, or the
+    /// "one-time" code pairs every peer who races it inside the
+    /// window with no further host approval.
+    pub fn consume(&self) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        match guard.one_time.as_mut() {
+            Some(w)
+                if !w.consumed
+                    && w.failed_attempts < w.max_attempts
+                    && Instant::now() < w.expires_at =>
+            {
+                w.consumed = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1334,7 +1349,9 @@ mod pairing_gate_tests {
         assert!(!gate.is_open());
         gate.open("123456", Duration::from_secs(60), 3).unwrap();
         assert_eq!(gate.active_code().as_deref(), Some("123456"));
-        gate.consume();
+        // Exactly one concurrent SPAKE2 attempt may claim the window.
+        assert!(gate.consume(), "first claim wins");
+        assert!(!gate.consume(), "second claim off the same code loses");
         assert_eq!(gate.active_code(), None);
     }
 }

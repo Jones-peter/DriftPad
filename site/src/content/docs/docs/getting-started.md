@@ -20,12 +20,12 @@ A computer already controlled by another system is **busy** and refuses other co
 
 ![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover.svg)
 
-*Discover: pick a mode — **Connect to systems** to control the other computer, or **Get connected** to let it control this one. Nearby systems appear on the radar and in the device list.*
+*Discover: pick a mode — **Connect to systems** to control other systems, or **Get connected** to let one control this computer. Nearby systems appear on the radar and in the device list, busy ones included.*
 
 1. **Install DriftPad on every system** from the [Download & Install](../install/) page, and put them on the same local network.
 2. On the computer to be controlled, choose **Get connected**. Note its 9-digit connection number — it identifies the computer, but grants nothing by itself.
 3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick a system from the nearby list or enter its 9-digit number. Repeat to add more systems to the same desk — each one approves its own connection. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
-4. **Approve the request** on the Get connected computer. For a new computer, check that the confirmation code matches on both screens; a computer that has connected before is labelled as already paired and has no code to compare. Decline, and nothing connects.
+4. **Approve the request** on the Get connected computer. The popup names the computer asking; for a new computer it also shows a confirmation code. A computer that has connected before is labelled as already paired — approval is still required. Decline, and nothing connects.
 5. **Arrange the desk**: open the Desk tab and snap every connected system against the edge it physically sits on, including outer edges of multi-monitor setups. The arrangement syncs live to all connected systems. **Identify** flashes numbered markers so you know which screen is which.
 
 Then push the cursor through the shared edge — keyboard and clipboard follow. `Ctrl+Alt+Shift+Esc` returns control to your local computer at any time and releases held keys.
@@ -37,11 +37,11 @@ Then push the cursor through the shared edge — keyboard and clipboard follow. 
 
 ![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
 
-*Transfers: the network shelf. Shared items show name and size only; the connected computer downloads what it needs.*
+*Transfers: the network shelf. Shared items show name and size only; any connected system downloads what it needs.*
 
 ## If it does not connect
 
-Run `driftpad doctor` on both computers — it checks session capability, OS permissions, ports and firewall guidance, and names what is wrong. `driftpad doctor --json` is the machine-readable form and exits non-zero on failures. Then see [Troubleshooting](../troubleshooting/).
+Run `driftpad doctor` on each computer — it checks session capability, OS permissions, ports and firewall guidance, and names what is wrong. `driftpad doctor --json` is the machine-readable form and exits non-zero on failures. Then see [Troubleshooting](../troubleshooting/).
 
 ## CLI
 

@@ -3,7 +3,7 @@
 ## What actually runs
 
 The shipped engine is **not** in `crates/daemon`. It is
-`apps/desktop/src-tauri/src/session_bridge.rs` (~1,570 lines): ServerHub,
+`apps/desktop/src-tauri/src/session_bridge.rs` (several thousand lines): ServerHub,
 capture loop, edge-crossing graph routing, clipboard mesh, reconnect
 supervisor, transfer pacing. `crates/daemon` is config/audit/IPC state only;
 `driftpadd` never captures input or binds QUIC. Killing the GUI ends input sharing.
@@ -96,11 +96,13 @@ local file sharing platform** — all on the LAN, no account/relay.
   `driftpad status` and carried in live metrics together with the
   Windows hook-watchdog diagnostics (`hook_probes_sent/seen`,
   `hook_reinstalls`, `keys_unmapped_at_capture`).
-- **Disconnect:** Home device card -> `disconnectPeer()` ->
+- **Disconnect:** per-system Disconnect (Connected systems list /
+  device row / client view) -> `disconnectPeer(peerIdHex)` ->
   `disconnect_peer` Tauri command -> `ServerHub::disconnect_peer`
-  (force-local + stop reconnect + Shutdown / inbound stop) + audit
-  `peer_disconnected`. Pairing/trust is kept; Revoke/Delete are the
-  destructive variants. There is no CLI disconnect: the CLI talks to
+  (that peer only: stop its reconnect supervisor + Shutdown / inbound
+  stop; force-local only if the cursor is on it) + audit
+  `peer_disconnected`. Other clients stay connected. Pairing/trust is
+  kept; Revoke/Delete are the destructive variants. There is no CLI disconnect: the CLI talks to
   `driftpadd`, which does not own live peer sessions — adding one there
   would be a placebo until the engine moves into the daemon.
 - **Doctor:** `driftpad doctor [--json]` (exit non-zero on failures):
@@ -123,28 +125,25 @@ local file sharing platform** — all on the LAN, no account/relay.
 - The 9-digit Connection Number is a public **identifier only**, broadcast
   in mDNS TXT + UDP beacon (with name, protocol version, `pair-consent-v1`
   capability, port) so peers can find each other. It is never a password.
-- Unknown peer pairing requires explicit **Accept on the host** within
-  30 s: the prompt shows peer name, source address, certificate
-  fingerprint, and a 6-digit confirmation code bound to both fingerprints
-  + TLS channel + request nonce. Accept pins the peer's cert in
-  `trusted_peers.json`. A pairing *request* always prompts, even from an
-  already-pinned peer (that path means the initiator lost its pin);
-  consent is skipped only by opening a pinned session directly. The
-  desktop emits `driftpad://pairing-request` /
-  `driftpad://pairing-request-cleared` Tauri events when a prompt
-  appears/resolves (UI also polls `get_pending_pairing_request`;
-  decision via `respond_to_pairing_request`). Revoke/delete in
-  Settings undoes a pin. Alternative: host opens a one-time 6-digit SPAKE2
-  window (60 s, 3 attempts) and the initiator enters that code.
+- Every connection requires explicit **Accept on the controlled
+  machine** within 30 s — new and already-pinned peers alike; being
+  known never skips the approval popup, and auto-reconnect after a
+  transient drop asks again. The prompt shows peer name and source
+  address, plus a 6-digit confirmation code for a new peer (bound to
+  both fingerprints + TLS channel + request nonce; today it is shown
+  on the host only — the initiator UI does not display it). Accept
+  pins the peer's cert in `trusted_peers.json`. The UI polls
+  `get_pending_pairing_request` and answers via
+  `respond_to_pairing_request`. Revoke/delete in the Home device menu
+  undoes a pin. Busy machines (controlled by another, or controlling
+  others) refuse before any prompt.
 - Rate limiting per peer fingerprint+IP: 5 attempts/60 s, lockout 5 min
   after 5 failures (decline/timeout/wrong code). One prompt at a time.
-- **Compatibility:** old clients that paired using the broadcast number as
-  the SPAKE2 password are rejected by new hosts (raw SPAKE2 is honoured
-  only during a one-time-code window); new clients cannot pair with an old
-  host. Upgrade both machines. Already-pinned peers keep working — the
-  pinned mTLS session protocol is unchanged. Old discovery beacons (no
-  capability flag) still list the peer, flagged `supports_consent_pairing:
-  false`.
+- **Compatibility:** old clients without consent pairing cannot connect
+  to a current host, and a current client cannot pair with an old host.
+  Upgrade every system and keep them on the same version. Old discovery
+  beacons (no capability flag) still list the peer, flagged
+  `supports_consent_pairing: false` (shown as update-required).
 
 ## Network file sharing (round 3C, 2026-12-23)
 
@@ -201,8 +200,8 @@ Transfers shares files/folders *into the network*, not to one chosen peer:
   to its other clients, and a stale update is answered with the newer
   layout so simultaneous edits converge. Pure logic + tests:
   `crates/daemon/src/desk_sync.rs`. Mixed-version caveat: pre-round-6
-  peers reject the unknown control tag and drop the link, so both
-  machines should run the same build.
+  peers reject the unknown control tag and drop the link, so every
+  system should run the same build.
 - Keyboard capture on Windows is `WH_KEYBOARD_LL` only, while mouse
   motion also arrives via Raw Input — so Windows silently removing the
   low-level hook (`LowLevelHooksTimeout`) kills the remote keyboard

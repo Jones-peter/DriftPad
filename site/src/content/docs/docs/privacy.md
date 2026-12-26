@@ -27,11 +27,11 @@ Anyone on the same local network can see that a DriftPad computer exists and wha
 
 ## What crosses between connected systems
 
-Only after approval, and only between the controller and each approved client, over the encrypted link:
+Only after approval, and only between the connected systems on your desk (client-to-client clipboard and shelf downloads are relayed through the controller), over the encrypted links:
 
 - mouse, keyboard and scroll input from the controlling computer,
 - clipboard text and images, in the direction you allow in Settings (bidirectional, send only, receive only, or off),
-- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when the other computer downloads it** from the network shelf. Files are only shared with currently connected, approved systems; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
+- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when another connected system downloads it** from the network shelf. Files are only shared with currently connected, approved systems; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
 
 ## What is stored on your computer
 
@@ -46,12 +46,12 @@ Deleting DriftPad's app data folder removes this data. Uninstalling the app remo
 
 ## When DriftPad contacts the internet
 
-Only when you ask it to:
+Only for updates and downloads, never for sessions:
 
-- **Checking for updates** in Settings contacts GitHub's API (`api.github.com`) to ask for the latest release, and downloading an update fetches the installer from GitHub. This happens when you press the button, not in the background, and sends no information about you or your computers beyond what any web request to GitHub carries (such as your IP address, which GitHub handles under its own privacy policy).
+- **Checking for updates** contacts GitHub's API (`api.github.com`) to ask for the latest release. The app checks once when it starts (and shows a banner only if a newer build exists), and again when you press **Check for updates** in Settings. Downloading an update fetches the installer from GitHub, only after you click. These requests send no information about you or your computers beyond what any web request to GitHub carries (such as your IP address, which GitHub handles under its own privacy policy).
 - **Downloading DriftPad** — the installers, the one-line install scripts, and this website are hosted on GitHub (GitHub Pages / GitHub Releases). Visiting or downloading from them is subject to GitHub's privacy practices, including its server logs.
 
-There are no other network destinations. If you never check for updates, the app works entirely on your local network.
+There are no other network destinations. Apart from that startup update check, sessions, clipboard and file sharing work entirely on your local network.
 
 ## Children, changes, and contact
 

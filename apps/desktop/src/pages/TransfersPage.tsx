@@ -111,15 +111,21 @@ export function TransfersPage({
   onGoHome,
   onToast,
 }: TransfersPageProps) {
-  const connectedPeers = peers
-    .filter((p) => !p.revoked)
-    .map((p) => ({
-      peer: p,
-      metric: liveMetrics.find((m) => m.peer_id_hex === p.peer_id_hex && m.connected),
-    }))
-    .filter((entry): entry is { peer: TrustedPeer; metric: LivePeerMetric } =>
-      Boolean(entry.metric),
-    );
+  const connectedPeers = [...session.controlling, ...session.controlledBy]
+    .filter((peer) => peer.connected)
+    .filter(
+      (peer) => !peers.some((p) => p.peer_id_hex === peer.peerIdHex && p.revoked),
+    )
+    .map((peer) => ({
+      peer: {
+        peer_id_hex: peer.peerIdHex,
+        display_name:
+          peers.find((p) => p.peer_id_hex === peer.peerIdHex)?.display_name ?? peer.name,
+      },
+      metric: liveMetrics.find(
+        (m) => m.peer_id_hex === peer.peerIdHex && m.connected,
+      ) as LivePeerMetric,
+    }));
 
   const [selectedPeerHex, setSelectedPeerHex] = useState<string>("");
   const [sendPathInput, setSendPathInput] = useState("");
@@ -304,12 +310,23 @@ export function TransfersPage({
     }
   };
 
+  const names = (list: typeof session.controlling) =>
+    list
+      .map((peer) => (peer.connected ? peer.name : `${peer.name} (reconnecting)`))
+      .join(", ");
   const sessionLine =
-    session.controlledBy.length > 0
-      ? `${t("transfers.connectedTo")} ${session.controlledBy.map((p) => p.name).join(", ")} · ${t("transfers.controlledHint")}`
-      : session.controlling.length > 0
-        ? `${t("home.controlling")} ${session.controlling.map((p) => p.name).join(", ")} · ${t("transfers.controllingHint")}`
-        : null;
+    [
+      ...(session.controlledBy.length > 0
+        ? [
+            `${t("transfers.connectedTo")} ${names(session.controlledBy)} · ${t("transfers.controlledHint")}`,
+          ]
+        : []),
+      ...(session.controlling.length > 0
+        ? [
+            `${t("home.controlling")} ${names(session.controlling)} · ${t("transfers.controllingHint")}`,
+          ]
+        : []),
+    ].join(" ") || null;
 
   const systemRow = (input: {
     systemKey: string;
@@ -547,7 +564,7 @@ export function TransfersPage({
         )}
       </section>
 
-      {/* ---- Direct send to the connected system ---- */}
+      {/* ---- Direct send to one connected system (picker when several) ---- */}
       <section className="dp-net" aria-label="Direct send">
         <div className="dp-net-head">
           <h3>Direct send</h3>

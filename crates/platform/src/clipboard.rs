@@ -183,16 +183,24 @@ impl ClipboardBackend for NativeClipboardBackend {
         if !sequence_requires_poll(self.last_sequence, sequence) {
             return Ok(None);
         }
-        let candidate = if let Ok(text) = self.clipboard.get_text() {
-            Some(ClipboardPayload::Text { utf8: text })
-        } else if let Ok(img) = self.clipboard.get_image() {
-            Some(ClipboardPayload::RgbaImage {
-                width: img.width as u32,
-                height: img.height as u32,
-                rgba8: img.bytes.into_owned(),
-            })
-        } else {
-            None
+        // A transient `ClipboardOccupied` (another process holds the
+        // clipboard open, common on Windows) must not consume the
+        // sequence: recording it here would gate off this exact
+        // content forever, so the copy would never sync. Bail out
+        // without recording and let the next poll retry. Only a
+        // definitive "no text/image here" records the sequence.
+        let candidate = match self.clipboard.get_text() {
+            Ok(text) => Some(ClipboardPayload::Text { utf8: text }),
+            Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+            Err(_) => match self.clipboard.get_image() {
+                Ok(img) => Some(ClipboardPayload::RgbaImage {
+                    width: img.width as u32,
+                    height: img.height as u32,
+                    rgba8: img.bytes.into_owned(),
+                }),
+                Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+                Err(_) => None,
+            },
         };
         // Record the pre-copy sequence even when the clipboard held
         // nothing syncable or an echo: re-copying it every tick
@@ -238,9 +246,13 @@ impl ClipboardBackend for NativeClipboardBackend {
             }
         }
         self.last_hash = Some(hash);
-        // Our own write bumped the OS sequence; record it so the
-        // watcher does not even copy the echo back.
-        self.last_sequence = clipboard_sequence_number();
+        // Do NOT record the post-write OS sequence: if the user
+        // copied something new in the window between our write and
+        // reading the sequence, recording it would gate that copy
+        // off forever. Clearing it costs one echo poll (copy + hash,
+        // suppressed by `last_hash` above, on the clipboard thread);
+        // that poll records the then-current sequence.
+        self.last_sequence = None;
         Ok(())
     }
 }
@@ -300,7 +312,10 @@ impl ClipboardBackend for FakeClipboardBackend {
 
     fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
         self.sequence = self.sequence.wrapping_add(1);
-        self.last_sequence = Some(self.sequence);
+        // Mirror the native backend: never record the post-write
+        // sequence (a user copy racing the write would be gated
+        // off); the next poll hash-suppresses the echo and records.
+        self.last_sequence = None;
         self.last_hash = Some(hash_clipboard_payload(payload));
         self.current = Some(payload.clone());
         Ok(())
@@ -355,6 +370,29 @@ mod tests {
         peer_a.apply_remote(&img_changed).unwrap();
         assert_eq!(peer_a.poll_change().unwrap(), None);
         assert_eq!(peer_a.current(), Some(&img));
+    }
+
+    #[test]
+    fn user_copy_after_apply_is_not_gated_off() {
+        // apply_remote must not record the post-write sequence: a
+        // copy landing right after (the race window on the native
+        // backend) still has to be picked up by the next poll,
+        // while the applied echo itself stays suppressed.
+        let mut peer = FakeClipboardBackend::new();
+        peer.apply_remote(&ClipboardPayload::Text {
+            utf8: "from remote".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(peer.poll_change().unwrap(), None, "echo suppressed");
+        peer.simulate_user_copy(ClipboardPayload::Text {
+            utf8: "user copy".to_owned(),
+        });
+        assert_eq!(
+            peer.poll_change().unwrap(),
+            Some(ClipboardPayload::Text {
+                utf8: "user copy".to_owned()
+            })
+        );
     }
 
     #[test]

@@ -98,10 +98,17 @@ pub fn resolve_crossing(
 ) -> CrossingResolution {
     let src_w = source.width_dip.max(1);
     let src_h = source.height_dip.max(1);
-    // Crossing coordinate along the edge, in desk DIPs.
+    // Saturating throughout: desk coordinates come from persisted
+    // config / UI saves and are not range-checked on every path, so
+    // an extreme value must resolve as "wall", never overflow-panic
+    // the capture loop (debug) or wrap into a phantom seam (release).
     let along_dip = match edge {
-        ScreenEdge::Left | ScreenEdge::Right => source.y_dip + scale_norm(norm_q16, src_h),
-        ScreenEdge::Top | ScreenEdge::Bottom => source.x_dip + scale_norm(norm_q16, src_w),
+        ScreenEdge::Left | ScreenEdge::Right => {
+            source.y_dip.saturating_add(scale_norm(norm_q16, src_h))
+        }
+        ScreenEdge::Top | ScreenEdge::Bottom => {
+            source.x_dip.saturating_add(scale_norm(norm_q16, src_w))
+        }
     };
 
     let mut best: Option<(i32, bool, usize)> = None; // (abs gap, same_host, index)
@@ -110,19 +117,19 @@ pub fn resolve_crossing(
         let cand_w = r.width_dip.max(1);
         let cand_h = r.height_dip.max(1);
         let gap = match edge {
-            ScreenEdge::Right => r.x_dip - (source.x_dip + src_w),
-            ScreenEdge::Left => source.x_dip - (r.x_dip + cand_w),
-            ScreenEdge::Bottom => r.y_dip - (source.y_dip + src_h),
-            ScreenEdge::Top => source.y_dip - (r.y_dip + cand_h),
+            ScreenEdge::Right => r.x_dip.saturating_sub(source.x_dip.saturating_add(src_w)),
+            ScreenEdge::Left => source.x_dip.saturating_sub(r.x_dip.saturating_add(cand_w)),
+            ScreenEdge::Bottom => r.y_dip.saturating_sub(source.y_dip.saturating_add(src_h)),
+            ScreenEdge::Top => source.y_dip.saturating_sub(r.y_dip.saturating_add(cand_h)),
         };
-        if gap.abs() > MAX_SEAM_GAP_DIP {
+        if gap.unsigned_abs() > MAX_SEAM_GAP_DIP as u32 {
             continue;
         }
         let (span_start, span_len) = match edge {
             ScreenEdge::Left | ScreenEdge::Right => (r.y_dip, cand_h),
             ScreenEdge::Top | ScreenEdge::Bottom => (r.x_dip, cand_w),
         };
-        if along_dip < span_start || along_dip > span_start + span_len {
+        if along_dip < span_start || along_dip > span_start.saturating_add(span_len) {
             continue;
         }
         let better = match best {
@@ -153,7 +160,7 @@ pub fn resolve_crossing(
     let (entry_x_px, entry_y_px) = match edge {
         ScreenEdge::Right | ScreenEdge::Left => {
             let span = i64::from(target.height_dip.max(1));
-            let offset = i64::from(along_dip - target.y_dip).clamp(0, span);
+            let offset = i64::from(along_dip.saturating_sub(target.y_dip)).clamp(0, span);
             let y = (offset * i64::from(th) / span) as i32;
             let x = if edge == ScreenEdge::Right {
                 ENTRY_INSET_PX
@@ -164,7 +171,7 @@ pub fn resolve_crossing(
         }
         ScreenEdge::Bottom | ScreenEdge::Top => {
             let span = i64::from(target.width_dip.max(1));
-            let offset = i64::from(along_dip - target.x_dip).clamp(0, span);
+            let offset = i64::from(along_dip.saturating_sub(target.x_dip)).clamp(0, span);
             let x = (offset * i64::from(tw) / span) as i32;
             let y = if edge == ScreenEdge::Bottom {
                 ENTRY_INSET_PX
@@ -415,5 +422,29 @@ mod tests {
             &[far, near],
         ));
         assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn extreme_desk_coordinates_are_walls_not_overflows() {
+        // Persisted/UI desk coords are not range-checked on every
+        // path; i32 extremes must not panic or wrap into a seam.
+        let local = rect(i32::MAX - 100, i32::MIN + 100);
+        assert_eq!(
+            resolve_crossing(local, ScreenEdge::Right, MID, &[peer(i32::MIN, 0)]),
+            CrossingResolution::NoNeighbor
+        );
+        assert_eq!(
+            resolve_crossing(local, ScreenEdge::Bottom, MID, &[peer(0, i32::MAX)]),
+            CrossingResolution::NoNeighbor
+        );
+        let local = rect(i32::MIN + 100, i32::MAX - 100);
+        assert_eq!(
+            resolve_crossing(local, ScreenEdge::Left, MID, &[peer(i32::MAX, 0)]),
+            CrossingResolution::NoNeighbor
+        );
+        assert_eq!(
+            resolve_crossing(local, ScreenEdge::Top, MID, &[peer(0, i32::MIN)]),
+            CrossingResolution::NoNeighbor
+        );
     }
 }

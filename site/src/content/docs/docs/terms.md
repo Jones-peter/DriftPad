@@ -17,13 +17,13 @@ In practical terms, today that means:
 
 - **Windows is the reference platform.** Linux X11 has a backend, Linux Wayland input does not work yet, and macOS is untested on hardware with no installer. See the [support matrix](../support-matrix/).
 - **Builds are currently unsigned**, so Windows SmartScreen (and similar protections) will warn on first install. Verify the checksum and build provenance on the [install page](../install/), or build from source.
-- Stable and beta channels are being set up alongside the current continuous builds, which may change behaviour between versions. Update both computers together, and prefer the same channel on both.
+- Stable and beta channels are being set up alongside the current continuous builds, which may change behaviour between versions. Update all your systems together, and prefer the same channel on all of them.
 
 ## Your responsibilities
 
 - Only connect computers you own or are authorised to control, and only approve connection requests you expect. Approval on the **Get connected** computer is the security boundary — treat an unexpected prompt as a reason to decline.
-- Use DriftPad on networks you trust. It works on your local network only, with no account and no relay server (see the [Privacy Policy](../privacy/)), but anyone on that network can see that a DriftPad computer is present and ask to connect.
-- You are responsible for the files and clipboard content you share with the connected computer, and for complying with your organisation's policies if you use DriftPad at work. Managed-policy and audit tools exist for that; they do not make the decision for you.
+- Use DriftPad on networks you trust. It works on your local network only, with no account and no relay server (see the [Privacy Policy](../privacy/)), but anyone on that network can see that a DriftPad computer is present, whether it is busy, and ask to connect.
+- You are responsible for the files and clipboard content you share with connected systems, and for complying with your organisation's policies if you use DriftPad at work. Managed-policy and audit tools exist for that; they do not make the decision for you.
 
 ## No service, no account
 

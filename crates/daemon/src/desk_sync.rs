@@ -27,12 +27,22 @@
 //! a connect where both sides send their initial layout.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use driftpad_protocol::{
     ControlFrame, DeskLayoutStamp as WireStamp, DeskMonitorPlacement, MAX_DESK_COORD_DIP,
-    MonitorId, PeerId,
+    MAX_DESK_PLACEMENTS, MonitorId, PeerId,
 };
+
+/// How far ahead of this machine's clock a remote desk stamp may be
+/// before it is refused as poisoned. Last-writer-wins on a wall-clock
+/// stamp means one peer with a clock set years ahead (or a malicious
+/// stamp at `u64::MAX`) would win every future comparison: local
+/// edits could never propagate and desk sync would wedge forever.
+/// A day absorbs real LAN clock skew; anything beyond it is ignored
+/// (positions and stamp untouched) instead of applied.
+const MAX_DESK_STAMP_FUTURE_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
 
 use crate::config::{DaemonPersistentConfig, DeskLayoutStamp, DeskMonitorEntry};
 
@@ -126,6 +136,13 @@ pub fn build_desk_layout_update_for_peers(
     let local_id = PeerId(peer_id_hex_to_bytes(local_peer_id_hex)?);
     let effective = effective_stamp(stamp, local_peer_id_hex);
     let origin = PeerId(peer_id_hex_to_bytes(&effective.origin_peer_id_hex)?);
+    // Dedupe by (owner, monitor) and cap at the wire limit: the desk
+    // list can carry duplicates (a UI save with a re-keyed entry, a
+    // peer Hello repeating a monitor id, a hand-edited config), and
+    // the codec rejects duplicate/overflowing placements — which the
+    // session supervisor would surface as a link failure and a
+    // reconnect/approval loop instead of a skipped desk frame.
+    let mut seen: BTreeSet<([u8; 16], u32)> = BTreeSet::new();
     let placements: Vec<DeskMonitorPlacement> = desk_monitors
         .iter()
         .filter_map(|m| {
@@ -136,6 +153,9 @@ pub fn build_desk_layout_update_for_peers(
             } else {
                 return None;
             };
+            if !seen.insert((owner.0, m.monitor_id)) {
+                return None;
+            }
             Some(DeskMonitorPlacement {
                 owner_peer_id: owner,
                 monitor_id: MonitorId(m.monitor_id),
@@ -143,6 +163,7 @@ pub fn build_desk_layout_update_for_peers(
                 desk_y_dip: m.desk_y_dip.clamp(-MAX_DESK_COORD_DIP, MAX_DESK_COORD_DIP),
             })
         })
+        .take(MAX_DESK_PLACEMENTS)
         .collect();
     if placements.is_empty() {
         return None;
@@ -196,6 +217,15 @@ pub fn apply_desk_layout_update(
         .any(|p| p.owner_peer_id.0 == sender_bytes || p.owner_peer_id.0 == local_bytes)
     {
         return DeskLayoutApplyOutcome::Ignored("placement owner is not in this session");
+    }
+
+    // Refuse far-future stamps before they can poison the persisted
+    // last-writer-wins clock (see MAX_DESK_STAMP_FUTURE_SKEW_MS).
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if stamp.updated_at_unix_ms > now_ms.saturating_add(MAX_DESK_STAMP_FUTURE_SKEW_MS) {
+        return DeskLayoutApplyOutcome::Ignored("stamp too far in future");
     }
 
     let received = DeskLayoutStamp {
@@ -594,6 +624,45 @@ mod tests {
         assert!(!desk_positions_moved(&before, &registered));
         let dragged = vec![entry("local", 1, 0, 0), entry(B, 1, -1920, 0)];
         assert!(desk_positions_moved(&registered, &dragged));
+    }
+
+    #[test]
+    fn far_future_stamp_cannot_poison_desk_sync() {
+        // A peer with a clock years ahead (or a malicious u64::MAX
+        // stamp) must not win last-writer-wins forever: the update is
+        // ignored whole, so local edits keep propagating afterwards.
+        let a_desk = vec![entry("local", 1, 0, 0), entry(B, 1, -1920, 0)];
+        let mut b_cfg = config(
+            vec![entry("local", 1, 0, 0), entry(A, 1, 1920, 0)],
+            DeskLayoutStamp::default(),
+        );
+        let outcome = sync(a_desk, stamp(u64::MAX, A, u64::MAX), A, &mut b_cfg, B);
+        assert!(matches!(outcome, DeskLayoutApplyOutcome::Ignored(_)));
+        assert_eq!(pos(&b_cfg, A, 1), (1920, 0), "positions untouched");
+        assert_eq!(
+            b_cfg.desk_layout_stamp,
+            DeskLayoutStamp::default(),
+            "poisoned stamp not persisted"
+        );
+    }
+
+    #[test]
+    fn build_dedupes_duplicate_desk_entries() {
+        // Duplicate (owner, monitor) entries — re-keyed UI save, a
+        // Hello repeating a monitor id — must not reach the wire,
+        // where the codec would reject the whole frame.
+        let desk = vec![
+            entry("local", 1, 0, 0),
+            entry(B, 1, 1920, 0),
+            entry(B, 1, -1920, 0),
+            entry("local", 1, 500, 500),
+        ];
+        let frame = build_desk_layout_update(&desk, &stamp(1, A, 1), A, B).unwrap();
+        let ControlFrame::DeskLayoutUpdate { placements, .. } = frame else {
+            panic!("expected desk layout update");
+        };
+        assert_eq!(placements.len(), 2, "one placement per monitor");
+        assert_eq!(placements[1].desk_x_dip, 1920, "first entry wins");
     }
 
     #[test]
