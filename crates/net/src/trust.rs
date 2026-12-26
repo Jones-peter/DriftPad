@@ -915,6 +915,151 @@ impl PairingGate {
     }
 }
 
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Generates a random 6-digit decimal pairing code using OS entropy via `ring::rand`.
+///
+/// # Errors
+/// Returns [`NetError::Tls`] if the OS CSPRNG fails.
+pub fn generate_pairing_code() -> Result<String, NetError> {
+    let mut bytes = [0u8; 4];
+    ring_crypto_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| NetError::Tls("CSPRNG failure generating pairing code".to_owned()))?;
+    let val = u32::from_le_bytes(bytes) % 1_000_000;
+    Ok(format!("{val:06}"))
+}
+
+/// Custom `rustls` server certificate verifier enforcing pinned fingerprints (or temporary pairing).
+#[derive(Debug)]
+pub(crate) struct DriftpadServerCertVerifier {
+    trust_store: TrustStore,
+    allow_unpinned_for_pairing: bool,
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl DriftpadServerCertVerifier {
+    pub(crate) fn new(trust_store: TrustStore, allow_unpinned_for_pairing: bool) -> Self {
+        Self {
+            trust_store,
+            allow_unpinned_for_pairing,
+            supported: ring_crypto_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl ServerCertVerifier for DriftpadServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let fp = CertFingerprint::from_der(end_entity.as_ref());
+        if self.trust_store.is_trusted(&fp) || self.allow_unpinned_for_pairing {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "untrusted or revoked server certificate".to_owned(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Custom `rustls` client certificate verifier enforcing mTLS key pinning (or active pairing window).
+#[derive(Debug)]
+pub(crate) struct DriftpadClientCertVerifier {
+    trust_store: TrustStore,
+    pairing_gate: PairingGate,
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl DriftpadClientCertVerifier {
+    pub(crate) fn new(trust_store: TrustStore, pairing_gate: PairingGate) -> Self {
+        Self {
+            trust_store,
+            pairing_gate,
+            supported: ring_crypto_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl ClientCertVerifier for DriftpadClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        let fp = CertFingerprint::from_der(end_entity.as_ref());
+        if self.trust_store.is_trusted(&fp) || self.pairing_gate.accepts_unpinned() {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "untrusted or revoked client certificate".to_owned(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod pairing_gate_tests {
     use super::*;
@@ -1103,150 +1248,5 @@ mod pairing_gate_tests {
         assert_eq!(gate.active_code().as_deref(), Some("123456"));
         gate.consume();
         assert_eq!(gate.active_code(), None);
-    }
-}
-
-#[allow(deprecated)]
-pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// Generates a random 6-digit decimal pairing code using OS entropy via `ring::rand`.
-///
-/// # Errors
-/// Returns [`NetError::Tls`] if the OS CSPRNG fails.
-pub fn generate_pairing_code() -> Result<String, NetError> {
-    let mut bytes = [0u8; 4];
-    ring_crypto_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .map_err(|_| NetError::Tls("CSPRNG failure generating pairing code".to_owned()))?;
-    let val = u32::from_le_bytes(bytes) % 1_000_000;
-    Ok(format!("{val:06}"))
-}
-
-/// Custom `rustls` server certificate verifier enforcing pinned fingerprints (or temporary pairing).
-#[derive(Debug)]
-pub(crate) struct DriftpadServerCertVerifier {
-    trust_store: TrustStore,
-    allow_unpinned_for_pairing: bool,
-    supported: WebPkiSupportedAlgorithms,
-}
-
-impl DriftpadServerCertVerifier {
-    pub(crate) fn new(trust_store: TrustStore, allow_unpinned_for_pairing: bool) -> Self {
-        Self {
-            trust_store,
-            allow_unpinned_for_pairing,
-            supported: ring_crypto_provider().signature_verification_algorithms,
-        }
-    }
-}
-
-impl ServerCertVerifier for DriftpadServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let fp = CertFingerprint::from_der(end_entity.as_ref());
-        if self.trust_store.is_trusted(&fp) || self.allow_unpinned_for_pairing {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(
-                "untrusted or revoked server certificate".to_owned(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(message, cert, dss, &self.supported)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(message, cert, dss, &self.supported)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.supported.supported_schemes()
-    }
-}
-
-/// Custom `rustls` client certificate verifier enforcing mTLS key pinning (or active pairing window).
-#[derive(Debug)]
-pub(crate) struct DriftpadClientCertVerifier {
-    trust_store: TrustStore,
-    pairing_gate: PairingGate,
-    supported: WebPkiSupportedAlgorithms,
-}
-
-impl DriftpadClientCertVerifier {
-    pub(crate) fn new(trust_store: TrustStore, pairing_gate: PairingGate) -> Self {
-        Self {
-            trust_store,
-            pairing_gate,
-            supported: ring_crypto_provider().signature_verification_algorithms,
-        }
-    }
-}
-
-impl ClientCertVerifier for DriftpadClientCertVerifier {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
-    ) -> Result<ClientCertVerified, TlsError> {
-        let fp = CertFingerprint::from_der(end_entity.as_ref());
-        if self.trust_store.is_trusted(&fp) || self.pairing_gate.accepts_unpinned() {
-            Ok(ClientCertVerified::assertion())
-        } else {
-            Err(TlsError::General(
-                "untrusted or revoked client certificate".to_owned(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(message, cert, dss, &self.supported)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(message, cert, dss, &self.supported)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.supported.supported_schemes()
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        true
     }
 }
