@@ -5,12 +5,7 @@ For Jones (the maintainer). This file is the checklist for protecting
 and approving releases. Contributor-facing rules live in
 [../CONTRIBUTING.md](../CONTRIBUTING.md); vulnerability handling lives in
 [../SECURITY.md](../SECURITY.md); the release procedure itself lives in
-`docs/RELEASING.md`.
-
-> Note on workflow files: changes under `.github/workflows/` need a token
-> with the `workflow` scope. If a push there is rejected with 403, apply the
-> YAML from this file yourself in the GitHub web editor or with your own
-> credentials — the exact file contents are given below.
+[RELEASING.md](RELEASING.md).
 
 ## 1. One-time repository settings
 
@@ -33,9 +28,9 @@ security and analysis**). Enable:
 - [ ] **Secret scanning** and **Push protection** (blocks pushes that
       contain recognised secrets).
 - [ ] **Code scanning** — see §4.2. Prefer the advanced CodeQL workflow
-      below over "default setup" so Rust, TypeScript, and Actions are all
+      over "default setup" so Rust, TypeScript, and Actions are all
       covered with pinned actions; if you enable default setup instead, do
-      not also add the workflow.
+      not also use the workflow.
 
 ### 1.2 Branch protection for `main`
 
@@ -84,7 +79,7 @@ still need your approval, which is the point of the rule.
 
 Also protect release tags: **Settings → Tags → New rule**, pattern `v*`,
 so stable/beta tags cannot be moved or deleted casually. (The rolling
-`continuous` tag is force-moved by the release workflow by design — do not
+rolling `beta` tag is force-moved by the release workflow by design — do not
 protect that one.)
 
 ### 1.3 General settings worth setting
@@ -222,62 +217,18 @@ Then check the area-specific invariants (full list in CONTRIBUTING.md,
    commit messages. The public fix commit should describe the hardening
    without handing out an exploit recipe before users can update.
 
-## 4. Automation to add (exact YAML)
+## 4. Security automation
 
-Add these files yourself (workflow-scope token needed for
-`.github/workflows/*`). They are suggestions to paste as-is; the only
-follow-up is pinning action versions to full commit SHAs to match the
-existing workflows — Dependabot (§4.1) will then keep the pins updated.
+Three pieces of automation keep dependencies and code scanning current
+between manual reviews. Action versions are pinned to full commit SHAs,
+matching the existing workflows; Dependabot keeps those pins updated.
 
 ### 4.1 Dependabot version updates — `.github/dependabot.yml`
 
-This is not a workflow file, so it can go through a normal PR. It covers
-Cargo, pnpm (root workspace), and GitHub Actions, grouped to keep PR volume
-sane for a solo maintainer. Security updates are separate: enable them in
-§1.1 so vulnerable dependencies get PRs immediately, not weekly.
-
-```yaml
-version: 2
-updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    labels: ["dependencies", "rust"]
-    groups:
-      cargo-minor-patch:
-        update-types: ["minor", "patch"]
-    commit-message:
-      prefix: "chore(deps)"
-      include: "scope"
-
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    labels: ["dependencies", "javascript"]
-    groups:
-      npm-minor-patch:
-        update-types: ["minor", "patch"]
-    commit-message:
-      prefix: "chore(deps)"
-      include: "scope"
-
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 3
-    labels: ["dependencies", "ci"]
-    commit-message:
-      prefix: "chore(ci)"
-      include: "scope"
-```
+Covers Cargo, pnpm (root workspace), and GitHub Actions, grouped to keep
+PR volume sane for a solo maintainer, with weekly Monday runs and
+open-PR limits per ecosystem. Security updates are separate: enable them
+in §1.1 so vulnerable dependencies get PRs immediately, not weekly.
 
 Review Dependabot PRs with the same §2 checklist: read the changelog for
 major bumps, confirm `cargo deny` still passes (license/advisory changes),
@@ -293,57 +244,6 @@ published queries). After the first successful run, optionally add the
 `Analyze (…)` checks to the required status checks in §1.2 — only once you
 have seen them pass reliably, so a scanner outage cannot block merges.
 
-```yaml
-name: CodeQL
-
-on:
-  push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
-  schedule:
-    - cron: "27 4 * * 1" # Mondays 04:27 UTC
-
-permissions:
-  contents: read
-
-concurrency:
-  group: codeql-${{ github.ref }}
-  cancel-in-progress: true
-
-jobs:
-  analyze:
-    name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: rust
-            build-mode: none
-          - language: javascript-typescript
-            build-mode: none
-          - language: actions
-            build-mode: none
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
-        with:
-          category: "/language:${{ matrix.language }}"
-```
-
 Triage results under **Security → Code scanning**. Dismiss false positives
 with a written reason; never dismiss an alert in pairing, input, or file
 paths without understanding it.
@@ -355,57 +255,6 @@ between PRs. This weekly job re-checks `main` so a new RustSec advisory or
 npm vulnerability surfaces even in a quiet week. It only reads the repo;
 failures show up as a red run (enable failure notifications under your
 GitHub notification settings).
-
-```yaml
-name: Security audit
-
-on:
-  schedule:
-    - cron: "43 4 * * 1" # Mondays 04:43 UTC
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  cargo-deny:
-    name: Cargo deny (scheduled)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-          command-arguments: licenses advisories bans sources
-
-  pnpm-audit:
-    name: pnpm audit (scheduled)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: "pnpm"
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Audit production dependencies
-        run: pnpm audit --prod --audit-level high
-```
 
 When this fails: check whether the advisory affects DriftPad's actual use,
 bump the dependency (or document a time-boxed ignore in `deny.toml` with a
@@ -453,7 +302,7 @@ is verified on real machines, stable promotion as soon as the beta checks
 above pass — do not let the gate delay a security fix for weeks, and do
 not skip real-machine verification because it is urgent.
 
-## 6. Jones action list (summary)
+## 6. Maintainer setup checklist (summary)
 
 1. Enable private vulnerability reporting, Dependabot alerts + security
    updates, secret scanning + push protection (§1.1).
@@ -462,10 +311,8 @@ not skip real-machine verification because it is urgent.
    no force push/deletion (§1.2) — and a `v*` tag protection rule.
 3. Set Actions workflow permissions to read-only by default and require
    approval for fork workflow runs (§1.3).
-4. Add `.github/dependabot.yml` from §4.1 (normal PR is fine).
-5. Add `.github/workflows/codeql.yml` (§4.2) and
-   `.github/workflows/security-audit.yml` (§4.3) with your own
-   workflow-scope credentials; pin the action versions to full SHAs.
+4. Keep Dependabot (§4.1), CodeQL (§4.2), and the scheduled security
+   audit (§4.3) enabled, with action versions pinned to full SHAs.
 6. Confirm the issue templates and PR template render correctly on GitHub
    (New issue / New pull request) after this lands.
 7. Use §2 for every PR review and §5 before moving the stable pointer.
