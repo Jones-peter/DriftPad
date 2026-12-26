@@ -23,6 +23,6 @@ Open the **Desk** tab and snap the other computer against the edge it physically
 
 Screens with different resolutions and scaling factors (for example a 1920×1080 laptop at 125% next to a 3840×2160 display at 200%) are arranged in logical pixels, and pointer motion is scaled so the cursor travels a consistent physical distance and crossing heights stay aligned. Remote pointer speed and corner dead-zones (so you do not slip across while aiming for a close button) are adjustable in Settings.
 
-![Settings screen with remote pointer speed, corner dead-zone and return-control hotkey](../../../assets/screenshots/settings.png)
+![Settings screen with remote pointer speed, corner dead-zone and return-control hotkey](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/settings.png)
 
 *Settings: remote pointer speed, corner dead-zones and the return-control hotkey (`Ctrl+Alt+Shift+Esc`) live under Switching & Pointer.*
