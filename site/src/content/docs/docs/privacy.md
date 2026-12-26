@@ -1,0 +1,62 @@
+---
+title: Privacy Policy
+description: DriftPad works on your local network only — no account, no relay server, no telemetry or analytics.
+---
+
+_Last updated: 26 December 2026. This policy describes the DriftPad app and this website as they work today; if that changes, this page changes with it._
+
+DriftPad lets you share one mouse and keyboard between two computers on the same local network. It is built so that your input, clipboard and files never pass through anyone else's server — because there isn't one.
+
+## The short version
+
+- **No account.** There is no sign-up, login, or user profile.
+- **No relay server.** Sessions run directly between your two computers on your local network over an encrypted QUIC link (TLS 1.3, UDP 24800). DriftPad cannot connect computers on different networks.
+- **No telemetry or analytics.** The app contains no analytics, crash-reporting, advertising, or tracking code, and this website loads no analytics or tracking scripts. Nothing about how you use DriftPad is sent to the developer.
+- **Approval every time.** A session only starts when a person at the computer in **Get connected** mode approves the request — including requests from a computer that has connected before. Sessions are one-to-one; a computer already in a session is busy and refuses another connection.
+
+## What other computers on your network can see
+
+So the two computers can find each other, DriftPad advertises itself on your local network (mDNS, plus a broadcast beacon on UDP 24801). That advertisement contains only:
+
+- the computer's display name,
+- its 9-digit connection number (an identifier, not a password),
+- its mode (**Connect to systems** or **Get connected**) and whether it is busy,
+- the app/protocol version and capabilities, and the port it listens on.
+
+Anyone on the same local network can see that a DriftPad computer exists and what it is called. They cannot connect without approval on that computer. If your display name is something you would rather not broadcast on a shared network, change it, and only run DriftPad on networks you trust.
+
+## What crosses between the two connected computers
+
+Only after approval, and only between the two computers in the session, over the encrypted link:
+
+- mouse, keyboard and scroll input from the controlling computer,
+- clipboard text and images, in the direction you allow in Settings (bidirectional, send only, receive only, or off),
+- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when the other computer downloads it** from the network shelf. Files are only shared with the currently connected, approved peer; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
+
+## What is stored on your computer
+
+DriftPad stores its data locally, in its own app data folder on each computer:
+
+- **Device identity** — a locally generated Ed25519 key pair (`identity.json`) that identifies this computer. The private key never leaves the machine.
+- **Trusted peers** (`trusted_peers.json`) — the pinned keys and names of computers that have connected before, so the approval prompt can label them as already paired. This never skips approval, and you can revoke a peer at any time in the app or with `driftpad revoke`.
+- **Settings** — your preferences (desk layout, clipboard and file-sharing directions, pointer speed, and similar), plus any managed policy an administrator has set.
+- **Logs** — local diagnostic logs (`logs/driftpad.log`, rotated) and a tamper-evident audit log (`audit.jsonl`) recording connection, pairing, revocation, policy and file-transfer metadata (sanitized file name, size and BLAKE3 digest). Keystrokes, clipboard contents and file contents are never logged.
+
+Deleting DriftPad's app data folder removes this data. Uninstalling the app removes the program and, on Windows, the firewall rule its installer added.
+
+## When DriftPad contacts the internet
+
+Only when you ask it to:
+
+- **Checking for updates** in Settings contacts GitHub's API (`api.github.com`) to ask for the latest release, and downloading an update fetches the installer from GitHub. This happens when you press the button, not in the background, and sends no information about you or your computers beyond what any web request to GitHub carries (such as your IP address, which GitHub handles under its own privacy policy).
+- **Downloading DriftPad** — the installers, the one-line install scripts, and this website are hosted on GitHub (GitHub Pages / GitHub Releases). Visiting or downloading from them is subject to GitHub's privacy practices, including its server logs.
+
+There are no other network destinations. If you never check for updates, the app works entirely on your local network.
+
+## Children, changes, and contact
+
+DriftPad is a general-purpose utility, not directed at children, and it collects no personal data from anyone. If a future version changes any of the above — for example by adding an optional feature that uses a server — this policy will be updated before that version is released, and the change will be called out in the release notes.
+
+Questions about privacy: open an issue on [GitHub](https://github.com/Jones-peter/DriftPad/issues). DriftPad is developed by [Jones Peter](https://jonespeter.in).
+
+See also the [Terms of Use](../terms/).

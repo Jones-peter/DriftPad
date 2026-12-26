@@ -1,0 +1,13 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/jones-peter/DriftPad/security/advisories/new
+    about: >
+      Security problems must not be filed as public issues. Use GitHub
+      Security Advisories for a private report — see SECURITY.md.
+  - name: Documentation
+    url: https://jones-peter.github.io/DriftPad/
+    about: Install, pairing, firewall, permissions, and troubleshooting guides.
+  - name: Contributing guide
+    url: https://github.com/jones-peter/DriftPad/blob/main/CONTRIBUTING.md
+    about: Setup, build/test commands, and how to open a pull request.

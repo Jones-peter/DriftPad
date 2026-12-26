@@ -1,0 +1,284 @@
+name: Release Installers
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*" # stable vX.Y.Z and beta snapshots vX.Y.Z-beta.N
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "*.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+            bundle-paths: |
+              target/release/bundle/msi/*.msi
+              target/release/bundle/nsis/*.exe
+            tauri-args: --bundles msi,nsis
+            # WiX ProductVersion is numeric-only: no MSI for beta builds.
+            tauri-args-beta: --bundles nsis
+          - platform: Linux
+            os: ubuntu-22.04
+            bundle-paths: |
+              target/release/bundle/deb/*.deb
+              target/release/bundle/appimage/*.AppImage
+            tauri-args: --bundles deb,appimage
+            tauri-args-beta: --bundles deb,appimage
+          # macOS temporarily commented out due to GitHub macos-latest
+          # runner queue delays; re-enable later.
+          # - platform: macOS
+          #   os: macos-latest
+          #   bundle-paths: target/release/bundle/dmg/*.dmg
+          #   tauri-args: --bundles dmg
+          #   tauri-args-beta: --bundles dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve channel and verify version
+        id: channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            if [[ "$tag" != "v$version" ]]; then
+              echo "Tag $tag does not match VERSION ($version)." >&2
+              echo "Run: node scripts/bump-version.mjs ${tag#v} && commit, then re-tag." >&2
+              exit 1
+            fi
+            if [[ "$version" == *-beta.* ]]; then channel="beta"; else channel="stable"; fi
+          else
+            # Push to main: rolling beta prerelease, whatever VERSION says.
+            tag="beta"
+            channel="beta"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building DriftPad $version ($channel, tag $tag)"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify version files are in sync
+        run: node scripts/bump-version.mjs --check
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libfuse2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          shared-key: "release-${{ matrix.platform }}"
+          cache-all-crates: true
+
+      - name: Build installers
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          if [[ "${{ steps.channel.outputs.channel }}" == "beta" ]]; then
+            pnpm tauri build ${{ matrix.tauri-args-beta }}
+          else
+            pnpm tauri build ${{ matrix.tauri-args }}
+          fi
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: driftpad-installers-${{ matrix.platform }}
+          path: ${{ matrix.bundle-paths }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download installer artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: driftpad-installers-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve channel
+        id: channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            if [[ "$version" == *-beta.* ]]; then channel="beta"; else channel="stable"; fi
+          else
+            tag="beta"
+            channel="beta"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256SUMS.txt and version.json
+        shell: bash
+        env:
+          VERSION: ${{ steps.channel.outputs.version }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+          TAG: ${{ steps.channel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -type f \
+            \( -iname '*.exe' -o -iname '*.msi' -o -iname '*.deb' \
+              -o -iname '*.appimage' -o -iname '*.dmg' \) \
+            -printf '%f\0' | sort -z | xargs -0 -I{} sh -c '
+              file=$(find . -type f -name "$1" | head -n 1)
+              sha256sum "$file" | sed "s|  .*|  $1|"
+            ' _ {} > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          printf '{"version":"%s","channel":"%s","tag":"%s","commit":"%s"}\n' \
+            "$VERSION" "$CHANNEL" "$TAG" "$GITHUB_SHA" > version.json
+          cat version.json
+
+      - name: Generate GitHub SLSA Build Provenance Attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            release-assets/**/*.exe
+            release-assets/**/*.msi
+            release-assets/**/*.deb
+            release-assets/**/*.AppImage
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.channel.outputs.version }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+          TAG: ${{ steps.channel.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CHANNEL" == "stable" ]]; then
+            title="Driftpad $TAG"
+            notes="Official stable release $TAG of Driftpad. Includes SHA256SUMS.txt and GitHub SLSA build provenance attestations. Install: see https://jones-peter.github.io/DriftPad/docs/install/"
+          elif [[ "$TAG" == "beta" ]]; then
+            title="Driftpad $VERSION (beta)"
+            notes="Rolling beta prerelease from main (commit $GITHUB_SHA). For testing only; may be broken. Includes SHA256SUMS.txt and version.json."
+          else
+            title="Driftpad $VERSION (beta)"
+            notes="Beta snapshot $TAG for testing. Includes SHA256SUMS.txt and version.json."
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [[ "$CHANNEL" == "stable" ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "$title" --notes "$notes" --prerelease=false
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "$title" --notes "$notes" --prerelease
+            fi
+          else
+            if [[ "$CHANNEL" == "stable" ]]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "$title" --notes "$notes" --target "$GITHUB_SHA"
+            else
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "$title" --notes "$notes" --prerelease --target "$GITHUB_SHA"
+            fi
+          fi
+
+          mapfile -d '' -t assets < <(
+            find release-assets -type f \
+              \( -iname '*.exe' -o -iname '*.msi' -o -iname '*.deb' \
+                -o -iname '*.appimage' -o -iname '*.dmg' \
+                -o -name 'SHA256SUMS.txt' -o -name 'version.json' \) -print0
+          )
+          if (( ${#assets[@]} == 0 )); then
+            echo "No platform installers were produced." >&2
+            exit 1
+          fi
+
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --clobber "${assets[@]}"
+
+          # Remove stale assets from previous builds of a rolling release
+          # (old versioned file names must not linger on the beta tag).
+          while IFS= read -r existing; do
+            case "$existing" in
+              *.exe|*.msi|*.deb|*.AppImage|*.appimage|*.dmg|SHA256SUMS.txt|version.json)
+                if ! printf '%s\n' "${assets[@]##*/}" | grep -Fqx -- "$existing"; then
+                  gh release delete-asset "$TAG" "$existing" \
+                    --repo "$GITHUB_REPOSITORY" --yes
+                fi
+                ;;
+            esac
+          done < <(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name')
+
+          # Only the rolling beta tag moves; version tags are immutable.
+          if [[ "$TAG" == "beta" ]]; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/beta" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" \
+                -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/beta" -f sha="$GITHUB_SHA" >/dev/null
+            fi
+          fi

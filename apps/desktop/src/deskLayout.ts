@@ -22,12 +22,12 @@ export interface SharedSeam {
 }
 
 export type SettingCategory =
+  | "general"
   | "switching"
-  | "keyboard"
   | "clipboard"
   | "network"
   | "security"
-  | "appearance"
+  | "updates"
   | "diagnostics";
 
 export interface SettingCatalogItem {
@@ -353,4 +353,19 @@ export function mergeDeskMonitors(
       ? { ...m, desk_x_dip: existing.desk_x_dip, desk_y_dip: existing.desk_y_dip }
       : m;
   });
+}
+
+/**
+ * Monitors shown on the Desk page: this computer's displays plus the
+ * displays of the computer that is connected right now. Persisted
+ * entries for previously connected computers stay in the saved
+ * arrangement (so their position is remembered on reconnect) but are
+ * neither shown nor active while disconnected.
+ */
+export function visibleDeskMonitors(
+  monitors: DeskMonitorEntry[],
+  connectedPeerIds: readonly string[],
+): DeskMonitorEntry[] {
+  const connected = new Set(connectedPeerIds);
+  return monitors.filter((m) => m.is_local || connected.has(m.peer_id_hex));
 }

@@ -19,6 +19,18 @@ export type MascotPose =
   | "error" // offline / failed — drooped antenna, alert badge
   | "success"; // both hands up, check badge
 
+/** Consistent sizing tiers — use these, not ad-hoc pixel sizes. */
+export const MASCOT_SIZE = {
+  /** Inline in banners / rows (update banner, About, error notice). */
+  inline: 36,
+  /** Empty states (no devices, desk, transfers, settings search). */
+  empty: 64,
+  /** Approval modal. */
+  modal: 72,
+  /** Hero states (splash, waiting/get-connected, client-connected). */
+  hero: 80,
+} as const;
+
 interface MascotProps {
   pose?: MascotPose;
   size?: number;
@@ -250,7 +262,7 @@ const ARMS: Record<
   success: { left: "M37 56 Q27 47 22 38", leftHand: [21, 35], right: "M87 55 Q97 47 101 38", rightHand: [102, 35], wave: "right" },
 };
 
-export function Mascot({ pose = "idle", size = 96, className, title }: MascotProps) {
+export function Mascot({ pose = "idle", size = MASCOT_SIZE.empty, className, title }: MascotProps) {
   const rawId = useId().replace(/[^a-zA-Z0-9]/g, "");
   const clipId = `dp-mascot-clip-${rawId}`;
   const sweepId = `dp-mascot-sweep-${rawId}`;

@@ -3,6 +3,7 @@ import {
   fitDeskCanvas,
   mergeDeskMonitors,
   relativePosition,
+  visibleDeskMonitors,
   type DeskMonitorEntry,
 } from "./deskLayout";
 
@@ -110,5 +111,27 @@ describe("mergeDeskMonitors", () => {
 
   it("drops monitors the backend no longer reports", () => {
     expect(mergeDeskMonitors([local, peerAt(1920, 0)], [local])).toHaveLength(1);
+  });
+});
+
+describe("visibleDeskMonitors", () => {
+  it("hides previously connected computers while disconnected, keeping them persisted", () => {
+    const saved = [local, peerAt(1920, 0)];
+    expect(visibleDeskMonitors(saved, [])).toEqual([local]);
+    // The saved arrangement itself is untouched.
+    expect(saved).toHaveLength(2);
+  });
+
+  it("shows this computer plus the currently connected computer only", () => {
+    const other = mon({
+      key: "other:10",
+      peer_id_hex: "other",
+      machine_name: "Old ThinkPad",
+      monitor_id: 10,
+      desk_x_dip: -1920,
+      is_local: false,
+    });
+    const visible = visibleDeskMonitors([local, peerAt(1920, 0), other], ["peer"]);
+    expect(visible.map((m) => m.key)).toEqual(["local:1", "peer:10"]);
   });
 });

@@ -68,7 +68,7 @@ async fn send_motion_until_received(
 }
 
 #[tokio::test]
-async fn spake2_channel_bound_pairing_pins_keys_and_streams_kvm_traffic() {
+async fn spake2_channel_bound_pairing_pins_keys_and_streams_input_traffic() {
     let server_id = DeviceIdentity::generate("win-server").unwrap();
     let client_id = DeviceIdentity::generate("win-client").unwrap();
     let server_fp = server_id.fingerprint();

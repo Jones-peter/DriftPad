@@ -3,7 +3,7 @@ title: Getting Started
 description: Connect two computers on your local network — Connect to systems on one side, Get connected and approve on the other.
 ---
 
-DriftPad is an open-source software KVM for **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
+DriftPad is an open-source app to share one mouse and keyboard between **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
 
 Windows is the reference platform. Linux X11 has a backend; Linux Wayland input is not working yet, and macOS is untested on hardware with no installer (build from source). See the [support matrix](../support-matrix/).
 
@@ -18,6 +18,10 @@ A computer already in a session is **busy** and will not accept another connecti
 
 ## Connect two computers
 
+![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover.svg)
+
+*Discover: pick a mode — **Connect to systems** to control the other computer, or **Get connected** to let it control this one. Nearby systems appear on the radar and in the device list.*
+
 1. **Install DriftPad on both computers** from the [Download & Install](../install/) page, and put them on the same local network.
 2. On the computer to be controlled, choose **Get connected**. Note its 9-digit connection number — it identifies the computer, but grants nothing by itself.
 3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick the other computer from the nearby list or enter its 9-digit number. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
@@ -30,6 +34,10 @@ Then push the cursor through the shared edge — keyboard and clipboard follow. 
 
 - **Clipboard**: copy text or an image on one computer, paste on the other. Direction (bidirectional, send only, receive only, off) is set in Settings.
 - **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. The other connected computer sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
+
+![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
+
+*Transfers: the network shelf. Shared items show name and size only; the connected computer downloads what it needs.*
 
 ## If it does not connect
 

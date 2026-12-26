@@ -181,6 +181,11 @@ button {
   overflow-y: auto;
   overflow-x: hidden;
 }
+/* Startup update banner sits under the topbar; it renders nothing
+   when there is no update, so this margin never leaves a gap. */
+.dp-shell-main > .dp-notice {
+  margin: 0.75rem 1.6rem 0;
+}
 
 /* ---------- sidebar ---------- */
 .dp-sidebar {
@@ -3016,3 +3021,226 @@ button.dp-radar-tile:focus-visible {
   .dp-radar-pulse { animation: none; opacity: 0; }
   .dp-modal-backdrop, .dp-modal { animation: none; }
 }
+
+/* ---------- round 7: footer credit, desk empty state, iOS settings ---------- */
+.dp-status-credit {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: var(--dp-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dp-status-credit:hover {
+  color: var(--dp-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dp-desk-empty {
+  position: absolute;
+  left: 50%;
+  bottom: 1.1rem;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  width: min(560px, calc(100% - 2rem));
+  padding: 0.8rem 1rem;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid var(--dp-hairline);
+  border-radius: 10px;
+  box-shadow: var(--dp-shadow-card);
+  text-align: left;
+}
+.dp-desk-empty-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 730;
+  letter-spacing: -0.015em;
+}
+.dp-desk-empty-body {
+  margin: 0.15rem 0 0.55rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--dp-muted);
+}
+.dp-desk-empty > svg,
+.dp-desk-empty > img {
+  flex-shrink: 0;
+}
+
+/* iOS-style grouped inset lists (Settings only) */
+.dp-ios-detail .dp-group {
+  margin-bottom: 1.6rem;
+}
+.dp-ios-detail .dp-group-header {
+  padding: 0 0.9rem 0.45rem;
+}
+.dp-ios-detail .dp-group-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--dp-muted);
+}
+.dp-ios-detail .dp-group-surface {
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(16, 35, 72, 0.04);
+}
+.dp-ios-detail .dp-row {
+  position: relative;
+  padding: 0.62rem 0.9rem;
+  min-height: 52px;
+}
+.dp-ios-detail .dp-row + .dp-row {
+  border-top: none;
+}
+.dp-ios-detail .dp-row + .dp-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 3.65rem;
+  right: 0;
+  height: 1px;
+  background: var(--dp-hairline);
+}
+.dp-ios-detail .dp-icon-tile {
+  width: 29px;
+  height: 29px;
+  border-radius: 7px;
+}
+.dp-ios-detail .dp-row-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.dp-ios-detail .dp-row-desc {
+  font-size: 0.79rem;
+  line-height: 1.4;
+}
+.dp-ios-nav-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dp-ios-chevron {
+  display: inline-flex;
+  color: #b6bfce;
+  flex-shrink: 0;
+}
+.dp-ios-nav-btn[aria-current="page"] .dp-ios-chevron {
+  color: var(--dp-accent);
+}
+.dp-ios-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  color: var(--dp-muted);
+}
+.dp-ios-select {
+  appearance: none;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.88rem;
+  color: var(--dp-muted);
+  text-align: right;
+  padding: 0.25rem 0;
+  cursor: pointer;
+}
+.dp-ios-select:focus {
+  outline: none;
+  color: var(--dp-accent);
+}
+.dp-ios-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.dp-ios-slider-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.dp-ios-slider {
+  appearance: none;
+  width: 150px;
+  height: 4px;
+  border-radius: 999px;
+  background: #d4dae6;
+  cursor: pointer;
+}
+.dp-ios-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1px solid var(--dp-hairline);
+  box-shadow: 0 2px 6px rgba(16, 35, 72, 0.25);
+}
+.dp-ios-slider::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1px solid var(--dp-hairline);
+  box-shadow: 0 2px 6px rgba(16, 35, 72, 0.25);
+}
+.dp-ios-slider:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.dp-ios-value {
+  min-width: 52px;
+  text-align: right;
+  font-size: 0.85rem;
+  color: var(--dp-muted);
+}
+.dp-ios-action {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0.25rem 0;
+  font-family: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--dp-accent);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+.dp-ios-action:hover {
+  color: var(--dp-accent-hover);
+}
+.dp-brand-sub {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.18rem;
+  white-space: nowrap;
+  font-size: 0.76rem;
+  letter-spacing: 0.01em;
+}
+
+/* ---------- mascot placements (compact, one per state) ---------- */
+/* Inline mascot + text/buttons in banners and strip rows. */
+.dp-notice-with-mascot {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+/* Settings search empty state: mascot over the message. */
+.dp-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+}
+.dp-empty-state p { margin: 0; }

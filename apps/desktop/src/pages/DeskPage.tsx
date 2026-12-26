@@ -8,31 +8,48 @@ import {
 } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import { DeviceIllustration } from "../components/ui/Illustrations";
+import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import {
   computeDipDimensions,
   findSharedSeams,
   fitDeskCanvas,
   relativePosition,
   snapMonitorPosition,
+  visibleDeskMonitors,
   type DeskCanvasFit,
   type DeskMonitorEntry,
 } from "../deskLayout";
 import { t } from "../i18n";
 
 interface DeskPageProps {
+  /** Full persisted arrangement, including disconnected computers. */
   monitors: DeskMonitorEntry[];
+  /**
+   * Peer ids connected right now. Only this computer plus these
+   * peers are shown/active; saved positions for previously
+   * connected computers are kept in `monitors`, just hidden.
+   */
+  connectedPeerIds: string[];
   onMonitorsChange: (next: DeskMonitorEntry[]) => void;
   /** Flush the arrangement to disk now (drag end / keyboard nudge). */
   onMonitorsCommit?: () => void;
   onIdentify: () => void;
+  /** Jump to Discover to connect a computer (empty state). */
+  onGoHome?: () => void;
 }
 
 export function DeskPage({
   monitors,
+  connectedPeerIds,
   onMonitorsChange,
   onMonitorsCommit,
   onIdentify,
+  onGoHome,
 }: DeskPageProps) {
+  const visibleMonitors = useMemo(
+    () => visibleDeskMonitors(monitors, connectedPeerIds),
+    [monitors, connectedPeerIds],
+  );
   const stageRef = useRef<HTMLElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 960, height: 520 });
   // Fit is frozen for the duration of a drag so the canvas does not
@@ -51,8 +68,8 @@ export function DeskPage({
   }, []);
 
   const fit = useMemo(
-    () => dragFit ?? fitDeskCanvas(monitors, stageSize.width, stageSize.height),
-    [dragFit, monitors, stageSize],
+    () => dragFit ?? fitDeskCanvas(visibleMonitors, stageSize.width, stageSize.height),
+    [dragFit, visibleMonitors, stageSize],
   );
   const toPxX = (dip: number) => fit.offsetX + dip * fit.scale;
   const toPxY = (dip: number) => fit.offsetY + dip * fit.scale;
@@ -74,7 +91,7 @@ export function DeskPage({
     return () => window.clearInterval(id);
   }, [previewCursor]);
 
-  const seams = useMemo(() => findSharedSeams(monitors), [monitors]);
+  const seams = useMemo(() => findSharedSeams(visibleMonitors), [visibleMonitors]);
   const firstSeam = seams[0];
 
   const handleMonitorPointerDown = (mon: DeskMonitorEntry, e: PointerEvent<HTMLButtonElement>) => {
@@ -97,7 +114,7 @@ export function DeskPage({
       dragState.key,
       dragState.origX + dxDip,
       dragState.origY + dyDip,
-      monitors,
+      visibleMonitors,
     );
     onMonitorsChange(
       monitors.map((m) =>
@@ -123,7 +140,7 @@ export function DeskPage({
       mon.key,
       mon.desk_x_dip + dx,
       mon.desk_y_dip + dy,
-      monitors,
+      visibleMonitors,
     );
     onMonitorsChange(
       monitors.map((m) =>
@@ -139,7 +156,7 @@ export function DeskPage({
     setDragFit(null);
   };
 
-  const peerMonitors = monitors.filter((m) => !m.is_local);
+  const peerMonitors = visibleMonitors.filter((m) => !m.is_local);
 
   return (
     <main className="dp-page dp-desk-page">
@@ -152,7 +169,7 @@ export function DeskPage({
           <ActionButton size="sm" onClick={onIdentify}>
             {t("action.identify")}
           </ActionButton>
-          <ActionButton size="sm" onClick={() => setPreviewCursor((v) => !v)}>
+          <ActionButton size="sm" disabled={seams.length === 0} onClick={() => setPreviewCursor((v) => !v)}>
             {previewCursor ? t("action.stopPreview") : t("action.previewCursor")}
           </ActionButton>
         </div>
@@ -165,13 +182,13 @@ export function DeskPage({
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
       >
-        {monitors.map((mon, idx) => {
+        {visibleMonitors.map((mon, idx) => {
           const { widthDip, heightDip } = computeDipDimensions(
             mon.phys_width,
             mon.phys_height,
             mon.scale_percent,
           );
-          const relation = relativePosition(mon, monitors);
+          const relation = relativePosition(mon, visibleMonitors);
           return (
             <button
               key={mon.key}
@@ -215,6 +232,21 @@ export function DeskPage({
           );
         })}
 
+        {peerMonitors.length === 0 && (
+          <div className="dp-desk-empty" role="status">
+            <Mascot pose="empty" size={MASCOT_SIZE.empty} />
+            <div>
+              <h3 className="dp-desk-empty-title">{t("desk.emptyTitle")}</h3>
+              <p className="dp-desk-empty-body">{t("desk.emptyBody")}</p>
+              {onGoHome && (
+                <ActionButton variant="primary" size="sm" onClick={onGoHome}>
+                  {t("desk.emptyAction")}
+                </ActionButton>
+              )}
+            </div>
+          </div>
+        )}
+
         {seams.map((seam) => (
           <div
             key={seam.id}
@@ -257,7 +289,7 @@ export function DeskPage({
             <span className="dp-desk-relation-chip">{t("desk.noPeer")}</span>
           ) : (
             peerMonitors.map((mon) => {
-              const relation = relativePosition(mon, monitors);
+              const relation = relativePosition(mon, visibleMonitors);
               return (
                 <span key={mon.key} className="dp-desk-relation-chip">
                   <strong>{mon.machine_name}</strong>

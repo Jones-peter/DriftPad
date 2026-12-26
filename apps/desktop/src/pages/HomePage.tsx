@@ -19,7 +19,7 @@ import {
   SearchIcon,
 } from "../components/ui/Icons";
 import { DeviceIllustration, deviceVariantFor } from "../components/ui/Illustrations";
-import { Mascot } from "../components/ui/Mascot";
+import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import type { ToastKind } from "../components/ui/ToastStack";
 import type {
@@ -264,7 +264,7 @@ export function HomePage({
       <main className="dp-home dp-home--client">
         <section className="dp-client-card" role="status">
           <span className="dp-client-art" aria-hidden="true">
-            <Mascot pose="connected" size={84} />
+            <Mascot pose="connected" size={MASCOT_SIZE.hero} />
             <span className="dp-status-dot dp-status-dot--on dp-client-dot" />
           </span>
           <h2 className="dp-client-title">
@@ -350,7 +350,7 @@ export function HomePage({
           )}
           <section className="dp-getconnected" aria-label={t("home.modeGetConnected")}>
             <span className="dp-getconnected-logo" aria-hidden="true">
-              <Mascot pose={snapshot.quic_listening ? "idle" : "error"} size={76} />
+              <Mascot pose={snapshot.quic_listening ? "idle" : "error"} size={MASCOT_SIZE.hero} />
             </span>
             <h2 className="dp-getconnected-name">{snapshot.config.machine_name}</h2>
             <p className="dp-getconnected-sub">
@@ -393,7 +393,12 @@ export function HomePage({
         {modeToggle}
         {snapshot.quic_error && (
           <NoticeBanner tone="warn">
-            <strong>Listener error:</strong> {snapshot.quic_error}
+            <span className="dp-notice-with-mascot">
+              <Mascot pose="error" size={MASCOT_SIZE.inline} />
+              <span>
+                <strong>Listener error:</strong> {snapshot.quic_error}
+              </span>
+            </span>
           </NoticeBanner>
         )}
 
@@ -457,11 +462,12 @@ export function HomePage({
 
         {radarPeers.length === 0 ? (
           <div className="dp-devices-empty">
-            <Mascot pose="searching" size={64} />
+            <Mascot pose={snapshot.quic_listening ? "searching" : "error"} size={MASCOT_SIZE.empty} />
             <p>{t("home.devicesEmpty")}</p>
           </div>
         ) : visiblePeers.length === 0 ? (
           <div className="dp-devices-empty">
+            <Mascot pose="empty" size={MASCOT_SIZE.empty} />
             <p>{t("home.noMatchingDevices")}</p>
           </div>
         ) : (

@@ -8,7 +8,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "DriftPad",
-      description: "Open-source software KVM for two computers on one desk. Windows reference platform; Linux X11 backend; macOS untested.",
+      description: "Open-source app to share one mouse and keyboard between two computers on one desk. Windows reference platform; Linux X11 backend; macOS untested.",
       logo: {
         src: "./public/logo.svg",
         alt: "DriftPad",
@@ -35,6 +35,13 @@ export default defineConfig({
             { label: "Pairing & Trust Model", slug: "docs/pairing" },
             { label: "Firewall & Ports", slug: "docs/firewall" },
             { label: "Company Deployment", slug: "docs/company-deployment" },
+          ],
+        },
+        {
+          label: "Legal",
+          items: [
+            { label: "Privacy Policy", slug: "docs/privacy" },
+            { label: "Terms of Use", slug: "docs/terms" },
           ],
         },
         {

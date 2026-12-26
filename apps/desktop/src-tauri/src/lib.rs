@@ -75,16 +75,188 @@ impl DesktopBridgeState {
     }
 }
 
+/// Start-on-login registration. The OS registration is the source of
+/// truth (no config mirror): Windows `HKCU\...\Run`, a macOS
+/// LaunchAgent, or a Linux XDG autostart entry, each pointing at the
+/// current executable.
+#[cfg(any(target_os = "macos", test))]
+const AUTOSTART_LABEL: &str = "org.driftpad.desktop";
+
+fn autostart_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("could not locate Driftpad executable: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: never flash a console for a settings toggle.
+    std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("could not run reg.exe: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+const AUTOSTART_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(target_os = "windows")]
+fn autostart_enabled() -> Result<bool, String> {
+    let output = run_reg(&["query", AUTOSTART_RUN_KEY, "/v", "DriftPad"])?;
+    Ok(output.status.success())
+}
+
+#[cfg(target_os = "windows")]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    if enabled {
+        let exe = autostart_exe()?;
+        let value = format!("\"{}\"", exe.display());
+        let output = run_reg(&[
+            "add",
+            AUTOSTART_RUN_KEY,
+            "/v",
+            "DriftPad",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &value,
+            "/f",
+        ])?;
+        if !output.status.success() {
+            return Err("Windows refused the start-on-login registration.".to_owned());
+        }
+    } else {
+        // Deleting a missing value errors; that still means "off".
+        let _ = run_reg(&["delete", AUTOSTART_RUN_KEY, "/v", "DriftPad", "/f"])?;
+    }
+    autostart_enabled()
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("could not locate home directory")?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{AUTOSTART_LABEL}.plist")))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_plist(exe: &std::path::Path) -> String {
+    let escaped = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>Label</key>\n\t<string>{AUTOSTART_LABEL}</string>\n\
+         \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{escaped}</string>\n\t</array>\n\
+         \t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_enabled() -> Result<bool, String> {
+    Ok(launch_agent_path()?.exists())
+}
+
+#[cfg(target_os = "macos")]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    let path = launch_agent_path()?;
+    if enabled {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create LaunchAgents folder: {e}"))?;
+        }
+        std::fs::write(&path, launch_agent_plist(&autostart_exe()?))
+            .map_err(|e| format!("could not write LaunchAgent: {e}"))?;
+    } else if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("could not remove LaunchAgent: {e}"))?;
+    }
+    autostart_enabled()
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_desktop_path() -> Result<PathBuf, String> {
+    let config = dirs::config_dir().ok_or("could not locate config directory")?;
+    Ok(config.join("autostart").join("driftpad.desktop"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_desktop_entry(exe: &std::path::Path) -> String {
+    let escaped = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=DriftPad\n\
+         Comment=One mouse & keyboard across computers\n\
+         Exec=\"{escaped}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_enabled() -> Result<bool, String> {
+    Ok(autostart_desktop_path()?.exists())
+}
+
+#[cfg(target_os = "linux")]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    let path = autostart_desktop_path()?;
+    if enabled {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create autostart folder: {e}"))?;
+        }
+        std::fs::write(&path, linux_desktop_entry(&autostart_exe()?))
+            .map_err(|e| format!("could not write autostart entry: {e}"))?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("could not remove autostart entry: {e}"))?;
+    }
+    autostart_enabled()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn autostart_enabled() -> Result<bool, String> {
+    Err("Start on login is not supported on this platform.".to_owned())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn set_autostart(_enabled: bool) -> Result<bool, String> {
+    Err("Start on login is not supported on this platform.".to_owned())
+}
+
 #[tauri::command]
-async fn get_ui_snapshot(bridge: State<'_, DesktopBridgeState>) -> Result<IpcResponse, String> {
-    Ok(bridge.dispatch(DaemonCommand::GetUiSnapshot).await)
+fn get_autostart_enabled() -> Result<bool, String> {
+    autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    set_autostart(enabled)
+}
+
+#[tauri::command]
+async fn get_ui_snapshot(
+    bridge: State<'_, DesktopBridgeState>,
+) -> Result<serde_json::Value, String> {
+    // update_channel / connection_request_notifications are native
+    // daemon AppSettings fields, so the snapshot carries them as-is.
+    let response = bridge.dispatch(DaemonCommand::GetUiSnapshot).await;
+    serde_json::to_value(&response).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn save_ui_config(
     bridge: State<'_, DesktopBridgeState>,
-    config: DaemonPersistentConfig,
+    config: serde_json::Value,
 ) -> Result<IpcResponse, String> {
+    let config: DaemonPersistentConfig =
+        serde_json::from_value(config).map_err(|e| format!("invalid config: {e}"))?;
     // Desk live sync: a save that moved a monitor bumps the layout
     // stamp in the backend; broadcast the new arrangement to the
     // connected peer so both Desk pages show the same layout. The
@@ -571,11 +743,34 @@ fn open_downloads_folder() -> Result<(), String> {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let allowed = url.starts_with("https://github.com/Jones-peter/DriftPad")
-        || url.starts_with("https://jones-peter.github.io/DriftPad");
+        || url.starts_with("https://jones-peter.github.io/DriftPad")
+        || url == "https://jonespeter.in"
+        || url.starts_with("https://jonespeter.in/");
     if !allowed {
-        return Err("Only official Driftpad GitHub/docs URLs can be opened.".to_owned());
+        return Err("Only official Driftpad URLs can be opened.".to_owned());
     }
     driftpad_platform::open_url_in_browser(&url).map_err(|e| e.to_string())
+}
+
+/// Checks GitHub Releases for a newer DriftPad. `channel` is
+/// `"stable"`/`"beta"`; when omitted it comes from the persisted
+/// `settings.update_channel` config (default stable). See
+/// `driftpad_daemon::update` and docs/RELEASING.md.
+#[tauri::command]
+async fn check_for_update(
+    bridge: State<'_, DesktopBridgeState>,
+    channel: Option<String>,
+) -> Result<driftpad_daemon::update::UpdateInfo, String> {
+    let configured = bridge.embedded_state.effective_settings().update_channel;
+    let channel = driftpad_daemon::update::UpdateChannel::from_config_str(
+        channel.as_deref().or(Some(configured.as_str())),
+    );
+    tokio::task::spawn_blocking(move || {
+        driftpad_daemon::update::check_for_update(channel, env!("CARGO_PKG_VERSION"))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("update check task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -981,12 +1176,29 @@ pub fn run() -> Result<(), tauri::Error> {
             pick_files_for_transfer,
             open_downloads_folder,
             open_external_url,
+            check_for_update,
             download_and_install_update,
             list_live_peer_metrics,
             set_transfers_paused,
             trigger_panic_release,
             export_diagnostics_json,
             export_audit_log_json,
+            get_autostart_enabled,
+            set_autostart_enabled,
         ])
         .run(tauri::generate_context!())
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::{launch_agent_plist, linux_desktop_entry};
+    use std::path::Path;
+
+    #[test]
+    fn autostart_entries_point_at_the_executable() {
+        let exe = Path::new("/opt/DriftPad/driftpad-desktop");
+        assert!(launch_agent_plist(exe).contains("/opt/DriftPad/driftpad-desktop"));
+        assert!(launch_agent_plist(exe).contains("org.driftpad.desktop"));
+        assert!(linux_desktop_entry(exe).contains("Exec=\"/opt/DriftPad/driftpad-desktop\""));
+    }
 }

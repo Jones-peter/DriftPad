@@ -6,7 +6,7 @@ The shipped engine is **not** in `crates/daemon`. It is
 `apps/desktop/src-tauri/src/session_bridge.rs` (~1,570 lines): ServerHub,
 capture loop, edge-crossing graph routing, clipboard mesh, reconnect
 supervisor, transfer pacing. `crates/daemon` is config/audit/IPC state only;
-`driftpadd` never captures input or binds QUIC. Killing the GUI kills the KVM.
+`driftpadd` never captures input or binds QUIC. Killing the GUI ends input sharing.
 Moving the bridge into `crates/daemon` (so a headless/service mode is real)
 is the top structural task — do not claim service mode until then.
 
