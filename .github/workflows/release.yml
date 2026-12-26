@@ -60,22 +60,40 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Resolve channel and verify version
+      - name: Resolve channel and version
         id: channel
         shell: bash
         run: |
           set -euo pipefail
-          version="$(tr -d '[:space:]' < VERSION)"
+          file_version="$(tr -d '[:space:]' < VERSION)"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             tag="$GITHUB_REF_NAME"
-            if [[ "$tag" != "v$version" ]]; then
-              echo "Tag $tag does not match VERSION ($version)." >&2
-              echo "Run: node scripts/bump-version.mjs ${tag#v} && commit, then re-tag." >&2
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              # Stable: the tag is the source of truth. No manual VERSION
+              # edit needed — the sync step below rewrites VERSION and
+              # every synced file from the tag before building.
+              version="${tag#v}"
+              channel="stable"
+            elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+              # Beta snapshot tags keep the old rule: VERSION must match.
+              version="$file_version"
+              if [[ "$tag" != "v$version" ]]; then
+                echo "Tag $tag does not match VERSION ($version)." >&2
+                echo "Run: node scripts/bump-version.mjs ${tag#v} && commit, then re-tag." >&2
+                exit 1
+              fi
+              channel="beta"
+            else
+              echo "Invalid release tag: $tag (expected vX.Y.Z or vX.Y.Z-beta.N)" >&2
               exit 1
             fi
-            if [[ "$version" == *-beta.* ]]; then channel="beta"; else channel="stable"; fi
           else
-            # Push to main: rolling beta prerelease, whatever VERSION says.
+            # Push to main: rolling beta. The build number is the
+            # workflow run number, so every push is a newer beta
+            # (X.Y.Z-beta.<run>) with no manual version edit; the
+            # in-app updater compares beta numbers and offers it.
+            core="${file_version%%-beta.*}"
+            version="$core-beta.${{ github.run_number }}"
             tag="beta"
             channel="beta"
           fi
@@ -92,6 +110,15 @@ jobs:
         with:
           node-version: "24"
           cache: pnpm
+
+      # Stable tags and rolling beta: sync VERSION + Cargo workspace + package.json files +
+      # tauri.conf.json + site version + winget manifest from the tag, so
+      # the built installers and the in-app version carry the tag version
+      # even if the VERSION file in the repo still says something else.
+      # (Runner-local change only; nothing is committed back.)
+      - name: Sync version from tag / beta build number
+        if: steps.channel.outputs.channel == 'stable' || steps.channel.outputs.tag == 'beta'
+        run: node scripts/bump-version.mjs "${{ steps.channel.outputs.version }}"
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -163,11 +190,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(tr -d '[:space:]' < VERSION)"
+          file_version="$(tr -d '[:space:]' < VERSION)"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             tag="$GITHUB_REF_NAME"
-            if [[ "$version" == *-beta.* ]]; then channel="beta"; else channel="stable"; fi
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              # Stable: tag is the source of truth (the build job synced
+              # every version file from it), so version.json and the
+              # release title use the tag, not the repo's VERSION file.
+              version="${tag#v}"
+              channel="stable"
+            else
+              version="$file_version"
+              channel="beta"
+            fi
           else
+            # Rolling beta: same run-number version the build job used,
+            # so version.json and the release title carry it.
+            core="${file_version%%-beta.*}"
+            version="$core-beta.${{ github.run_number }}"
             tag="beta"
             channel="beta"
           fi
