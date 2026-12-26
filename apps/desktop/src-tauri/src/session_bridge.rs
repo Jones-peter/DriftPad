@@ -72,6 +72,14 @@ pub(crate) struct TransferProgressPayload {
     pub bytes_done: u64,
     pub total_bytes: u64,
     pub status: String,
+    /// Smoothed transfer rate in bytes/sec, when known (share
+    /// downloads/uploads compute it; `None` until sampled or for
+    /// plain file sends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
+    /// Estimated seconds remaining at `bytes_per_sec`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
 }
 
 /// Live per-peer link health and RTT telemetry surfaced to the Desktop UI.
@@ -2481,6 +2489,8 @@ impl ServerHub {
                                                         bytes_done: done,
                                                         total_bytes: total,
                                                         status: "transferring".to_owned(),
+                                                        bytes_per_sec: None,
+                                                        eta_secs: None,
                                                     },
                                                 );
                                             },
@@ -2501,6 +2511,8 @@ impl ServerHub {
                                                     bytes_done: 1,
                                                     total_bytes: 1,
                                                     status: "verified".to_owned(),
+                                                    bytes_per_sec: None,
+                                                    eta_secs: None,
                                                 },
                                             );
                                         }
@@ -2618,6 +2630,8 @@ impl ServerHub {
                                                                 bytes_done: 0,
                                                                 total_bytes: total,
                                                                 status: "transferring".to_owned(),
+                                                                bytes_per_sec: None,
+                                                                eta_secs: None,
                                                             },
                                                         );
                                                         match dc.open_file_stream().await {
@@ -2638,6 +2652,8 @@ impl ServerHub {
                                                                                 bytes_done: sent,
                                                                                 total_bytes: total,
                                                                                 status: "transferring".to_owned(),
+                                                                                bytes_per_sec: None,
+                                                                                eta_secs: None,
                                                                             },
                                                                         );
                                                                     },
@@ -2653,6 +2669,8 @@ impl ServerHub {
                                                                         bytes_done: if res.is_ok() { total } else { 0 },
                                                                         total_bytes: total,
                                                                         status: final_status.to_owned(),
+                                                                        bytes_per_sec: None,
+                                                                        eta_secs: None,
                                                                     },
                                                                 );
                                                             }
@@ -2666,6 +2684,8 @@ impl ServerHub {
                                                                         bytes_done: 0,
                                                                         total_bytes: total,
                                                                         status: "failed".to_owned(),
+                                                                        bytes_per_sec: None,
+                                                                        eta_secs: None,
                                                                     },
                                                                 );
                                                             }
@@ -2687,6 +2707,8 @@ impl ServerHub {
                                                             bytes_done: 0,
                                                             total_bytes: 0,
                                                             status: "failed".to_owned(),
+                                                            bytes_per_sec: None,
+                                                            eta_secs: None,
                                                         },
                                                     );
                                                 }
@@ -3355,6 +3377,8 @@ pub(crate) async fn run_client_session(
                                                 "transferring"
                                             }
                                             .to_owned(),
+                                            bytes_per_sec: None,
+                                            eta_secs: None,
                                         },
                                     );
                                 },
@@ -3375,6 +3399,8 @@ pub(crate) async fn run_client_session(
                                         bytes_done: 1,
                                         total_bytes: 1,
                                         status: "verified".to_owned(),
+                                        bytes_per_sec: None,
+                                        eta_secs: None,
                                     },
                                 );
                             }

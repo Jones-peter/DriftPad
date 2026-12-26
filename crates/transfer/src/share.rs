@@ -66,8 +66,11 @@ pub const MAX_SHARE_NAME_BYTES: usize = 255;
 pub const MAX_SHARE_FILES: usize = 10_000;
 /// Maximum total bytes of one shared item (16 TiB sanity cap).
 pub const MAX_SHARE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
-/// Maximum JSON frame bytes for a share message (a full 128-item list fits).
-pub const MAX_SHARE_FRAME_BYTES: usize = 256 * 1024;
+/// Maximum JSON frame bytes for a share message. Sized for the
+/// worst legitimate announce: 128 items each carrying a 64-peer
+/// allowed set for the relaying server (~350 KiB); at 256 KiB such
+/// a list silently failed to announce at all.
+pub const MAX_SHARE_FRAME_BYTES: usize = 512 * 1024;
 /// Maximum UTF-8 byte length of an owner/requester display name on the wire.
 pub const MAX_SHARE_OWNER_NAME_BYTES: usize = 64;
 /// Maximum entries returned by one browse request (one directory level).
@@ -78,6 +81,28 @@ pub const MAX_BROWSE_ENTRIES: usize = 500;
 /// with millions of children cannot stall the owner; anything past this
 /// also reports `truncated: true`.
 const MAX_BROWSE_SCAN: usize = 100_000;
+/// Maximum owners kept in the remote share cache. A relaying server
+/// could otherwise invent unbounded owners (128 items each) and grow
+/// memory without limit; a real network is at most a server plus
+/// `MAX_OUTBOUND_CLIENTS` (8) clients, so 32 leaves generous headroom.
+pub const MAX_REMOTE_SHARE_OWNERS: usize = 32;
+/// Maximum directory entries (folders) inside one zipped folder, on
+/// top of [`MAX_SHARE_FILES`]: empty folders count toward the zip
+/// entry total, so they need their own cap or a folder of a million
+/// empty directories becomes a zip/memory bomb.
+pub const MAX_SHARE_DIRS: usize = 10_000;
+/// Maximum text bytes returned by one preview request.
+pub const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
+/// Maximum image bytes returned by one preview request (the original
+/// file bytes, base64 on the wire: 128 KiB encodes to ~171 KiB,
+/// inside [`MAX_SHARE_FRAME_BYTES`]). Larger images must be
+/// downloaded; the owner never decodes/resizes untrusted media.
+pub const MAX_PREVIEW_IMAGE_BYTES: u64 = 128 * 1024;
+/// How far ahead of wall-clock a share-list revision may be. Revisions
+/// start at wall-clock millis and increment per change; a peer (or a
+/// relayed copy) claiming a far-future revision would otherwise pin
+/// the cache so every later legitimate announce looks stale.
+const MAX_REVISION_FUTURE_SKEW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Public description of one shared file or folder. Contains no local path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +163,32 @@ pub struct BrowseEntry {
     /// File size in bytes. `0` for folders (recursive sizes are not
     /// computed for a listing; the UI shows no size for folders).
     pub size_bytes: u64,
+}
+
+/// Bounded preview of one shared file, served without a download:
+/// a text excerpt ([`MAX_PREVIEW_TEXT_BYTES`]) or the original bytes
+/// of a small image ([`MAX_PREVIEW_IMAGE_BYTES`], base64). Exactly
+/// one of `text` / `data_base64` is set, matching `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharePreview {
+    /// `"text"` or `"image"`.
+    pub kind: String,
+    /// MIME type (`text/plain`, `image/png`, ...). Images are
+    /// magic-byte sniffed by the owner, never trusted from the name.
+    pub mime: String,
+    /// File base name (single sanitized segment).
+    pub file_name: String,
+    /// Full file size in bytes (may exceed the preview excerpt).
+    pub size_bytes: u64,
+    /// `true` when `text` is only the first part of the file.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Text excerpt when `kind == "text"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Base64 image bytes when `kind == "image"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
 }
 
 /// Messages exchanged on a dedicated share stream (`S1` preface).
@@ -225,6 +276,36 @@ pub enum ShareMessage {
         #[serde(default)]
         truncated: bool,
     },
+    /// Ask for a bounded preview of one shared file (see
+    /// [`SharePreview`]). Same authorisation as browse/download.
+    /// Old peers do not know this kind and drop the stream.
+    PreviewRequest {
+        /// Peer id hex of the system that shared the item.
+        owner_peer_id_hex: String,
+        /// [`SharedItemInfo::id`] of the shared item.
+        item_id: String,
+        /// File inside the shared item: `""` is the shared file
+        /// itself, `"a/b.txt"` a file inside a shared folder.
+        rel_path: String,
+        /// Set only by a relaying server vouching for the real
+        /// requester (same rule as [`ShareMessage::DownloadRequest`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_peer_id_hex: Option<String>,
+        /// Display name paired with `requester_peer_id_hex` (relay only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_name: Option<String>,
+    },
+    /// Owner's reply to a [`ShareMessage::PreviewRequest`].
+    PreviewResponse {
+        /// Whether a preview was served.
+        accepted: bool,
+        /// Human-readable rejection reason when `accepted == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The bounded preview when `accepted == true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<SharePreview>,
+    },
 }
 
 fn is_hex_id(value: &str, min_len: usize, max_len: usize) -> bool {
@@ -282,7 +363,12 @@ pub fn validate_shared_item(item: &SharedItemInfo) -> Result<(), TransferError> 
     }
     if let Some(allowed) = &item.allowed_peer_ids
         && (allowed.len() > MAX_SHARE_ALLOWED_PEERS
-            || allowed.iter().any(|id| !is_hex_id(id, 16, 64)))
+            || allowed.iter().any(|id| !is_hex_id(id, 16, 64))
+            || allowed
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != allowed.len())
     {
         return Err(TransferError::Protocol(
             "invalid share item allowed peer list".to_owned(),
@@ -310,17 +396,34 @@ pub fn validate_share_list(list: &ShareList) -> Result<(), TransferError> {
         ));
     }
     validate_owner_name(&list.owner_name)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if list.revision == 0 || list.revision > now_ms.saturating_add(MAX_REVISION_FUTURE_SKEW_MS) {
+        return Err(TransferError::Protocol(
+            "share list revision out of range".to_owned(),
+        ));
+    }
     if list.items.len() > MAX_SHARED_ITEMS {
         return Err(TransferError::Protocol(
             "share list exceeds item cap".to_owned(),
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_names = std::collections::BTreeSet::new();
     for item in &list.items {
         validate_shared_item(item)?;
         if !seen.insert(item.id.as_str()) {
             return Err(TransferError::Protocol(
                 "duplicate share item id".to_owned(),
+            ));
+        }
+        // Two items with the same (case-insensitive) name would
+        // download onto the same destination path and overwrite
+        // each other; the registry refuses to create such a list.
+        if !seen_names.insert(item.name.to_lowercase()) {
+            return Err(TransferError::Protocol(
+                "duplicate share item name".to_owned(),
             ));
         }
     }
@@ -371,6 +474,21 @@ pub fn authorize_browse(
     authorize_download(requester_connected_paired, item_exists, direction)
 }
 
+/// Pure authorisation decision for serving one preview request:
+/// exactly the browse/download rule (a preview leaks file content,
+/// so it is never more permissive than downloading).
+///
+/// # Errors
+/// Returns a static rejection reason suitable for
+/// [`ShareMessage::PreviewResponse`].
+pub fn authorize_preview(
+    requester_connected_paired: bool,
+    item_exists: bool,
+    direction: TransferPolicyDirection,
+) -> Result<(), &'static str> {
+    authorize_download(requester_connected_paired, item_exists, direction)
+}
+
 /// Whether `rel_path` is a syntactically safe share sub-path: `""` (the
 /// shared item root) or a sanitized `/`-separated relative path. This is
 /// only the syntax check; owners additionally canonicalize under the
@@ -414,7 +532,51 @@ pub fn validate_subpath_download_item(
     } else {
         rel_path.rsplit('/').next().unwrap_or(rel_path)
     };
-    item.name == base || item.name == format!("{base}.zip")
+    // The owner trims the stem so `<folder>.zip` fits the name cap;
+    // accept exactly that trimmed form too, or a maximum-length
+    // folder name could never be zip-downloaded.
+    item.name == base || item.name == format!("{base}.zip") || item.name == zip_file_name(base)
+}
+
+/// Validates an untrusted preview from the wire: kind/MIME allowlist,
+/// exactly one payload field, and the byte caps the owner promised.
+/// The caller additionally pins `file_name` to the requested file.
+#[must_use]
+pub fn validate_share_preview(preview: &SharePreview) -> bool {
+    if preview.file_name.len() > MAX_SHARE_NAME_BYTES
+        || sanitize_file_name(&preview.file_name).is_none()
+        || preview.size_bytes > MAX_SHARE_TOTAL_BYTES
+    {
+        return false;
+    }
+    match preview.kind.as_str() {
+        "text" => {
+            preview.mime == "text/plain"
+                && preview.data_base64.is_none()
+                && preview
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| text.len() <= MAX_PREVIEW_TEXT_BYTES)
+        }
+        "image" => {
+            matches!(
+                preview.mime.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+            ) && !preview.truncated
+                && preview.text.is_none()
+                && preview.size_bytes <= MAX_PREVIEW_IMAGE_BYTES
+                && preview.data_base64.as_ref().is_some_and(|data| {
+                    // Base64 of at most MAX_PREVIEW_IMAGE_BYTES, and
+                    // only the standard alphabet (the UI puts this
+                    // in a data: URL; nothing else may ride along).
+                    data.len() <= (MAX_PREVIEW_IMAGE_BYTES as usize).div_ceil(3) * 4
+                        && data
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Validates one incoming file offer against the item being downloaded.
@@ -533,11 +695,15 @@ impl ShareRegistry {
     /// the caller still applies connected+paired+file-access checks).
     #[must_use]
     pub fn access_allowed(&self, item_id: &str, peer_id_hex: &str) -> bool {
+        // Peer ids are canonical lowercase hex; normalize so a
+        // case-variant id can neither bypass a restriction nor be
+        // wrongly denied by one.
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
         self.items.get(item_id).is_some_and(|share| {
             share
                 .allowed_peers
                 .as_ref()
-                .is_none_or(|set| set.contains(peer_id_hex))
+                .is_none_or(|set| set.contains(&peer_id_hex))
         })
     }
 
@@ -556,7 +722,10 @@ impl ShareRegistry {
     /// (the currently connected file-access peers the caller supplies)
     /// so "everyone except X" is representable; systems that connect
     /// later are then not allowed until toggled on. Returns `false`
-    /// when the item is unknown.
+    /// when the item is unknown, the peer id is not a valid hex id,
+    /// or the explicit set is already at
+    /// [`MAX_SHARE_ALLOWED_PEERS`] and the peer cannot be added
+    /// (previously that silently no-opped while reporting success).
     pub fn set_access(
         &mut self,
         item_id: &str,
@@ -564,24 +733,49 @@ impl ShareRegistry {
         allowed: bool,
         materialize_from: &[String],
     ) -> bool {
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
+        if !is_hex_id(&peer_id_hex, 16, 64) {
+            return false;
+        }
         let Some(share) = self.items.get_mut(item_id) else {
             return false;
         };
-        let set = share.allowed_peers.get_or_insert_with(|| {
-            materialize_from
+        let was_restricted = share.allowed_peers.is_some();
+        if share.allowed_peers.is_none() {
+            let materialized: std::collections::BTreeSet<String> = materialize_from
                 .iter()
+                .map(|id| id.to_ascii_lowercase())
+                .filter(|id| is_hex_id(id, 16, 64))
                 .take(MAX_SHARE_ALLOWED_PEERS)
-                .cloned()
-                .collect()
-        });
-        if allowed {
-            if set.len() < MAX_SHARE_ALLOWED_PEERS {
-                set.insert(peer_id_hex.to_owned());
+                .collect();
+            // Refuse before materializing: a failed add must not
+            // silently turn an unrestricted item restricted.
+            if allowed
+                && !materialized.contains(&peer_id_hex)
+                && materialized.len() >= MAX_SHARE_ALLOWED_PEERS
+            {
+                return false;
+            }
+            share.allowed_peers = Some(materialized);
+        }
+        let Some(set) = share.allowed_peers.as_mut() else {
+            return false;
+        };
+        let changed = if allowed {
+            if set.contains(&peer_id_hex) {
+                false
+            } else if set.len() >= MAX_SHARE_ALLOWED_PEERS {
+                return false;
+            } else {
+                set.insert(peer_id_hex);
+                true
             }
         } else {
-            set.remove(peer_id_hex);
+            set.remove(&peer_id_hex)
+        };
+        if changed || !was_restricted {
+            self.revision = self.revision.saturating_add(1);
         }
-        self.revision = self.revision.saturating_add(1);
         true
     }
 
@@ -657,7 +851,24 @@ impl ShareRegistry {
     /// Returns [`TransferError`] when the path is missing, a symlink, has an
     /// unsafe name, or exceeds the item/file/size caps.
     pub async fn add_path(&mut self, path: &Path) -> Result<SharedItemInfo, TransferError> {
-        let canonical = fs::canonicalize(path).await?;
+        let (canonical, info) = scan_shared_path(path).await?;
+        self.add_scanned(canonical, info)
+    }
+
+    /// Registers an item scanned by [`scan_shared_path`]. Split from
+    /// [`ShareRegistry::add_path`] so callers holding the registry
+    /// behind a lock can scan/hash (potentially minutes for a large
+    /// file) without blocking browse/download/access checks.
+    ///
+    /// # Errors
+    /// Returns [`TransferError`] on the item cap or a duplicate
+    /// (case-insensitive) share name. Sharing the same path again
+    /// returns the existing item unchanged.
+    pub fn add_scanned(
+        &mut self,
+        canonical: PathBuf,
+        info: SharedItemInfo,
+    ) -> Result<SharedItemInfo, TransferError> {
         if let Some(existing) = self.items.values().find(|share| share.path == canonical) {
             return Ok(existing.info.clone());
         }
@@ -666,7 +877,16 @@ impl ShareRegistry {
                 "at most {MAX_SHARED_ITEMS} items can be shared at once"
             )));
         }
-        let info = scan_share_path(&canonical).await?;
+        if self
+            .items
+            .values()
+            .any(|share| share.info.name.eq_ignore_ascii_case(&info.name))
+        {
+            return Err(TransferError::Rejected(format!(
+                "another shared item is already named {}",
+                info.name
+            )));
+        }
         let id = new_item_id(&canonical, &info.name);
         let info = SharedItemInfo {
             id: id.clone(),
@@ -701,18 +921,23 @@ impl ShareRegistry {
         let Some(share) = self.items.get_mut(item_id) else {
             return Ok(None);
         };
-        let mut refreshed = SharedItemInfo {
+        let scanned = SharedItemInfo {
             id: item_id.to_owned(),
             ..scanned
         };
+        // Stored info never carries the allowed set (it lives in
+        // `allowed_peers`); previously refresh baked it into
+        // `share.info`, so `get()` could hand it to a download
+        // response if a caller forgot to strip it.
+        if share.info != scanned {
+            share.info = scanned.clone();
+            self.revision = self.revision.saturating_add(1);
+        }
+        let mut refreshed = scanned;
         refreshed.allowed_peer_ids = share
             .allowed_peers
             .as_ref()
             .map(|set| set.iter().cloned().collect());
-        if share.info != refreshed {
-            share.info = refreshed.clone();
-            self.revision = self.revision.saturating_add(1);
-        }
         Ok(Some(refreshed))
     }
 }
@@ -725,6 +950,29 @@ fn new_item_id(path: &Path, name: &str) -> String {
         .map_or(0, |d| d.as_nanos());
     let material = format!("{}:{name}:{nanos}:{counter}", path.display());
     blake3::hash(material.as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// Scans a local file/folder for sharing: rejects a symlinked item
+/// itself, canonicalizes, and returns `(canonical_path, info)` with
+/// the id left empty for [`ShareRegistry::add_scanned`].
+///
+/// # Errors
+/// Returns [`TransferError`] when the path is missing, a symlink,
+/// has an unsafe name, or exceeds the file/size caps.
+pub async fn scan_shared_path(path: &Path) -> Result<(PathBuf, SharedItemInfo), TransferError> {
+    // Reject a symlinked item itself before canonicalizing:
+    // canonicalize-first silently shared the link target under the
+    // target's name, defeating the scan's symlink check.
+    // (Symlinked *parent* components still resolve, e.g. /tmp.)
+    let meta = fs::symlink_metadata(path).await?;
+    if meta.file_type().is_symlink() {
+        return Err(TransferError::Rejected(
+            "symlinks cannot be shared".to_owned(),
+        ));
+    }
+    let canonical = fs::canonicalize(path).await?;
+    let info = scan_share_path(&canonical).await?;
+    Ok((canonical, info))
 }
 
 /// Scans a file/folder into public share info (id left empty for the caller).
@@ -771,10 +1019,20 @@ async fn scan_share_path(path: &Path) -> Result<SharedItemInfo, TransferError> {
     // relative path passes the receiver's sanitizer.
     let mut size_bytes = 0u64;
     let mut file_count = 0u64;
+    // Bound total scanned entries too: a folder of millions of
+    // empty directories/symlinks contains few files but would
+    // otherwise stall the scan (and every refresh) indefinitely.
+    let mut scanned = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 1)];
     while let Some((dir, depth)) = stack.pop() {
         let mut entries = fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
+            scanned = scanned.saturating_add(1);
+            if scanned > MAX_BROWSE_SCAN {
+                return Err(TransferError::Rejected(format!(
+                    "folder has more than {MAX_BROWSE_SCAN} entries"
+                )));
+            }
             let child = entry.path();
             let child_meta = fs::symlink_metadata(&child).await?;
             if child_meta.file_type().is_symlink() {
@@ -854,6 +1112,11 @@ impl RemoteShareCache {
     /// connection. Stale revisions (out-of-order announce streams) are
     /// ignored. Returns `true` when the cache changed.
     pub fn apply(&mut self, list: ShareList, via_peer_id_hex: &str) -> bool {
+        if !self.by_owner.contains_key(&list.owner_peer_id_hex)
+            && self.by_owner.len() >= MAX_REMOTE_SHARE_OWNERS
+        {
+            return false;
+        }
         if let Some(existing) = self.by_owner.get(&list.owner_peer_id_hex) {
             // Stale revisions are ignored no matter which link they
             // arrived over: announce streams are concurrent, and a
@@ -931,7 +1194,9 @@ impl RemoteShareCache {
 /// [`ShareMessage::DownloadResponse`], then streams every planned file with
 /// the resumable BLAKE3 engine. `item` is refreshed in place with the actual
 /// size/file-count/hash being served. Authorisation is the caller's job
-/// (see [`authorize_download`]).
+/// (see [`authorize_download`]); `still_authorized` is re-checked after
+/// planning/hashing, immediately before the accepted response, so a
+/// revoke/unshare that lands during that work stops the download.
 ///
 /// # Errors
 /// Returns a human-readable reason when the item cannot be read/planned or
@@ -943,6 +1208,7 @@ pub async fn serve_shared_item<S>(
     policy: &crate::engine::TransferPolicy,
     pacer: &TransferPacer,
     mut on_progress: impl FnMut(u64, u64),
+    still_authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<u64, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1013,9 +1279,14 @@ where
             reject!(err.to_string());
         }
     }
-    let total_bytes: u64 = plans.iter().map(|(_, offer)| offer.total_bytes).sum();
+    let total_bytes: u64 = plans.iter().fold(0u64, |acc, (_, offer)| {
+        acc.saturating_add(offer.total_bytes)
+    });
     if total_bytes > MAX_SHARE_TOTAL_BYTES {
         reject!("shared item exceeds the size cap".to_owned());
+    }
+    if !still_authorized() {
+        reject!("requester is no longer authorized for this shared item".to_owned());
     }
     item.size_bytes = total_bytes;
     item.file_count = if item.is_dir { plans.len() as u64 } else { 1 };
@@ -1058,7 +1329,9 @@ where
 ///
 /// # Errors
 /// Returns a human-readable reason on protocol, policy, traversal, or
-/// BLAKE3 failure; partial files are removed by the receiver engine.
+/// BLAKE3 failure. A `.driftpad.part` staging file may remain after a
+/// disconnect; re-downloading the same item resumes from it (the
+/// sender verifies the staged prefix hash before skipping bytes).
 pub async fn receive_shared_item<S>(
     stream: &mut S,
     item: &SharedItemInfo,
@@ -1074,9 +1347,22 @@ where
     if file_count > MAX_SHARE_FILES as u64 || item.size_bytes > MAX_SHARE_TOTAL_BYTES {
         return Err("shared item exceeds download caps".to_owned());
     }
+    // The offer count must be the item's own count: otherwise a
+    // hostile owner could omit zero-byte files (invisible in the
+    // byte total) or pad the stream with extra offers.
+    if file_count != item.file_count {
+        return Err("shared item file count does not match the download".to_owned());
+    }
     fs::create_dir_all(dest_root)
         .await
         .map_err(|err| err.to_string())?;
+    // A pre-planted symlink at the destination name would redirect
+    // every received file outside `dest_root`.
+    if let Ok(meta) = fs::symlink_metadata(dest_root.join(&item.name)).await
+        && meta.file_type().is_symlink()
+    {
+        return Err("download destination is a symlink; refusing to write through it".to_owned());
+    }
     if file_count == 0 {
         if item.is_dir {
             fs::create_dir_all(dest_root.join(&item.name))
@@ -1087,6 +1373,10 @@ where
         return Ok(0);
     }
     let mut received_base = 0u64;
+    // Duplicate offered paths (case-insensitively: Windows/macOS
+    // filesystems collide them) would silently overwrite an
+    // earlier file of the same download.
+    let mut seen_paths = std::collections::BTreeSet::new();
     for _ in 0..file_count {
         let mut current_file_total = 0u64;
         let base = received_base;
@@ -1097,11 +1387,13 @@ where
             policy,
             |offer| {
                 current_file_total = offer.total_bytes;
-                if validate_download_offer(offer, item, base) {
-                    Ok(())
-                } else {
-                    Err("offered file is outside the shared item".to_owned())
+                if !validate_download_offer(offer, item, base) {
+                    return Err("offered file is outside the shared item".to_owned());
                 }
+                if !seen_paths.insert(offer.relative_path.to_lowercase()) {
+                    return Err("offered file duplicates an earlier file".to_owned());
+                }
+                Ok(())
             },
             |_rel, done, _file_total| {
                 on_progress(base.saturating_add(done), total);
@@ -1244,6 +1536,229 @@ pub async fn browse_shared_item(
     Ok((entries, truncated))
 }
 
+/// Standard base64 encoding (preview image bytes on the wire).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// MIME type for an image extension, when the magic bytes agree.
+/// SVG is deliberately excluded: it is scriptable XML, not a raster
+/// image, and must never render from a preview data URL.
+fn sniff_image_mime(file_name: &str, bytes: &[u8]) -> Option<&'static str> {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ok = match ext.as_str() {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "bmp" => bytes.starts_with(b"BM"),
+        _ => return None,
+    };
+    ok.then_some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "image/bmp",
+    })
+}
+
+fn is_image_name(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+        })
+}
+
+/// Reads the bounded preview of one resolved regular file. Runs on a
+/// blocking thread; reads at most [`MAX_PREVIEW_IMAGE_BYTES`] + 1.
+fn preview_file_sync(
+    path: &Path,
+    file_name: &str,
+    policy: &crate::engine::TransferPolicy,
+) -> Result<SharePreview, String> {
+    use std::io::Read as _;
+
+    let mut file = open_file_no_follow(path)
+        .map_err(|_| "path no longer exists inside the shared item".to_owned())?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|err| format!("shared file could not be read: {err}"))?
+        .len();
+    if size_bytes > MAX_SHARE_TOTAL_BYTES {
+        return Err("shared file exceeds the size cap".to_owned());
+    }
+    // Preview must not bypass transfer policy (direction, per-file
+    // size cap, blocked extensions) that a download would hit.
+    let probe = TransferOffer {
+        transfer_id_hex: String::new(),
+        relative_path: file_name.to_owned(),
+        total_bytes: size_bytes,
+        blake3_hex: String::new(),
+        chunk_bytes: 0,
+    };
+    policy
+        .check_outgoing(&probe)
+        .map_err(|err| err.to_string())?;
+
+    let image = is_image_name(file_name);
+    if image && size_bytes > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(format!(
+            "image is too large to preview (over {} KiB); download it instead",
+            MAX_PREVIEW_IMAGE_BYTES / 1024
+        ));
+    }
+    let cap = if image {
+        MAX_PREVIEW_IMAGE_BYTES as usize
+    } else {
+        MAX_PREVIEW_TEXT_BYTES
+    };
+    let mut bytes = Vec::with_capacity(cap.min(64 * 1024));
+    file.by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("shared file could not be read: {err}"))?;
+
+    if image {
+        if bytes.len() as u64 > MAX_PREVIEW_IMAGE_BYTES {
+            return Err("image is too large to preview; download it instead".to_owned());
+        }
+        let mime = sniff_image_mime(file_name, &bytes)
+            .ok_or_else(|| "file content does not match its image type".to_owned())?;
+        return Ok(SharePreview {
+            kind: "image".to_owned(),
+            mime: mime.to_owned(),
+            file_name: file_name.to_owned(),
+            size_bytes,
+            truncated: false,
+            text: None,
+            data_base64: Some(base64_encode(&bytes)),
+        });
+    }
+
+    let truncated = bytes.len() > MAX_PREVIEW_TEXT_BYTES;
+    bytes.truncate(MAX_PREVIEW_TEXT_BYTES);
+    // Strict UTF-8, allowing only a multi-byte character cut by
+    // the excerpt cap; binary content is not previewable as text.
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.to_owned(),
+        Err(err) if err.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned()
+        }
+        Err(_) => return Err("this file type cannot be previewed".to_owned()),
+    };
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err("this file type cannot be previewed".to_owned());
+    }
+    Ok(SharePreview {
+        kind: "text".to_owned(),
+        mime: "text/plain".to_owned(),
+        file_name: file_name.to_owned(),
+        size_bytes,
+        truncated,
+        text: Some(text),
+        data_base64: None,
+    })
+}
+
+/// Serves a bounded preview of one file inside a shared item
+/// (`rel_path == ""` previews the shared file itself): a text
+/// excerpt or a small image's original bytes, without downloading
+/// the file. Authorisation is the caller's job (see
+/// [`authorize_preview`]); policy (direction/size/blocked
+/// extensions) is checked here exactly as for a download.
+///
+/// # Errors
+/// Returns a human-readable reason when the path is invalid, not a
+/// file, policy refuses, or the content is not previewable
+/// (binary, oversized image, magic/extension mismatch).
+pub async fn preview_shared_item(
+    root: &Path,
+    rel_path: &str,
+    policy: &crate::engine::TransferPolicy,
+) -> Result<SharePreview, String> {
+    let resolved = resolve_shared_subpath(root, rel_path).await?;
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.len() <= MAX_SHARE_NAME_BYTES)
+        .and_then(sanitize_file_name)
+        .ok_or_else(|| "path inside the shared item has an unsafe name".to_owned())?
+        .to_owned();
+    let policy = policy.clone();
+    tokio::task::spawn_blocking(move || preview_file_sync(&resolved, &file_name, &policy))
+        .await
+        .map_err(|_| "preview failed".to_owned())?
+}
+
+/// Opens a regular file without following a final-component symlink
+/// (or Windows reparse point), closing the check-then-open race
+/// where a planned shared file is swapped for a symlink to outside
+/// the shared root between planning and reading.
+fn open_file_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW (Linux 0400000, macOS 0x0100).
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(0o400_000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself, then
+        // the metadata check below refuses it.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// One planned zip: directory entry names (including the top folder and
 /// empty sub-folders) and files with traversal-safe entry names.
 #[derive(Debug)]
@@ -1256,7 +1771,9 @@ struct ZipPlan {
 /// Walks `folder` planning a zip whose entries live under `top_name/`.
 /// Symlinks and unsanitizable segments are skipped (never followed),
 /// depth is capped like the manifest scan, and the shared-item file
-/// count / total size caps apply.
+/// count / total size caps apply. Directory entries are capped too
+/// ([`MAX_SHARE_DIRS`]): empty folders are zip entries, so an
+/// uncapped count is a memory/zip bomb.
 async fn plan_zip(folder: &Path, top_name: &str) -> Result<ZipPlan, String> {
     let mut plan = ZipPlan {
         dirs: vec![top_name.to_owned()],
@@ -1275,6 +1792,11 @@ async fn plan_zip(folder: &Path, top_name: &str) -> Result<ZipPlan, String> {
             .await
             .map_err(|err| format!("shared folder could not be read: {err}"))?
         {
+            if children.len() >= MAX_BROWSE_SCAN {
+                return Err(format!(
+                    "folder has more than {MAX_BROWSE_SCAN} entries in one directory"
+                ));
+            }
             children.push(entry.path());
         }
         children.sort();
@@ -1298,6 +1820,9 @@ async fn plan_zip(folder: &Path, top_name: &str) -> Result<ZipPlan, String> {
             }
             if meta.is_dir() {
                 if depth + 1 < MAX_RELATIVE_PATH_DEPTH {
+                    if plan.dirs.len() >= MAX_SHARE_DIRS {
+                        return Err(format!("folder has more than {MAX_SHARE_DIRS} sub-folders"));
+                    }
                     plan.dirs.push(entry_name.clone());
                     stack.push((child, entry_name, depth + 1));
                 }
@@ -1319,8 +1844,14 @@ async fn plan_zip(folder: &Path, top_name: &str) -> Result<ZipPlan, String> {
 }
 
 /// Writes the planned zip (deflate) to `dest`, reporting input bytes
-/// copied. Runs on a blocking thread; a file that changes size while
-/// zipping is copied as-is (the zip CRC still matches its contents).
+/// copied. Runs on a blocking thread. Each file must still be a
+/// regular non-symlink file of exactly its planned size: a file
+/// swapped for a symlink, or growing while zipping, aborts instead
+/// of leaking outside content or filling the disk past the caps
+/// the plan was checked against. Entry timestamps are fixed at the
+/// zip epoch so rebuilding an unchanged folder produces identical
+/// bytes, which is what lets a disconnected zip download resume
+/// from its `.driftpad.part` staging file.
 fn build_zip_file(
     plan: &ZipPlan,
     dest: &Path,
@@ -1328,11 +1859,17 @@ fn build_zip_file(
 ) -> Result<(), String> {
     use std::io::{Read, Write};
 
-    let file = std::fs::File::create(dest)
+    // create_new: never truncate/follow a pre-planted file or
+    // symlink at the temp path.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
         .map_err(|err| format!("could not create temporary zip: {err}"))?;
     let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
         .large_file(true);
     for dir in &plan.dirs {
         writer
@@ -1342,24 +1879,38 @@ fn build_zip_file(
     let mut copied = 0u64;
     on_progress(0, plan.total_input_bytes);
     let mut buf = vec![0u8; 64 * 1024];
-    for (src, entry_name, _) in &plan.files {
+    for (src, entry_name, planned_size) in &plan.files {
         writer
             .start_file(entry_name.clone(), options)
             .map_err(|err| format!("could not write zip: {err}"))?;
-        let mut input = std::fs::File::open(src)
+        let mut input = open_file_no_follow(src)
             .map_err(|err| format!("shared file could not be read: {err}"))?;
+        let mut file_copied = 0u64;
         loop {
+            // Read at most one byte past the planned size so growth
+            // is detected without copying unbounded data.
+            let remaining = planned_size.saturating_sub(file_copied);
+            let want = usize::try_from(remaining.saturating_add(1))
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
             let read = input
-                .read(&mut buf)
+                .read(&mut buf[..want])
                 .map_err(|err| format!("shared file could not be read: {err}"))?;
             if read == 0 {
                 break;
+            }
+            file_copied = file_copied.saturating_add(read as u64);
+            if file_copied > *planned_size {
+                return Err("shared file changed size while zipping; try again".to_owned());
             }
             writer
                 .write_all(&buf[..read])
                 .map_err(|err| format!("could not write zip: {err}"))?;
             copied = copied.saturating_add(read as u64);
             on_progress(copied, plan.total_input_bytes);
+        }
+        if file_copied != *planned_size {
+            return Err("shared file changed size while zipping; try again".to_owned());
         }
     }
     let mut inner = writer
@@ -1414,6 +1965,7 @@ where
 /// Returns a human-readable reason (also sent as the rejection
 /// response) when the sub-path is invalid, policy refuses, zipping
 /// fails, or the stream fails mid-download.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_shared_download<S>(
     stream: &mut S,
     path: &Path,
@@ -1422,18 +1974,41 @@ pub async fn serve_shared_download<S>(
     policy: &crate::engine::TransferPolicy,
     pacer: &TransferPacer,
     on_progress: impl FnMut(u64, u64) + Send + 'static,
+    still_authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<u64, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match rel_path {
-        None => serve_shared_item(stream, path, item, policy, pacer, on_progress).await,
+        None => {
+            serve_shared_item(
+                stream,
+                path,
+                item,
+                policy,
+                pacer,
+                on_progress,
+                still_authorized,
+            )
+            .await
+        }
         Some(rel) => {
-            serve_shared_subpath(stream, path, item, rel, policy, pacer, on_progress).await
+            serve_shared_subpath(
+                stream,
+                path,
+                item,
+                rel,
+                policy,
+                pacer,
+                on_progress,
+                still_authorized,
+            )
+            .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_shared_subpath<S>(
     stream: &mut S,
     path: &Path,
@@ -1442,6 +2017,7 @@ async fn serve_shared_subpath<S>(
     policy: &crate::engine::TransferPolicy,
     pacer: &TransferPacer,
     mut on_progress: impl FnMut(u64, u64) + Send + 'static,
+    still_authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<u64, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1482,8 +2058,14 @@ where
         if offer.relative_path != base_name {
             reject!("shared file has an unsafe name".to_owned());
         }
+        if offer.total_bytes > MAX_SHARE_TOTAL_BYTES {
+            reject!("shared file exceeds the size cap".to_owned());
+        }
         if let Err(err) = policy.check_outgoing(&offer) {
             reject!(err.to_string());
+        }
+        if !still_authorized() {
+            reject!("requester is no longer authorized for this shared item".to_owned());
         }
         item.name = base_name;
         item.is_dir = false;
@@ -1539,6 +2121,15 @@ where
         std::process::id(),
         new_item_id(&resolved, &zip_name)
     ));
+    // Removed on every exit path, including future cancellation
+    // (disconnect mid-zip/serve previously orphaned the temp zip).
+    struct TempZipGuard(PathBuf);
+    impl Drop for TempZipGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _zip_guard = TempZipGuard(zip_path.clone());
     let total_input = plan.total_input_bytes;
     on_progress(0, total_input);
     let zip_dest = zip_path.clone();
@@ -1554,23 +2145,14 @@ where
     .await;
     let mut on_progress = match std::sync::Arc::try_unwrap(progress) {
         Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
-        Err(_) => {
-            let _ = fs::remove_file(&zip_path).await;
-            reject!("could not build zip".to_owned());
-        }
+        Err(_) => reject!("could not build zip".to_owned()),
     };
     match built {
         Ok(Ok(())) => {}
-        Ok(Err(reason)) => {
-            let _ = fs::remove_file(&zip_path).await;
-            reject!(reason);
-        }
-        Err(_) => {
-            let _ = fs::remove_file(&zip_path).await;
-            reject!("could not build zip".to_owned());
-        }
+        Ok(Err(reason)) => reject!(reason),
+        Err(_) => reject!("could not build zip".to_owned()),
     }
-    let result = serve_zip_file(
+    serve_zip_file(
         stream,
         &zip_path,
         &zip_name,
@@ -1578,13 +2160,13 @@ where
         policy,
         pacer,
         &mut on_progress,
+        still_authorized,
     )
-    .await;
-    let _ = fs::remove_file(&zip_path).await;
-    result
+    .await
 }
 
 /// Sends the built zip as the single file of an accepted download.
+#[allow(clippy::too_many_arguments)]
 async fn serve_zip_file<S>(
     stream: &mut S,
     zip_path: &Path,
@@ -1593,6 +2175,7 @@ async fn serve_zip_file<S>(
     policy: &crate::engine::TransferPolicy,
     pacer: &TransferPacer,
     on_progress: &mut (impl FnMut(u64, u64) + Send),
+    still_authorized: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<u64, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1618,6 +2201,11 @@ where
     if let Err(err) = policy.check_outgoing(&offer) {
         write_download_rejection(stream, &err.to_string()).await;
         return Err(err.to_string());
+    }
+    if !still_authorized() {
+        let reason = "requester is no longer authorized for this shared item";
+        write_download_rejection(stream, reason).await;
+        return Err(reason.to_owned());
     }
     item.name = zip_name.to_owned();
     item.is_dir = false;
@@ -1985,6 +2573,7 @@ mod tests {
                 &policy,
                 &pacer,
                 |_, _| {},
+                &|| true,
             )
             .await
         });
@@ -2270,6 +2859,7 @@ mod tests {
                 &TransferPolicy::default(),
                 &pacer,
                 |_, _| {},
+                &|| true,
             )
             .await
         });
@@ -2389,6 +2979,7 @@ mod tests {
                 &policy,
                 &TransferPacer::new(),
                 |_, _| {},
+                &|| true,
             )
             .await
         });
@@ -2457,6 +3048,192 @@ mod tests {
         assert!(result.is_err(), "traversal offer must be rejected");
         assert!(sender.await.unwrap().is_err());
         assert!(!dest.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn preview_text_image_and_rejections_are_bounded() {
+        use super::{
+            MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, preview_shared_item,
+            validate_share_preview,
+        };
+        use crate::engine::TransferPolicy;
+        let (root, folder) = browse_fixture("preview");
+        // Long text: excerpt capped + truncated flag.
+        std::fs::write(
+            folder.join("long.txt"),
+            "a".repeat(MAX_PREVIEW_TEXT_BYTES + 100),
+        )
+        .unwrap();
+        // Small PNG (magic + padding) and a fake one.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[7u8; 100]);
+        std::fs::write(folder.join("pic.png"), &png).unwrap();
+        std::fs::write(folder.join("fake.png"), b"not a png").unwrap();
+        std::fs::write(folder.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(
+            folder.join("big.png"),
+            vec![0u8; (MAX_PREVIEW_IMAGE_BYTES + 1) as usize],
+        )
+        .unwrap();
+
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let policy = TransferPolicy::default();
+
+        let preview = preview_shared_item(&path, "README.md", &policy)
+            .await
+            .unwrap();
+        assert_eq!(preview.kind, "text");
+        assert_eq!(preview.text.as_deref(), Some("hello"));
+        assert!(!preview.truncated);
+        assert!(validate_share_preview(&preview));
+
+        let preview = preview_shared_item(&path, "long.txt", &policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.text.as_ref().map(String::len),
+            Some(MAX_PREVIEW_TEXT_BYTES)
+        );
+        assert!(preview.truncated);
+
+        let preview = preview_shared_item(&path, "pic.png", &policy)
+            .await
+            .unwrap();
+        assert_eq!(preview.kind, "image");
+        assert_eq!(preview.mime, "image/png");
+        assert!(preview.data_base64.is_some());
+        assert!(validate_share_preview(&preview));
+
+        for bad in ["fake.png", "blob.bin", "big.png", "../secret.txt", "src"] {
+            assert!(
+                preview_shared_item(&path, bad, &policy).await.is_err(),
+                "{bad} must not preview"
+            );
+        }
+        // Blocked-extension policy applies to preview too.
+        let policy = TransferPolicy {
+            blocked_extensions: vec!["md".to_owned()],
+            ..TransferPolicy::default()
+        };
+        assert!(
+            preview_shared_item(&path, "README.md", &policy)
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_duplicate_names_and_symlink_items() {
+        let root = std::env::temp_dir().join(format!("driftpad-share-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/report.txt"), b"one").unwrap();
+        std::fs::write(root.join("b/REPORT.txt"), b"two").unwrap();
+        let mut registry = ShareRegistry::new();
+        registry.add_path(&root.join("a/report.txt")).await.unwrap();
+        assert!(
+            registry.add_path(&root.join("b/REPORT.txt")).await.is_err(),
+            "same download name (case-insensitive) must be refused"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("a/report.txt"), root.join("link.txt")).unwrap();
+            assert!(registry.add_path(&root.join("link.txt")).await.is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn share_list_revision_and_cache_owners_are_bounded() {
+        use super::MAX_REMOTE_SHARE_OWNERS;
+        let owner = "b".repeat(32);
+        let mut future = list(&owner, u64::MAX, vec![]);
+        assert!(validate_share_list(&future).is_err());
+        future.revision = 0;
+        assert!(validate_share_list(&future).is_err());
+
+        let mut cache = RemoteShareCache::new();
+        for i in 0..MAX_REMOTE_SHARE_OWNERS {
+            assert!(cache.apply(list(&format!("{i:032x}"), 1, vec![]), &owner));
+        }
+        assert!(
+            !cache.apply(list(&"f".repeat(32), 1, vec![]), &owner),
+            "owner cap must refuse invented owners"
+        );
+        // Existing owners still update at the cap.
+        assert!(cache.apply(
+            list(
+                &format!("{:032x}", 0),
+                2,
+                vec![item(&"c".repeat(32), "x.txt")]
+            ),
+            &owner
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_access_full_set_fails_without_materializing() {
+        use super::MAX_SHARE_ALLOWED_PEERS;
+        let (root, folder) = browse_fixture("access-full");
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let materialize: Vec<String> = (0..MAX_SHARE_ALLOWED_PEERS)
+            .map(|i| format!("{i:032x}"))
+            .collect();
+        let outsider = "f".repeat(32);
+        assert!(!registry.set_access(&info.id, &outsider, true, &materialize));
+        assert_eq!(
+            registry.allowed_peers(&info.id),
+            None,
+            "failed add must not restrict an unrestricted item"
+        );
+        assert!(registry.access_allowed(&info.id, &outsider.to_uppercase()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn zip_build_is_deterministic_for_resume() {
+        use super::{build_zip_file, plan_zip};
+        let (root, folder) = browse_fixture("zip-det");
+        let plan = plan_zip(&folder, "project").await.unwrap();
+        let first = root.join("first.zip");
+        let second = root.join("second.zip");
+        build_zip_file(&plan, &first, |_, _| {}).unwrap();
+        build_zip_file(&plan, &second, |_, _| {}).unwrap();
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap(),
+            "rebuilt zip must be byte-identical so .part resume can skip"
+        );
+        // create_new: an existing temp path is never truncated.
+        assert!(build_zip_file(&plan, &first, |_, _| {}).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn redownload_skips_already_verified_files() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (root, folder) = browse_fixture("resume-skip");
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let dest = root.join("downloads");
+        serve_and_receive(path.clone(), info.clone(), None, &dest)
+            .await
+            .unwrap();
+        let saved = dest.join("project/README.md");
+        let inode_before = std::fs::metadata(&saved).unwrap().ino();
+        serve_and_receive(path, info, None, &dest).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&saved).unwrap().ino(),
+            inode_before,
+            "verified file must be skipped on resume, not rewritten"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

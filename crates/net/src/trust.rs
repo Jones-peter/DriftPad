@@ -264,14 +264,20 @@ impl TrustStore {
     /// access permission. Unknown/revoked peers have no file access.
     #[must_use]
     pub fn file_access(&self, peer_id_hex: &str) -> bool {
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
         self.inner
             .read()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .values()
-                    .find(|peer| peer.peer_id_hex == peer_id_hex)
-                    .map(|peer| !peer.revoked && peer.file_access)
+            .map(|guard| {
+                // Fail closed if duplicate peer-id entries ever
+                // disagree (same 128-bit id, different fingerprint):
+                // every matching entry must allow access.
+                let mut found = false;
+                let mut allowed = true;
+                for peer in guard.values().filter(|p| p.peer_id_hex == peer_id_hex) {
+                    found = true;
+                    allowed &= !peer.revoked && peer.file_access;
+                }
+                found && allowed
             })
             .unwrap_or(false)
     }
@@ -280,6 +286,7 @@ impl TrustStore {
     /// `false` when the peer is unknown. Caller persists with
     /// [`TrustStore::save_to_dir`].
     pub fn set_file_access(&self, peer_id_hex: &str, allowed: bool) -> bool {
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
         let Ok(mut guard) = self.inner.write() else {
             return false;
         };

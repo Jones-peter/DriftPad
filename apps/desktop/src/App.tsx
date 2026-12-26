@@ -16,6 +16,7 @@ import {
   fetchDiscoveredLanPeers,
   fetchLivePeerMetrics,
   fetchPendingPairingRequest,
+  estimateSpeedBps,
   fetchUiSnapshot,
   isSessionRequest,
   loadFileAccessByDefault,
@@ -209,7 +210,7 @@ function devTransfersSessionMock() {
 function devTransfersMock(): QueuedTransfer[] {
   if (!devPreviewFlag("transfersMock")) return [];
   return [
-    { id: "mock-1", name: "design-assets.zip", sizeBytes: 48_200_000, target: "Home PC", progress: 72, status: "queued" },
+    { id: "mock-1", name: "design-assets.zip", sizeBytes: 48_200_000, target: "Home PC", progress: 72, status: "queued", bytesDone: 34_704_000, speedBps: 8_400_000 },
     { id: "mock-2", name: "invoice-q4.pdf", sizeBytes: 312_000, target: "Home PC", progress: 100, status: "verified" },
   ];
 }
@@ -280,9 +281,15 @@ function MainApp() {
       : null,
   );
   const [pairingResponding, setPairingResponding] = useState(false);
-  // Approval popup "Can access my shared files" checkbox; reset to the
-  // Settings default (checked unless turned off) for each new request.
-  const [pairingFileAccess, setPairingFileAccess] = useState(true);
+  // Approval popup "Can access my shared files" checkbox, keyed by
+  // request id so a new request never flashes (or submits) the
+  // previous request's choice; unset = the backend's per-request
+  // default (Settings default, or the peer's current permission on
+  // a session re-approval).
+  const [pairingFileAccessChoice, setPairingFileAccessChoice] = useState<{
+    requestId: number;
+    value: boolean;
+  } | null>(null);
   // Discover mode (Connect / Get connected), persisted locally; a live
   // session overrides it in HomePage. Dev ?mode= forces it for previews.
   const [discoverMode, setDiscoverMode] = useState<DiscoverMode>(() => {
@@ -429,7 +436,6 @@ function MainApp() {
         pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
       }
       setTransfers((prev) => {
-        const pct = ev.total_bytes > 0 ? Math.round((ev.bytes_done * 100) / ev.total_bytes) : 100;
         const status: QueuedTransfer["status"] =
           ev.status === "verified"
             ? "verified"
@@ -438,7 +444,17 @@ function MainApp() {
               : ev.status === "paused"
                 ? "paused"
                 : "queued";
+        // Unknown total (0) while transferring is 0%, not 100%; clamp
+        // overshoot so progressbar aria values stay in range.
+        const pct =
+          status === "verified"
+            ? 100
+            : ev.total_bytes > 0
+              ? Math.min(100, Math.max(0, Math.round((ev.bytes_done * 100) / ev.total_bytes)))
+              : 0;
         const idx = prev.findIndex((tItem) => tItem.id === ev.id);
+        const before = idx >= 0 ? prev[idx] : undefined;
+        const nowMs = Date.now();
         const updated: QueuedTransfer = {
           id: ev.id,
           name: ev.file_name,
@@ -446,13 +462,30 @@ function MainApp() {
           target: ev.target,
           progress: pct,
           status,
+          bytesDone: ev.bytes_done,
+          speedBps:
+            status === "queued"
+              ? estimateSpeedBps(
+                  before?.bytesDone !== undefined && before.updatedAtMs !== undefined
+                    ? {
+                        bytesDone: before.bytesDone,
+                        atMs: before.updatedAtMs,
+                        speedBps: before.speedBps,
+                      }
+                    : undefined,
+                  ev.bytes_done,
+                  nowMs,
+                )
+              : undefined,
+          updatedAtMs: nowMs,
         };
         if (idx >= 0) {
           const copy = [...prev];
           copy[idx] = updated;
           return copy;
         }
-        return [updated, ...prev];
+        // Bound session history; backend history covers the rest.
+        return [updated, ...prev].slice(0, 50);
       });
     }).then((fn) => {
       unlistenTransfer = fn;
@@ -505,23 +538,28 @@ function MainApp() {
     }
   }, [pendingPairingId, notificationsEnabled]);
 
-  // Each new request starts from the Settings file-access default
-  // (checked unless the user turned it off); snapshot polls during
-  // the same request must not undo the user's uncheck.
-  const fileAccessDefault = loadFileAccessByDefault(
-    snapshot.config.settings.default_file_access,
-  );
-  const fileAccessResetForRef = useRef<number | undefined>(undefined);
+  // The backend's per-request default wins: for a session
+  // re-approval it is the peer's current permission, so a peer the
+  // user previously unchecked stays unchecked. The Settings toggle
+  // is only the fallback for old backends that send no default.
+  const pairingFileAccess =
+    pendingPairing && pairingFileAccessChoice?.requestId === pendingPairing.id
+      ? pairingFileAccessChoice.value
+      : (pendingPairing?.file_access_default ??
+        loadFileAccessByDefault(snapshot.config.settings.default_file_access));
+  const setPairingFileAccess = (value: boolean) => {
+    if (pendingPairing) {
+      setPairingFileAccessChoice({ requestId: pendingPairing.id, value });
+    }
+  };
+  // Move focus into the approval dialog when it appears so keyboard
+  // users land on it instead of the page behind it.
+  const pairingDialogRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (pendingPairingId === undefined) {
-      fileAccessResetForRef.current = undefined;
-      return;
+    if (pendingPairingId !== undefined && !isLoading) {
+      pairingDialogRef.current?.focus();
     }
-    if (fileAccessResetForRef.current !== pendingPairingId) {
-      fileAccessResetForRef.current = pendingPairingId;
-      setPairingFileAccess(fileAccessDefault);
-    }
-  }, [pendingPairingId, fileAccessDefault]);
+  }, [pendingPairingId, isLoading]);
 
   const respondToPendingPairing = async (accept: boolean) => {
     if (!pendingPairing || pairingResponding) return;
@@ -533,7 +571,9 @@ function MainApp() {
         accept,
         accept && pairingFileAccess,
       );
-      setPendingPairing(null);
+      // Only clear if this is still the request on screen; a newer
+      // request that arrived while responding must stay visible.
+      setPendingPairing((prev) => (prev?.id === request.id ? null : prev));
       if (!resolved) {
         // The 30s window closed (or it was already resolved) before the
         // click landed — never claim a pairing happened when it did not.
@@ -727,10 +767,13 @@ function MainApp() {
             role="alertdialog"
             aria-modal="true"
             aria-label="Connection request"
+            aria-describedby="dp-pairing-desc"
+            tabIndex={-1}
+            ref={pairingDialogRef}
           >
             <Mascot pose="approval" size={MASCOT_SIZE.modal} />
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
-            <p className="dp-modal-sub">
+            <p className="dp-modal-sub" id="dp-pairing-desc">
               {isSessionRequest(pendingPairing)
                 ? "This computer is already paired, but approval is required every time. It will control this computer's mouse and keyboard."
                 : "This is a new computer. It will control this computer's mouse and keyboard."}
@@ -769,7 +812,7 @@ function MainApp() {
               <input
                 type="checkbox"
                 checked={pairingFileAccess}
-                disabled={pairingResponding}
+                disabled={pairingResponding || session.controlling.length > 0}
                 onChange={(e) => setPairingFileAccess(e.target.checked)}
               />
               <span>
@@ -889,18 +932,18 @@ function MainApp() {
             onTogglePauseAll={async () => {
               const next = !transfersPaused;
               setTransfersPausedState(next);
-              await setTransfersPaused(next);
-              pushToast("info", next ? "Transfers paused" : "Transfers resumed");
+              try {
+                await setTransfersPaused(next);
+                pushToast("info", next ? "Transfers paused" : "Transfers resumed");
+              } catch (err) {
+                setTransfersPausedState(!next);
+                pushToast(
+                  "error",
+                  next ? "Could not pause transfers" : "Could not resume transfers",
+                  err instanceof Error ? err.message : "The action did not complete.",
+                );
+              }
             }}
-            onToggleTransferPause={(id) =>
-              setTransfers((prev) =>
-                prev.map((item) =>
-                  item.id === id
-                    ? { ...item, status: item.status === "paused" ? "queued" : "paused" }
-                    : item,
-                ),
-              )
-            }
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />

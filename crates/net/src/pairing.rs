@@ -625,13 +625,22 @@ pub async fn handle_pairing_request_as_server(
         &tls_binding,
         &nonce,
     );
+    // A re-pairing known peer's checkbox starts at its current
+    // permission, not the settings default: otherwise accepting a
+    // reconnect prompt would silently re-enable file access the
+    // host had unchecked for this system.
+    let existing_file_access = trust_store
+        .list_peers()
+        .into_iter()
+        .find(|peer| peer.fingerprint == client_fp)
+        .map(|peer| peer.file_access);
     let (request_id, decision_rx) = match pairing_gate.begin_consent_request(
         display_name.clone(),
         client_fp.to_hex(),
         remote.to_string(),
         confirmation_code,
         "pairing",
-        None,
+        existing_file_access,
     ) {
         Ok(pair) => pair,
         Err(err) => {

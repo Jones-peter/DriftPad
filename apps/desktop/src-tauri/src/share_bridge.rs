@@ -44,10 +44,12 @@ use driftpad_daemon::DaemonIpcState;
 use driftpad_net::{PeerDataChannel, QuicBiStream, TrustStore};
 use driftpad_transfer::{
     BrowseEntry, MAX_SHARE_FILES, MAX_SHARE_TOTAL_BYTES, RemoteShareCache, ShareList, ShareMessage,
-    ShareRegistry, SharedItemInfo, TransferPacer, authorize_browse, authorize_download,
-    browse_shared_item, read_share_message, receive_shared_item, serve_shared_download,
-    validate_browse_entries, validate_share_list, validate_share_rel_path, validate_shared_item,
-    validate_subpath_download_item, write_share_message,
+    SharePreview, ShareRegistry, SharedItemInfo, TransferPacer, authorize_browse,
+    authorize_download, authorize_preview, browse_shared_item, preview_shared_item,
+    read_share_message, receive_shared_item, resolve_shared_subpath, scan_shared_path,
+    serve_shared_download, validate_browse_entries, validate_share_list, validate_share_preview,
+    validate_share_rel_path, validate_shared_item, validate_subpath_download_item,
+    write_share_message,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -61,6 +63,14 @@ pub(crate) const SHARES_CHANGED_EVENT: &str = "driftpad://shares-changed";
 const MAX_CONCURRENT_SHARE_TRANSFERS: usize = 4;
 /// Completed/failed share transfers kept in the in-memory history.
 const MAX_DOWNLOAD_HISTORY: usize = 50;
+/// Cap on inbound share streams handled at once (announce/browse/
+/// download/preview/proxy). Excess streams are dropped; a paired
+/// peer flooding streams cannot spawn unbounded tasks.
+const MAX_CONCURRENT_SHARE_STREAMS: usize = 64;
+/// Cap on client-to-client proxied browse/download/preview splices.
+const MAX_CONCURRENT_SHARE_PROXIES: usize = 8;
+/// Cap on previews served at once (each reads at most 128 KiB).
+const MAX_CONCURRENT_SHARE_PREVIEWS: usize = 4;
 
 /// One connected system's shares, as shown grouped in the Transfers UI.
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +126,20 @@ pub(crate) struct DownloadHistoryEntry {
     pub status: String,
 }
 
+/// A download that failed (e.g. disconnect mid-transfer) and can be
+/// resumed by downloading the same item again: the receiver's
+/// `.driftpad.part` staging file is kept and the sender verifies
+/// its prefix hash before skipping those bytes. In-memory only.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ResumableDownload {
+    pub owner_peer_id_hex: String,
+    pub owner_name: String,
+    pub item_id: String,
+    /// `None` = whole item; `Some("")` = folder zip; else sub-path.
+    pub rel_path: Option<String>,
+    pub file_name: String,
+}
+
 /// Complete share state for the Transfers page.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ShareStatePayload {
@@ -130,6 +154,9 @@ pub(crate) struct ShareStatePayload {
     pub groups: Vec<ShareGroupPayload>,
     /// Recent finished share transfers, newest first (in-memory).
     pub history: Vec<DownloadHistoryEntry>,
+    /// Failed downloads that can be resumed (see
+    /// [`ResumableDownload`]); cleared when the download succeeds.
+    pub resumable: Vec<ResumableDownload>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +198,70 @@ fn try_acquire(counter: &Arc<AtomicUsize>, cap: usize) -> Option<CounterGuard> {
     }
 }
 
+/// Computes transfer speed + ETA from progress callbacks using an
+/// exponentially-weighted rate over a minimum sampling window, so
+/// the UI gets stable numbers instead of per-chunk jitter. The
+/// first sample (and any backwards jump, e.g. zip phase -> send
+/// phase) reports no rate yet.
+#[derive(Debug)]
+struct ProgressTracker {
+    last_at: std::time::Instant,
+    last_done: u64,
+    rate_bps: Option<f64>,
+}
+
+impl ProgressTracker {
+    fn new() -> Self {
+        Self {
+            last_at: std::time::Instant::now(),
+            last_done: 0,
+            rate_bps: None,
+        }
+    }
+
+    /// Returns `(bytes_per_sec, eta_secs)` for this progress point.
+    fn update(&mut self, done: u64, total: u64) -> (Option<u64>, Option<u64>) {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_at).as_secs_f64();
+        if done < self.last_done {
+            // Phase change (zipping -> sending): restart sampling.
+            self.last_at = now;
+            self.last_done = done;
+            self.rate_bps = None;
+            return (None, None);
+        }
+        if elapsed >= 0.25 && done > self.last_done {
+            let instant = (done - self.last_done) as f64 / elapsed;
+            self.rate_bps = Some(match self.rate_bps {
+                Some(prev) => prev * 0.7 + instant * 0.3,
+                None => instant,
+            });
+            self.last_at = now;
+            self.last_done = done;
+        }
+        match self.rate_bps {
+            Some(rate) if rate > 0.0 => {
+                let eta = if total > done {
+                    Some(((total - done) as f64 / rate).ceil() as u64)
+                } else {
+                    Some(0)
+                };
+                (Some(rate as u64), eta)
+            }
+            _ => (None, None),
+        }
+    }
+}
+
+/// Which request a server-side proxy splice is carrying (decides
+/// the rejection message shape when the owner is unreachable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyKind {
+    Download,
+    Browse,
+    Preview,
+}
+
 /// Shared network-file-sharing state for the desktop bridge (both roles).
 #[derive(Debug)]
 pub(crate) struct ShareHub {
@@ -182,6 +273,14 @@ pub(crate) struct ShareHub {
     next_generation: AtomicU64,
     serving: Arc<AtomicUsize>,
     downloading: Arc<AtomicUsize>,
+    inbound_streams: Arc<AtomicUsize>,
+    proxying: Arc<AtomicUsize>,
+    previewing: Arc<AtomicUsize>,
+    /// Downloads in progress, keyed `owner/item/rel`, so the same
+    /// item cannot be downloaded twice onto the same destination
+    /// (and `.part` staging file) concurrently.
+    downloading_keys: RwLock<BTreeSet<String>>,
+    resumable: RwLock<Vec<ResumableDownload>>,
     /// Trust store (per-peer file access permission), injected by the
     /// session/lib paths that have daemon state.
     trust: RwLock<Option<TrustStore>>,
@@ -200,6 +299,11 @@ impl ShareHub {
             next_generation: AtomicU64::new(1),
             serving: Arc::new(AtomicUsize::new(0)),
             downloading: Arc::new(AtomicUsize::new(0)),
+            inbound_streams: Arc::new(AtomicUsize::new(0)),
+            proxying: Arc::new(AtomicUsize::new(0)),
+            previewing: Arc::new(AtomicUsize::new(0)),
+            downloading_keys: RwLock::new(BTreeSet::new()),
+            resumable: RwLock::new(Vec::new()),
             trust: RwLock::new(None),
             history: RwLock::new(VecDeque::new()),
         }
@@ -239,6 +343,9 @@ impl ShareHub {
     /// the server) are not denied here; per-share access and the
     /// server's own check still apply to them.
     fn file_access_denied(&self, peer_id_hex: &str) -> bool {
+        // Canonical peer ids are lowercase; a case-variant vouched
+        // id must not slip past an unchecked checkbox.
+        let peer_id_hex = peer_id_hex.to_ascii_lowercase();
         self.trust_store().is_some_and(|trust| {
             trust
                 .list_peers()
@@ -330,23 +437,22 @@ impl ShareHub {
                 })
                 .unwrap_or_default();
             if !denied.is_empty() {
-                // Known systems: direct links, relayed owners, paired peers.
-                let mut known: BTreeSet<String> = denied.clone();
+                // Known systems in this network: direct links and
+                // relayed owners only. Paired-but-absent peers are
+                // deliberately not included: their ids would leak to
+                // the relaying server for no benefit, since the
+                // relay filter only ever matches connected clients.
+                // (A fellow client we have never seen announce is
+                // likewise absent and gets filtered out until it
+                // announces; enforcement at serve time is unaffected.)
+                let mut known: BTreeSet<String> = BTreeSet::new();
                 if let Ok(links) = self.links.read() {
                     known.extend(links.keys().cloned());
                 }
                 if let Ok(cache) = self.remote.read() {
                     known.extend(cache.groups().into_iter().map(|g| g.owner_peer_id_hex));
                 }
-                if let Some(trust) = self.trust_store() {
-                    known.extend(
-                        trust
-                            .list_peers()
-                            .into_iter()
-                            .filter(|peer| !peer.revoked)
-                            .map(|peer| peer.peer_id_hex),
-                    );
-                }
+                known.remove(&peer_id_hex);
                 let allowed: Vec<String> = known
                     .into_iter()
                     .filter(|id| !denied.contains(id))
@@ -379,16 +485,21 @@ impl ShareHub {
         self.remember_app(app);
         let mut shared = Vec::new();
         let mut failures = Vec::new();
-        {
-            let mut registry = self.local.lock().await;
-            for path in &paths {
-                match registry.add_path(path).await {
-                    Ok(info) => shared.push(info),
-                    Err(err) => failures.push(format!(
-                        "{}: {err}",
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("item")
-                    )),
-                }
+        for path in &paths {
+            // Scan/hash without holding the registry lock: sharing a
+            // large file must not block browse/download/access
+            // checks (or the UI snapshot) for its whole hash.
+            let scanned = scan_shared_path(path).await;
+            let result = match scanned {
+                Ok((canonical, info)) => self.local.lock().await.add_scanned(canonical, info),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(info) => shared.push(info),
+                Err(err) => failures.push(format!(
+                    "{}: {err}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("item")
+                )),
             }
         }
         if !shared.is_empty() {
@@ -471,8 +582,24 @@ impl ShareHub {
             }
         }
         groups.sort_by(|a, b| a.owner_name.cmp(&b.owner_name));
-        // My items with per-system access toggles: connected systems
-        // plus anyone in an item's explicit allowed set.
+        // Every system we know shares from, including fellow clients
+        // reached via relay (they are not direct links, but per-share
+        // toggles must cover them or denying one fellow client would
+        // silently deny all of them).
+        let cache_owners: Vec<(String, String)> = self
+            .remote
+            .read()
+            .map(|cache| {
+                cache
+                    .groups()
+                    .into_iter()
+                    .map(|g| (g.owner_peer_id_hex, g.owner_name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // My items with per-system access toggles: connected systems,
+        // relayed fellow clients, plus anyone in an item's explicit
+        // allowed set.
         let registry = self.local.lock().await;
         let mine: Vec<LocalSharePayload> = mine_infos
             .into_iter()
@@ -484,6 +611,12 @@ impl ShareHub {
                     .filter(|(_, link)| link.connected.load(Ordering::Acquire))
                     .map(|(id, _)| id.clone())
                     .collect();
+                peer_ids.extend(
+                    cache_owners
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .filter(|id| id != &local_peer_id_hex),
+                );
                 if let Some(set) = &allowed_set {
                     peer_ids.extend(set.iter().cloned());
                 }
@@ -495,10 +628,10 @@ impl ShareHub {
                             .find(|(id, _)| id == &peer_id_hex)
                             .map(|(_, link)| link.display_name.clone())
                             .or_else(|| {
-                                groups
+                                cache_owners
                                     .iter()
-                                    .find(|g| g.owner_peer_id_hex == peer_id_hex)
-                                    .map(|g| g.owner_name.clone())
+                                    .find(|(id, _)| id == &peer_id_hex)
+                                    .map(|(_, name)| name.clone())
                             })
                             .unwrap_or_else(|| "Connected system".to_owned());
                         ShareAccessEntry {
@@ -522,6 +655,11 @@ impl ShareHub {
             .read()
             .map(|guard| guard.iter().cloned().collect())
             .unwrap_or_default();
+        let resumable = self
+            .resumable
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         ShareStatePayload {
             local_name,
             local_peer_id_hex,
@@ -529,6 +667,7 @@ impl ShareHub {
             mine,
             groups,
             history,
+            resumable,
         }
     }
 
@@ -543,7 +682,12 @@ impl ShareHub {
         app: &AppHandle,
     ) -> bool {
         self.remember_app(app);
-        let materialize_from: Vec<String> = self
+        let (local_id, _) = self.identity();
+        // Materialize from every system currently in the network:
+        // direct links plus fellow clients known via relayed
+        // announces. Direct links alone would turn "deny fellow
+        // client B" into "deny every fellow client".
+        let mut materialize_from: Vec<String> = self
             .links
             .read()
             .map(|guard| {
@@ -556,6 +700,16 @@ impl ShareHub {
                     .collect()
             })
             .unwrap_or_default();
+        if let Ok(cache) = self.remote.read() {
+            for group in cache.groups() {
+                if group.owner_peer_id_hex != local_id
+                    && !self.file_access_denied(&group.owner_peer_id_hex)
+                    && !materialize_from.contains(&group.owner_peer_id_hex)
+                {
+                    materialize_from.push(group.owner_peer_id_hex);
+                }
+            }
+        }
         let changed =
             self.local
                 .lock()
@@ -784,6 +938,13 @@ impl ShareHub {
     ) {
         self.remember_app(&app);
         self.set_trust_store(state.trust_store().clone());
+        // Bound concurrent inbound share tasks: each stream is
+        // spawned by the session layer, so without this a paired
+        // peer could pin unbounded tasks with partial frames.
+        let Some(_inbound_guard) = try_acquire(&self.inbound_streams, MAX_CONCURRENT_SHARE_STREAMS)
+        else {
+            return;
+        };
         let message =
             tokio::time::timeout(Duration::from_secs(30), read_share_message(&mut stream)).await;
         let Ok(Ok(message)) = message else {
@@ -803,6 +964,12 @@ impl ShareHub {
                     list.owner_name = from_name.clone();
                 } else if !from_is_server_link {
                     // Only our server may relay another system's list.
+                    return;
+                } else if self.link(&list.owner_peer_id_hex).is_some() {
+                    // A relayed list for a system we are directly
+                    // linked to could poison its cache entry (the
+                    // direct announce is authoritative); the server
+                    // has no reason to relay for a direct peer.
                     return;
                 }
                 if list.owner_peer_id_hex == local_id || validate_share_list(&list).is_err() {
@@ -881,7 +1048,7 @@ impl ShareHub {
                         forwarded,
                         &from_peer_id_hex,
                         &state,
-                        false,
+                        ProxyKind::Download,
                     )
                     .await;
                 } else {
@@ -929,14 +1096,64 @@ impl ShareHub {
                         forwarded,
                         &from_peer_id_hex,
                         &state,
-                        true,
+                        ProxyKind::Browse,
                     )
                     .await;
                 } else {
                     reject_browse(&mut stream, "shared item owner is not reachable").await;
                 }
             }
-            ShareMessage::DownloadResponse { .. } | ShareMessage::BrowseResponse { .. } => {
+            ShareMessage::PreviewRequest {
+                owner_peer_id_hex,
+                item_id,
+                rel_path,
+                requester_peer_id_hex,
+                requester_name,
+            } => {
+                let (local_id, _) = self.identity();
+                if owner_peer_id_hex == local_id {
+                    let (requester_id, _label, authorized) = self.resolve_requester(
+                        from_is_server_link,
+                        requester_peer_id_hex,
+                        requester_name,
+                        &from_peer_id_hex,
+                        &from_name,
+                        &state,
+                    );
+                    self.serve_preview(
+                        stream,
+                        &item_id,
+                        &rel_path,
+                        &requester_id,
+                        authorized,
+                        &from_peer_id_hex,
+                        &state,
+                    )
+                    .await;
+                } else if !from_is_server_link {
+                    let forwarded = ShareMessage::PreviewRequest {
+                        owner_peer_id_hex: owner_peer_id_hex.clone(),
+                        item_id,
+                        rel_path,
+                        requester_peer_id_hex: Some(from_peer_id_hex.clone()),
+                        requester_name: Some(from_name.clone()),
+                    };
+                    self.proxy_share_request(
+                        stream,
+                        &owner_peer_id_hex,
+                        forwarded,
+                        &from_peer_id_hex,
+                        &state,
+                        ProxyKind::Preview,
+                    )
+                    .await;
+                } else {
+                    reject_preview(&mut stream, "shared item owner is not reachable").await;
+                }
+            }
+            ShareMessage::DownloadResponse { .. }
+            | ShareMessage::BrowseResponse { .. }
+            | ShareMessage::PreviewResponse { .. } => {
                 // Responses only arrive on streams we opened; ignore stray ones.
             }
         }
@@ -958,10 +1175,18 @@ impl ShareHub {
     ) -> (String, String, bool) {
         let (local_id, _) = self.identity();
         if from_is_server_link && let Some(vouched_id) = requester_peer_id_hex {
-            let label = requester_name.unwrap_or_else(|| "Connected system".to_owned());
+            // Normalize to the canonical peer-id form (32 lowercase
+            // hex) so case/length variants cannot bypass the
+            // file-access or per-share checks keyed on it.
+            let vouched_id = vouched_id.to_ascii_lowercase();
+            let label = requester_name
+                .filter(|name| {
+                    !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+                })
+                .unwrap_or_else(|| "Connected system".to_owned());
             let ok = self.is_connected_paired(from_peer_id_hex, state)
                 && vouched_id != local_id
-                && vouched_id.len() >= 16
+                && vouched_id.len() == 32
                 && vouched_id.bytes().all(|b| b.is_ascii_hexdigit())
                 && !self.file_access_denied(&vouched_id);
             (vouched_id, label, ok)
@@ -1008,6 +1233,26 @@ impl ShareHub {
         };
         match browse_shared_item(&path, &item, rel_path).await {
             Ok((entries, truncated)) => {
+                // Re-check after the directory scan: a revoke or
+                // per-share toggle that landed during it must not
+                // leak the listing.
+                let access_ok = self
+                    .local
+                    .lock()
+                    .await
+                    .access_allowed(item_id, requester_id);
+                if !requester_authorized
+                    || !self.is_connected_paired(check_peer_id, state)
+                    || self.file_access_denied(requester_id)
+                    || !access_ok
+                {
+                    reject_browse(
+                        &mut stream,
+                        "requester is no longer authorized for this shared item",
+                    )
+                    .await;
+                    return;
+                }
                 let _ = write_share_message(
                     &mut stream,
                     &ShareMessage::BrowseResponse {
@@ -1020,6 +1265,80 @@ impl ShareHub {
                 .await;
             }
             Err(reason) => reject_browse(&mut stream, &reason).await,
+        }
+        let _ = stream.shutdown().await;
+    }
+
+    /// Serves a bounded preview of one of our shared files, with
+    /// the same connected+paired+file-access+per-share checks as
+    /// browse/download.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_preview(
+        self: &Arc<Self>,
+        mut stream: QuicBiStream,
+        item_id: &str,
+        rel_path: &str,
+        requester_id: &str,
+        requester_authorized: bool,
+        check_peer_id: &str,
+        state: &DaemonIpcState,
+    ) {
+        let Some(_guard) = try_acquire(&self.previewing, MAX_CONCURRENT_SHARE_PREVIEWS) else {
+            reject_preview(&mut stream, "too many previews in progress; try again").await;
+            return;
+        };
+        let policy = transfer_policy_from_settings(&state.effective_settings());
+        let found = self.local.lock().await.get(item_id);
+        let access_ok = self
+            .local
+            .lock()
+            .await
+            .access_allowed(item_id, requester_id);
+        let still_authorized = requester_authorized
+            && self.is_connected_paired(check_peer_id, state)
+            && !self.file_access_denied(requester_id);
+        if let Err(reason) = authorize_preview(
+            still_authorized,
+            found.is_some() && access_ok,
+            policy.direction,
+        ) {
+            reject_preview(&mut stream, reason).await;
+            return;
+        }
+        let Some((path, _item)) = found else {
+            reject_preview(&mut stream, "shared item no longer exists").await;
+            return;
+        };
+        match preview_shared_item(&path, rel_path, &policy).await {
+            Ok(preview) => {
+                // Re-check before sending content (see serve_browse).
+                let access_ok = self
+                    .local
+                    .lock()
+                    .await
+                    .access_allowed(item_id, requester_id);
+                if !self.is_connected_paired(check_peer_id, state)
+                    || self.file_access_denied(requester_id)
+                    || !access_ok
+                {
+                    reject_preview(
+                        &mut stream,
+                        "requester is no longer authorized for this shared item",
+                    )
+                    .await;
+                    return;
+                }
+                let _ = write_share_message(
+                    &mut stream,
+                    &ShareMessage::PreviewResponse {
+                        accepted: true,
+                        reason: None,
+                        preview: Some(preview),
+                    },
+                )
+                .await;
+            }
+            Err(reason) => reject_preview(&mut stream, &reason).await,
         }
         let _ = stream.shutdown().await;
     }
@@ -1088,6 +1407,23 @@ impl ShareHub {
             |rel| rel.rsplit('/').next().unwrap_or(rel).to_owned(),
         );
         let target = format!("To {requester_label}");
+        let tracker = std::sync::Mutex::new(ProgressTracker::new());
+        // Re-checked by the serve path after planning/hashing/
+        // zipping, immediately before the accepted response: a
+        // revoke, disconnect, unshare, or per-share toggle during
+        // that (potentially minutes-long) work stops the download.
+        let hub_check = Arc::clone(self);
+        let state_check = state.clone();
+        let check_peer_owned = check_peer_id.to_owned();
+        let requester_owned = requester_id.to_owned();
+        let item_owned = item_id.to_owned();
+        let still_authorized = move || {
+            hub_check.is_connected_paired(&check_peer_owned, &state_check)
+                && !hub_check.file_access_denied(&requester_owned)
+                && hub_check.local.try_lock().map_or(true, |registry| {
+                    registry.access_allowed(&item_owned, &requester_owned)
+                })
+        };
         let result = serve_shared_download(
             &mut stream,
             &path,
@@ -1096,6 +1432,9 @@ impl ShareHub {
             &policy,
             pacer,
             move |done, total| {
+                let (bytes_per_sec, eta_secs) = tracker
+                    .lock()
+                    .map_or((None, None), |mut t| t.update(done, total));
                 let _ = app_ev.emit(
                     "driftpad://transfer-progress",
                     TransferProgressPayload {
@@ -1105,9 +1444,12 @@ impl ShareHub {
                         bytes_done: done,
                         total_bytes: total,
                         status: "transferring".to_owned(),
+                        bytes_per_sec,
+                        eta_secs,
                     },
                 );
             },
+            &still_authorized,
         )
         .await;
         let total_bytes = item.size_bytes;
@@ -1124,6 +1466,8 @@ impl ShareHub {
                 } else {
                     "failed".to_owned()
                 },
+                bytes_per_sec: None,
+                eta_secs: None,
             },
         );
         self.record_history(
@@ -1140,10 +1484,11 @@ impl ShareHub {
         }
     }
 
-    /// Server-side byte splice for a client-to-client browse/download.
-    /// The requester must be connected+paired here and not denied file
-    /// access on this server (unchecked = control only, no file
-    /// network through the hub); the owner re-checks everything.
+    /// Server-side byte splice for a client-to-client
+    /// browse/download/preview. The requester must be
+    /// connected+paired here and not denied file access on this
+    /// server (unchecked = control only, no file network through
+    /// the hub); the owner re-checks everything.
     async fn proxy_share_request(
         self: &Arc<Self>,
         mut stream: QuicBiStream,
@@ -1151,17 +1496,21 @@ impl ShareHub {
         forwarded: ShareMessage,
         requester_id: &str,
         state: &DaemonIpcState,
-        is_browse: bool,
+        kind: ProxyKind,
     ) {
         macro_rules! reject {
             ($reason:expr) => {
-                if is_browse {
-                    reject_browse(&mut stream, $reason).await;
-                } else {
-                    reject_download(&mut stream, $reason).await;
+                match kind {
+                    ProxyKind::Download => reject_download(&mut stream, $reason).await,
+                    ProxyKind::Browse => reject_browse(&mut stream, $reason).await,
+                    ProxyKind::Preview => reject_preview(&mut stream, $reason).await,
                 }
             };
         }
+        let Some(_proxy_guard) = try_acquire(&self.proxying, MAX_CONCURRENT_SHARE_PROXIES) else {
+            reject!("too many proxied requests in progress; try again");
+            return;
+        };
         let authorized = self.is_connected_paired(requester_id, state)
             && self.is_connected_paired(owner_peer_id_hex, state)
             && owner_peer_id_hex != requester_id
@@ -1170,16 +1519,26 @@ impl ShareHub {
             reject!("sharing system is not connected right now");
             return;
         };
-        let mut owner_stream = match owner_link.channel.open_share_stream().await {
-            Ok(stream) => stream,
-            Err(_) => {
+        // Opening a stream can wait on QUIC stream credit from a
+        // stalled owner; bound it so proxy tasks cannot pile up.
+        let mut owner_stream = match tokio::time::timeout(
+            Duration::from_secs(30),
+            owner_link.channel.open_share_stream(),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            _ => {
                 reject!("sharing system is not reachable");
                 return;
             }
         };
-        if write_share_message(&mut owner_stream, &forwarded)
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            Duration::from_secs(30),
+            write_share_message(&mut owner_stream, &forwarded),
+        )
+        .await
+        .map_or(true, |result| result.is_err())
         {
             reject!("sharing system is not reachable");
             return;
@@ -1297,6 +1656,91 @@ impl ShareHub {
         Ok(BrowseResultPayload { entries, truncated })
     }
 
+    /// Bounded preview of one shared file without downloading it:
+    /// a text excerpt or a small image's bytes (see
+    /// [`SharePreview`]). `rel_path` is `""` for a shared file
+    /// itself, or a file inside a shared folder.
+    pub(crate) async fn preview(
+        self: &Arc<Self>,
+        owner_peer_id_hex: &str,
+        item_id: &str,
+        rel_path: &str,
+        app: &AppHandle,
+        state: &DaemonIpcState,
+    ) -> Result<SharePreview, String> {
+        self.remember_app(app);
+        self.set_trust_store(state.trust_store().clone());
+        if !validate_share_rel_path(rel_path) {
+            return Err("Invalid path inside the shared item.".to_owned());
+        }
+        let policy = transfer_policy_from_settings(&state.effective_settings());
+        let (local_id, _) = self.identity();
+        if owner_peer_id_hex == local_id {
+            let (path, _item) = self
+                .local
+                .lock()
+                .await
+                .get(item_id)
+                .ok_or_else(|| "That shared item no longer exists.".to_owned())?;
+            return preview_shared_item(&path, rel_path, &policy).await;
+        }
+        let (owner_name, cached_item) =
+            self.cached_item(owner_peer_id_hex, item_id)
+                .ok_or_else(|| {
+                    "That shared item is no longer listed. It may have been unshared.".to_owned()
+                })?;
+        if cached_item.is_dir && rel_path.is_empty() {
+            return Err("Folders cannot be previewed; open it and preview a file.".to_owned());
+        }
+        let expected_name = if rel_path.is_empty() {
+            cached_item.name.clone()
+        } else {
+            rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned()
+        };
+        let channel = self.channel_to_owner(owner_peer_id_hex).ok_or_else(|| {
+            format!("{owner_name} is not connected right now, so its shares cannot be previewed.")
+        })?;
+        let mut stream = tokio::time::timeout(Duration::from_secs(30), channel.open_share_stream())
+            .await
+            .map_err(|_| "Timed out reaching the sharing system.".to_owned())?
+            .map_err(|err| format!("Could not reach the sharing system: {err}"))?;
+        let request = ShareMessage::PreviewRequest {
+            owner_peer_id_hex: owner_peer_id_hex.to_owned(),
+            item_id: item_id.to_owned(),
+            rel_path: rel_path.to_owned(),
+            requester_peer_id_hex: None,
+            requester_name: None,
+        };
+        write_share_message(&mut stream, &request)
+            .await
+            .map_err(|err| err.to_string())?;
+        let response =
+            tokio::time::timeout(Duration::from_secs(30), read_share_message(&mut stream))
+                .await
+                .map_err(|_| "Timed out waiting for the sharing system.".to_owned())?
+                .map_err(|_| {
+                    format!(
+                        "{owner_name} did not answer the preview request; it may be running an older Driftpad version."
+                    )
+                })?;
+        let ShareMessage::PreviewResponse {
+            accepted,
+            reason,
+            preview,
+        } = response
+        else {
+            return Err("Unexpected reply from the sharing system.".to_owned());
+        };
+        if !accepted {
+            return Err(reason.unwrap_or_else(|| "Preview was rejected.".to_owned()));
+        }
+        let preview = preview.ok_or_else(|| "Sharing system sent no preview.".to_owned())?;
+        if preview.file_name != expected_name || !validate_share_preview(&preview) {
+            return Err("Sharing system sent an invalid preview.".to_owned());
+        }
+        Ok(preview)
+    }
+
     /// Downloads one shared item (or, with `rel_path`, one file /
     /// sub-folder inside it; folders arrive as a single `.zip`) into
     /// `Downloads/Driftpad`. `rel_path: None` is the original
@@ -1309,6 +1753,80 @@ impl ShareHub {
         app: &AppHandle,
         state: &DaemonIpcState,
     ) -> Result<String, String> {
+        let (saved_name, _bytes, _path, owner_name) = self
+            .download_saved(owner_peer_id_hex, item_id, rel_path, app, state)
+            .await?;
+        Ok(format!(
+            "Downloaded {saved_name} from {owner_name} into Downloads/Driftpad."
+        ))
+    }
+
+    /// Downloads and also puts the saved file/folder on the OS
+    /// clipboard as a file list, so it can be pasted in Explorer /
+    /// Finder / a file manager. This is the explicit-action subset
+    /// of clipboard file copy/paste: bytes are fetched first (into
+    /// `Downloads/Driftpad`), then the clipboard points at the
+    /// local copy. Automatic copy-on-one-system/paste-on-another
+    /// would need eager downloads or delayed-rendering clipboard
+    /// formats and is deliberately not done implicitly.
+    pub(crate) async fn copy_to_clipboard(
+        self: &Arc<Self>,
+        owner_peer_id_hex: &str,
+        item_id: &str,
+        rel_path: Option<&str>,
+        app: &AppHandle,
+        state: &DaemonIpcState,
+    ) -> Result<String, String> {
+        self.remember_app(app);
+        let (local_id, _) = self.identity();
+        let saved_path = if owner_peer_id_hex == local_id {
+            let (path, _item) = self
+                .local
+                .lock()
+                .await
+                .get(item_id)
+                .ok_or_else(|| "That shared item no longer exists.".to_owned())?;
+            match rel_path {
+                None => path,
+                Some(rel) => resolve_shared_subpath(&path, rel).await?,
+            }
+        } else {
+            self.download_saved(owner_peer_id_hex, item_id, rel_path, app, state)
+                .await?
+                .2
+        };
+        let file_name = saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item")
+            .to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut clipboard = arboard::Clipboard::new()
+                .map_err(|_| "OS clipboard is unavailable in this session.".to_owned())?;
+            clipboard
+                .set()
+                .file_list(&[saved_path.as_path()])
+                .map_err(|_| "Could not put the file on the clipboard.".to_owned())
+        })
+        .await
+        .map_err(|_| "Could not put the file on the clipboard.".to_owned())??;
+        Ok(format!(
+            "Copied {file_name} to the clipboard; paste it in your file manager."
+        ))
+    }
+
+    /// Core download: returns `(saved_name, bytes, saved_path,
+    /// owner_name)`. A failed download is recorded as resumable:
+    /// downloading the same item again resumes from the staged
+    /// `.driftpad.part` file / already-verified files.
+    async fn download_saved(
+        self: &Arc<Self>,
+        owner_peer_id_hex: &str,
+        item_id: &str,
+        rel_path: Option<&str>,
+        app: &AppHandle,
+        state: &DaemonIpcState,
+    ) -> Result<(String, u64, PathBuf, String), String> {
         self.remember_app(app);
         self.set_trust_store(state.trust_store().clone());
         if let Some(rel) = rel_path
@@ -1341,9 +1859,35 @@ impl ShareHub {
             || cached_item.name.clone(),
             |rel| rel.rsplit('/').next().unwrap_or(rel).to_owned(),
         );
+        // One download per (owner, item, sub-path) at a time: two
+        // would write the same destination and staging file.
+        let download_key = format!(
+            "{owner_peer_id_hex}/{item_id}/{}",
+            rel_path.unwrap_or("<whole>")
+        );
+        {
+            let mut keys = self
+                .downloading_keys
+                .write()
+                .map_err(|_| "Download state unavailable.".to_owned())?;
+            if !keys.insert(download_key.clone()) {
+                return Err("That item is already downloading.".to_owned());
+            }
+        }
 
-        let progress_id = format!("share-dl-{owner_peer_id_hex}-{item_id}");
+        let progress_id = format!(
+            "share-dl-{owner_peer_id_hex}-{item_id}-{}",
+            rel_path.unwrap_or("whole")
+        );
+        let tracker = std::sync::Mutex::new(ProgressTracker::new());
         let emit_progress = |bytes_done: u64, total_bytes: u64, status: &str| {
+            let (bytes_per_sec, eta_secs) = if status == "transferring" {
+                tracker
+                    .lock()
+                    .map_or((None, None), |mut t| t.update(bytes_done, total_bytes))
+            } else {
+                (None, None)
+            };
             let _ = app.emit(
                 "driftpad://transfer-progress",
                 TransferProgressPayload {
@@ -1353,6 +1897,8 @@ impl ShareHub {
                     bytes_done,
                     total_bytes,
                     status: status.to_owned(),
+                    bytes_per_sec,
+                    eta_secs,
                 },
             );
         };
@@ -1369,21 +1915,43 @@ impl ShareHub {
                 &emit_progress,
             )
             .await;
+        if let Ok(mut keys) = self.downloading_keys.write() {
+            keys.remove(&download_key);
+        }
         match &result {
-            Ok((_, bytes)) => emit_progress(*bytes, *bytes, "verified"),
+            Ok((_, bytes, _)) => emit_progress(*bytes, *bytes, "verified"),
             Err(_) => emit_progress(0, cached_item.size_bytes, "failed"),
         }
         self.record_history(
             result
                 .as_ref()
-                .map_or(display_name.as_str(), |(name, _)| name.as_str()),
+                .map_or(display_name.as_str(), |(name, _, _)| name.as_str()),
             &owner_name,
             "download",
-            result.as_ref().map_or(0, |(_, bytes)| *bytes),
+            result.as_ref().map_or(0, |(_, bytes, _)| *bytes),
             result.is_ok(),
         );
-        result.map(|(saved_name, _)| {
-            format!("Downloaded {saved_name} from {owner_name} into Downloads/Driftpad.")
+        // Resume bookkeeping: a failure (disconnect, owner gone)
+        // leaves staged bytes that a re-download resumes from.
+        if let Ok(mut resumable) = self.resumable.write() {
+            resumable.retain(|entry| {
+                !(entry.owner_peer_id_hex == owner_peer_id_hex
+                    && entry.item_id == item_id
+                    && entry.rel_path.as_deref() == rel_path)
+            });
+            if result.is_err() {
+                resumable.push(ResumableDownload {
+                    owner_peer_id_hex: owner_peer_id_hex.to_owned(),
+                    owner_name: owner_name.clone(),
+                    item_id: item_id.to_owned(),
+                    rel_path: rel_path.map(str::to_owned),
+                    file_name: display_name.clone(),
+                });
+            }
+        }
+        self.emit_changed();
+        result.map(|(saved_name, bytes, saved_path)| {
+            (saved_name, bytes, saved_path, owner_name.clone())
         })
     }
 
@@ -1397,10 +1965,10 @@ impl ShareHub {
         cached_item: &SharedItemInfo,
         policy: &driftpad_transfer::TransferPolicy,
         emit_progress: &impl Fn(u64, u64, &str),
-    ) -> Result<(String, u64), String> {
-        let mut stream = channel
-            .open_share_stream()
+    ) -> Result<(String, u64, PathBuf), String> {
+        let mut stream = tokio::time::timeout(Duration::from_secs(30), channel.open_share_stream())
             .await
+            .map_err(|_| "Timed out reaching the sharing system.".to_owned())?
             .map_err(|err| format!("Could not reach the sharing system: {err}"))?;
         let request = ShareMessage::DownloadRequest {
             owner_peer_id_hex: owner_peer_id_hex.to_owned(),
@@ -1467,7 +2035,7 @@ impl ShareHub {
             |done, total| emit_progress(done, total, "transferring"),
         )
         .await?;
-        Ok((item.name.clone(), received))
+        Ok((item.name.clone(), received, dest_root.join(&item.name)))
     }
 }
 
@@ -1477,12 +2045,13 @@ fn filter_list_for_recipient(
     items: Vec<SharedItemInfo>,
     recipient_peer_id_hex: &str,
 ) -> Vec<SharedItemInfo> {
+    let recipient = recipient_peer_id_hex.to_ascii_lowercase();
     items
         .into_iter()
         .filter(|item| {
             item.allowed_peer_ids
                 .as_ref()
-                .is_none_or(|set| set.iter().any(|id| id == recipient_peer_id_hex))
+                .is_none_or(|set| set.iter().any(|id| id.eq_ignore_ascii_case(&recipient)))
         })
         .map(|mut item| {
             item.allowed_peer_ids = None;
@@ -1509,6 +2078,19 @@ async fn reject_browse(stream: &mut QuicBiStream, reason: &str) {
             reason: Some(reason.to_owned()),
             entries: Vec::new(),
             truncated: false,
+        },
+    )
+    .await;
+    let _ = stream.shutdown().await;
+}
+
+async fn reject_preview(stream: &mut QuicBiStream, reason: &str) {
+    let _ = write_share_message(
+        stream,
+        &ShareMessage::PreviewResponse {
+            accepted: false,
+            reason: Some(reason.to_owned()),
+            preview: None,
         },
     )
     .await;

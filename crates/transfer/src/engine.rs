@@ -95,6 +95,40 @@ impl TransferPolicy {
     }
 }
 
+/// Opens a regular file without following a final-component symlink
+/// (or Windows reparse point). Planned transfer sources are already
+/// symlink-checked; this closes the swap race between planning and
+/// opening, where a shared file replaced by a symlink would
+/// otherwise leak its target to the requesting peer.
+///
+/// # Errors
+/// Returns [`TransferError::Io`] if the path is missing, a symlink,
+/// or not a regular file.
+pub async fn open_file_no_follow(path: &Path) -> Result<fs::File, TransferError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // O_NOFOLLOW (Linux 0400000, macOS 0x0100).
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(0o400_000);
+    }
+    #[cfg(windows)]
+    // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself, then the
+    // metadata check below refuses it.
+    options.custom_flags(0x0020_0000);
+    let file = options.open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(TransferError::Rejected(
+            "source is not a regular file".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
 /// Computes a streaming BLAKE3 digest of `path` (up to `limit_bytes` if set) using a fixed 64 KiB buffer.
 ///
 /// # Errors
@@ -103,7 +137,7 @@ pub async fn compute_file_blake3_streaming(
     path: &Path,
     limit_bytes: Option<u64>,
 ) -> Result<(u64, blake3::Hash), TransferError> {
-    let mut file = fs::File::open(path).await?;
+    let mut file = open_file_no_follow(path).await?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -271,7 +305,7 @@ where
         }
     }
 
-    let mut file = fs::File::open(source_file).await?;
+    let mut file = open_file_no_follow(source_file).await?;
     file.seek(SeekFrom::Start(start_offset)).await?;
 
     let chunk_size = (offer.chunk_bytes as usize).clamp(4096, MAX_FILE_CHUNK_BYTES);
@@ -279,9 +313,15 @@ where
     let mut sent = start_offset;
     on_progress(sent);
 
-    loop {
+    // Never send past the offered total: a file growing after it was
+    // planned/hashed must not stream unbounded extra bytes (the
+    // receiver rejects them, but only after the bandwidth is spent).
+    while sent < offer.total_bytes {
         pacer.wait_for_chunk_budget().await;
-        let n = file.read(&mut buf).await?;
+        let want = usize::try_from(offer.total_bytes - sent)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = file.read(&mut buf[..want]).await?;
         if n == 0 {
             break;
         }
@@ -381,13 +421,65 @@ where
     if let Some(parent) = final_path.parent() {
         fs::create_dir_all(parent).await?;
     }
+    // A pre-planted symlink in a destination parent component (or at
+    // the staging path) would redirect received bytes outside
+    // `dest_root`; refuse instead of writing through it.
+    let mut component = dest_root.to_path_buf();
+    let mut unsafe_destination = false;
+    if let Some(parent_rel) = rel_path.parent() {
+        for segment in parent_rel.components() {
+            component.push(segment.as_os_str());
+            if fs::symlink_metadata(&component)
+                .await
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                unsafe_destination = true;
+                break;
+            }
+        }
+    }
     let part_path = staging_part_path(&final_path);
+    if fs::symlink_metadata(&part_path)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        unsafe_destination = true;
+    }
+    if unsafe_destination {
+        let _ = write_json_frame(
+            stream,
+            &TransferAccept {
+                accepted: false,
+                resume_offset: 0,
+                partial_blake3_hex: None,
+                reject_reason: Some("download destination is a symlink".to_owned()),
+            },
+        )
+        .await;
+        return Err(TransferError::UnsafePath);
+    }
 
     let mut resume_offset = 0u64;
     let mut partial_blake3_hex = None;
     let mut hasher = blake3::Hasher::new();
+    // Folder-download resume: a file already downloaded and verified
+    // in a previous (disconnected) attempt is skipped entirely
+    // instead of being re-sent and overwritten.
+    let mut already_final = false;
+    if fs::symlink_metadata(&final_path)
+        .await
+        .is_ok_and(|meta| meta.is_file() && meta.len() == offer.total_bytes)
+        && let Ok((hashed_len, hash)) =
+            compute_file_blake3_streaming(&final_path, Some(offer.total_bytes)).await
+        && hashed_len == offer.total_bytes
+        && hash.to_hex().as_str() == offer.blake3_hex
+    {
+        already_final = true;
+        resume_offset = offer.total_bytes;
+        partial_blake3_hex = Some(offer.blake3_hex.clone());
+    }
 
-    if part_path.exists() {
+    if !already_final && part_path.exists() {
         let meta = fs::metadata(&part_path).await?;
         let existing_len = meta.len();
         if existing_len > 0 && existing_len <= offer.total_bytes {
@@ -421,16 +513,20 @@ where
     )
     .await?;
 
-    let mut part_file = if resume_offset > 0 {
-        OpenOptions::new().append(true).open(&part_path).await?
+    let mut part_file = if already_final {
+        None
+    } else if resume_offset > 0 {
+        Some(OpenOptions::new().append(true).open(&part_path).await?)
     } else {
         hasher = blake3::Hasher::new();
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await?
+        Some(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await?,
+        )
     };
 
     let mut received = resume_offset;
@@ -449,13 +545,17 @@ where
                     return Err(TransferError::Protocol("invalid chunk size".to_owned()));
                 }
                 if received.saturating_add(len as u64) > offer.total_bytes {
-                    let _ = fs::remove_file(&part_path).await;
+                    if !already_final {
+                        let _ = fs::remove_file(&part_path).await;
+                    }
                     return Err(TransferError::Protocol(
                         "sender exceeded declared total_bytes".to_owned(),
                     ));
                 }
                 stream.read_exact(&mut chunk_buf[..len]).await?;
-                part_file.write_all(&chunk_buf[..len]).await?;
+                if let Some(part_file) = part_file.as_mut() {
+                    part_file.write_all(&chunk_buf[..len]).await?;
+                }
                 hasher.update(&chunk_buf[..len]);
                 received = received.saturating_add(len as u64);
                 on_progress(&offer.relative_path, received, offer.total_bytes);
@@ -470,13 +570,23 @@ where
         }
     }
 
-    part_file.flush().await?;
+    if let Some(part_file) = part_file.as_mut() {
+        part_file.flush().await?;
+    }
     drop(part_file);
 
-    let final_hex = hasher.finalize().to_hex().to_string();
+    // For an already-final file the pre-accept hash check above is
+    // the verification; the running hasher never saw its bytes.
+    let final_hex = if already_final {
+        offer.blake3_hex.clone()
+    } else {
+        hasher.finalize().to_hex().to_string()
+    };
     let verified = received == offer.total_bytes && final_hex == offer.blake3_hex;
     if !verified {
-        let _ = fs::remove_file(&part_path).await;
+        if !already_final {
+            let _ = fs::remove_file(&part_path).await;
+        }
         let _ = write_json_frame(
             stream,
             &TransferReceipt {
@@ -489,10 +599,12 @@ where
         return Err(TransferError::HashMismatch);
     }
 
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path).await;
+    if !already_final {
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path).await;
+        }
+        fs::rename(&part_path, &final_path).await?;
     }
-    fs::rename(&part_path, &final_path).await?;
     write_json_frame(
         stream,
         &TransferReceipt {

@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  estimateSpeedBps,
   isSessionRequest,
   isShareAccessAllowed,
   joinRelPath,
   normalizeBrowseResult,
+  normalizeSharedPreview,
   parseUpdateChannel,
   resolveFileAccessByDefault,
+  sharedPreviewKind,
   type PendingPairingRequest,
   type SharedItemInfo,
 } from "./daemonClient";
@@ -109,7 +112,19 @@ describe("isShareAccessAllowed", () => {
   };
   it("defaults to allowed with no access info", () => {
     expect(isShareAccessAllowed(item, "aa")).toBe(true);
-    expect(isShareAccessAllowed({ ...item, allowed_peer_ids: [] }, "aa")).toBe(true);
+    expect(isShareAccessAllowed({ ...item, allowed_peer_ids: null }, "aa")).toBe(true);
+  });
+  it("treats an explicit empty allow-list as nobody", () => {
+    expect(isShareAccessAllowed({ ...item, allowed_peer_ids: [] }, "aa")).toBe(false);
+  });
+  it("treats restricted items as closed to unlisted systems", () => {
+    const restricted = {
+      ...item,
+      access_restricted: true,
+      access: [{ peer_id_hex: "bb", peer_name: "B", allowed: true }],
+    };
+    expect(isShareAccessAllowed(restricted, "bb")).toBe(true);
+    expect(isShareAccessAllowed(restricted, "aa")).toBe(false);
   });
   it("honours denied list, allow-list and access entries", () => {
     expect(isShareAccessAllowed({ ...item, denied_peer_ids: ["aa"] }, "aa")).toBe(false);
@@ -124,5 +139,53 @@ describe("isShareAccessAllowed", () => {
     expect(
       isShareAccessAllowed({ ...item, access: [{ peerIdHex: "aa", allowed: true }] }, "aa"),
     ).toBe(true);
+  });
+});
+
+describe("sharedPreviewKind", () => {
+  it("classifies image and text extensions case-insensitively", () => {
+    expect(sharedPreviewKind("photo.JPG")).toBe("image");
+    expect(sharedPreviewKind("notes.md")).toBe("text");
+    expect(sharedPreviewKind("setup.exe")).toBeNull();
+    expect(sharedPreviewKind("noext")).toBeNull();
+  });
+});
+
+describe("normalizeSharedPreview", () => {
+  it("accepts text and image shapes", () => {
+    expect(normalizeSharedPreview({ text: "hi", truncated: true })).toEqual({
+      kind: "text",
+      text: "hi",
+      truncated: true,
+    });
+    expect(
+      normalizeSharedPreview({ mime_type: "image/png", base64: "AAAA" }),
+    ).toEqual({ kind: "image", dataUrl: "data:image/png;base64,AAAA", truncated: false });
+    expect(normalizeSharedPreview({ dataUrl: "data:image/jpeg;base64,BB" })?.kind).toBe(
+      "image",
+    );
+  });
+  it("rejects non-image data URLs and garbage", () => {
+    expect(normalizeSharedPreview({ data_url: "data:text/html;base64,PHNjcmlwdD4=" })).toBeNull();
+    expect(normalizeSharedPreview(null)).toBeNull();
+    expect(normalizeSharedPreview({})).toBeNull();
+  });
+});
+
+describe("estimateSpeedBps", () => {
+  it("needs two samples and smooths", () => {
+    expect(estimateSpeedBps(undefined, 100, 1000)).toBeUndefined();
+    expect(estimateSpeedBps({ bytesDone: 0, atMs: 0 }, 1000, 1000)).toBe(1000);
+    expect(
+      estimateSpeedBps({ bytesDone: 1000, atMs: 1000, speedBps: 1000 }, 3000, 2000),
+    ).toBeCloseTo(1300);
+  });
+  it("resets on restart and ignores tiny intervals", () => {
+    expect(
+      estimateSpeedBps({ bytesDone: 5000, atMs: 1000, speedBps: 900 }, 10, 2000),
+    ).toBeUndefined();
+    expect(
+      estimateSpeedBps({ bytesDone: 0, atMs: 1000, speedBps: 900 }, 100, 1010),
+    ).toBe(900);
   });
 });

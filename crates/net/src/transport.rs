@@ -472,6 +472,7 @@ impl QuicEndpoint {
                 Err(NetError::SessionBusy)
             };
         }
+        let mut approved_file_access: Option<bool> = None;
         if pairing_gate.consent_enabled() {
             if pairing_gate.session_prompt_cooldown_active(&fp_hex) {
                 return Err(NetError::PairingFailed(
@@ -514,9 +515,10 @@ impl QuicEndpoint {
             let decision = tokio::time::timeout(pairing_gate.consent_timeout(), decision_rx).await;
             match decision {
                 Ok(Ok(decision)) if decision.accept => {
-                    // Persist the approval checkbox for this connection
-                    // (the desktop shell saves the trust store).
-                    trust_store.set_file_access_by_fingerprint_hex(&fp_hex, decision.file_access);
+                    // Applied only after the session claim below
+                    // succeeds, so a busy-rejected attempt cannot
+                    // change the peer's stored permission.
+                    approved_file_access = Some(decision.file_access);
                 }
                 Ok(Ok(_)) => {
                     pairing_gate.record_session_prompt_declined(&fp_hex);
@@ -532,6 +534,11 @@ impl QuicEndpoint {
             }
         }
         if pairing_gate.claim_inbound_session(&fp_hex) {
+            if let Some(file_access) = approved_file_access {
+                // Persist the approval checkbox for this connection
+                // (the desktop shell saves the trust store).
+                trust_store.set_file_access_by_fingerprint_hex(&fp_hex, file_access);
+            }
             Ok(())
         } else {
             Err(NetError::SessionBusy)

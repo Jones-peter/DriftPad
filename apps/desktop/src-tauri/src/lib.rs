@@ -637,28 +637,15 @@ fn respond_to_pairing_request(
     accept: bool,
     file_access: Option<bool>,
 ) -> bool {
-    let pending = bridge.embedded_state.pairing_gate().pending_request();
-    let resolved = bridge
+    // The decision (including the checkbox) is applied by the
+    // pairing/transport flow only once the session is actually
+    // reserved/claimed, and the listener persists the trust store
+    // there; applying it here would change the stored permission
+    // even for a connection that then busy-rejects.
+    bridge
         .embedded_state
         .pairing_gate()
-        .resolve_consent_with_file_access(request_id, accept, file_access);
-    if resolved
-        && accept
-        && let Some(pending) = pending
-        && pending.id == request_id
-    {
-        // Session re-approval: peer already pinned, update + persist
-        // now. First pairing pins with the decision in the pairing
-        // flow and the listener saves the trust store there.
-        let trust = bridge.embedded_state.trust_store();
-        if trust.set_file_access_by_fingerprint_hex(
-            &pending.fingerprint_hex,
-            file_access.unwrap_or(pending.file_access_default),
-        ) {
-            let _ = trust.save_to_dir(bridge.embedded_state.data_dir());
-        }
-    }
-    resolved
+        .resolve_consent_with_file_access(request_id, accept, file_access)
 }
 
 #[tauri::command]
@@ -779,6 +766,58 @@ async fn browse_shared_item(
             &owner_peer_id_hex,
             &item_id,
             &rel_path,
+            &app,
+            &bridge.embedded_state,
+        )
+        .await
+}
+
+/// Bounded preview of one shared file without downloading it.
+/// Returns `{ kind: "text"|"image", mime, file_name, size_bytes,
+/// truncated, text?, data_base64? }`: text is capped at 32 KiB,
+/// images at 128 KiB of original bytes (larger images must be
+/// downloaded). `rel_path: ""` previews a shared file itself;
+/// `"a/b.txt"` a file inside a shared folder.
+#[tauri::command]
+async fn preview_shared_item(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: String,
+) -> Result<driftpad_transfer::SharePreview, String> {
+    bridge
+        .hub
+        .shares()
+        .preview(
+            &owner_peer_id_hex,
+            &item_id,
+            &rel_path,
+            &app,
+            &bridge.embedded_state,
+        )
+        .await
+}
+
+/// Downloads a shared item (or sub-path) and puts the saved
+/// file/folder on the OS clipboard as a file list for pasting in
+/// Explorer/Finder/a file manager. `rel_path` as in
+/// `download_shared_item`.
+#[tauri::command]
+async fn copy_shared_item_to_clipboard(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: Option<String>,
+) -> Result<String, String> {
+    bridge
+        .hub
+        .shares()
+        .copy_to_clipboard(
+            &owner_peer_id_hex,
+            &item_id,
+            rel_path.as_deref(),
             &app,
             &bridge.embedded_state,
         )
@@ -1299,6 +1338,8 @@ pub fn run() -> Result<(), tauri::Error> {
             unshare_item,
             download_shared_item,
             browse_shared_item,
+            preview_shared_item,
+            copy_shared_item_to_clipboard,
             set_share_access,
             pick_folder_for_share,
             pick_files_for_transfer,
