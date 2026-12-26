@@ -1,4 +1,14 @@
 //! Cross-OS text and RGBA8 image clipboard backend with BLAKE3 loop suppression.
+//!
+//! Polling is gated on the OS clipboard sequence number where the
+//! platform exposes one (Windows `GetClipboardSequenceNumber`, macOS
+//! `NSPasteboard.changeCount`): an unchanged sequence returns `None`
+//! without copying or hashing the payload, so a 300 ms watcher tick
+//! costs one syscall instead of a full text/image copy + BLAKE3 pass
+//! (up to 32 MiB for images). Platforms without a sequence number
+//! (Linux X11/Wayland via `arboard`) fall back to copy + hash dedup;
+//! callers must still poll from a dedicated thread, never an input
+//! injection loop.
 
 use std::borrow::Cow;
 
@@ -29,6 +39,90 @@ pub fn hash_clipboard_payload(payload: &ClipboardPayload) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Whether a poll must copy + hash the clipboard contents.
+///
+/// `false` only when the platform sequence number is known and
+/// identical to the last observed one: the contents provably have
+/// not changed, so copying them would be pure waste. An unknown
+/// sequence (`None`, e.g. Linux) always polls.
+#[must_use]
+const fn sequence_requires_poll(last: Option<u64>, current: Option<u64>) -> bool {
+    match (last, current) {
+        (Some(last), Some(current)) => last != current,
+        _ => true,
+    }
+}
+
+/// Current OS clipboard sequence number, if the platform exposes one.
+///
+/// The value only needs equality semantics: it changes whenever the
+/// clipboard contents are replaced (including by this process).
+#[cfg(target_os = "windows")]
+fn clipboard_sequence_number() -> Option<u64> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+    #[allow(unsafe_code)]
+    // SAFETY: `GetClipboardSequenceNumber` takes no arguments, reads
+    // only the window-station clipboard counter, and is documented
+    // as callable from any thread without opening the clipboard.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    // 0 means the call failed (no access to the window station):
+    // report "unknown" so the caller falls back to copy + hash
+    // instead of gating forever on a constant.
+    (seq != 0).then_some(u64::from(seq))
+}
+
+/// Current OS clipboard sequence number, if the platform exposes one.
+#[cfg(target_os = "macos")]
+fn clipboard_sequence_number() -> Option<u64> {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    #[link(name = "AppKit", kind = "framework")]
+    #[allow(unsafe_code)]
+    // SAFETY: Signatures match the Objective-C runtime C ABI
+    // (`objc_getClass`, `sel_registerName`); the variadic
+    // `objc_msgSend` is declared once per concrete signature via
+    // `link_name`, the documented way to invoke it for a fixed
+    // argument/return shape.
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        #[link_name = "objc_msgSend"]
+        fn objc_msg_send_obj(recv: *mut c_void, sel: *mut c_void) -> *mut c_void;
+        // Same symbol, integer-returning signature (see above).
+        #[allow(clashing_extern_declarations)]
+        #[link_name = "objc_msgSend"]
+        fn objc_msg_send_count(recv: *mut c_void, sel: *mut c_void) -> isize;
+    }
+
+    #[allow(unsafe_code)]
+    // SAFETY: `NSPasteboard` is an AppKit class (linked above) and
+    // `+generalPasteboard` / `-changeCount` take no arguments beyond
+    // receiver + selector; both are safe to call from any thread.
+    // Null class/pasteboard (AppKit unavailable) yields `None`.
+    unsafe {
+        let class = objc_getClass(c"NSPasteboard".as_ptr());
+        if class.is_null() {
+            return None;
+        }
+        let pasteboard = objc_msg_send_obj(class, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pasteboard.is_null() {
+            return None;
+        }
+        let count = objc_msg_send_count(pasteboard, sel_registerName(c"changeCount".as_ptr()));
+        u64::try_from(count).ok()
+    }
+}
+
+/// Current OS clipboard sequence number, if the platform exposes one.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const fn clipboard_sequence_number() -> Option<u64> {
+    // X11/Wayland selections have no global change counter exposed
+    // through arboard; poll_change falls back to copy + hash dedup.
+    None
+}
+
 /// Trait implemented by native OS clipboard backends and deterministic test fakes.
 pub trait ClipboardBackend {
     /// Polls for a new local clipboard item whose content hash differs from the last applied item.
@@ -48,12 +142,17 @@ pub trait ClipboardBackend {
 pub struct NativeClipboardBackend {
     clipboard: arboard::Clipboard,
     last_hash: Option<[u8; 32]>,
+    /// Last observed OS clipboard sequence number; an unchanged
+    /// sequence short-circuits [`ClipboardBackend::poll_change`]
+    /// before any copy/hash work.
+    last_sequence: Option<u64>,
 }
 
 impl core::fmt::Debug for NativeClipboardBackend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NativeClipboardBackend")
             .field("has_last_hash", &self.last_hash.is_some())
+            .field("last_sequence", &self.last_sequence)
             .finish()
     }
 }
@@ -71,12 +170,19 @@ impl NativeClipboardBackend {
         Ok(Self {
             clipboard,
             last_hash: None,
+            last_sequence: None,
         })
     }
 }
 
 impl ClipboardBackend for NativeClipboardBackend {
     fn poll_change(&mut self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        // Sequence gate: unchanged OS sequence => contents are
+        // provably identical; skip the full copy + hash entirely.
+        let sequence = clipboard_sequence_number();
+        if !sequence_requires_poll(self.last_sequence, sequence) {
+            return Ok(None);
+        }
         let candidate = if let Ok(text) = self.clipboard.get_text() {
             Some(ClipboardPayload::Text { utf8: text })
         } else if let Ok(img) = self.clipboard.get_image() {
@@ -88,6 +194,14 @@ impl ClipboardBackend for NativeClipboardBackend {
         } else {
             None
         };
+        // Record the pre-copy sequence even when the clipboard held
+        // nothing syncable or an echo: re-copying it every tick
+        // until the next change is exactly the waste being removed.
+        // If the contents change again during the copy, the next
+        // poll sees a newer sequence and re-checks (hash dedups).
+        if sequence.is_some() {
+            self.last_sequence = sequence;
+        }
 
         let Some(payload) = candidate else {
             return Ok(None);
@@ -124,6 +238,9 @@ impl ClipboardBackend for NativeClipboardBackend {
             }
         }
         self.last_hash = Some(hash);
+        // Our own write bumped the OS sequence; record it so the
+        // watcher does not even copy the echo back.
+        self.last_sequence = clipboard_sequence_number();
         Ok(())
     }
 }
@@ -133,6 +250,10 @@ impl ClipboardBackend for NativeClipboardBackend {
 pub struct FakeClipboardBackend {
     current: Option<ClipboardPayload>,
     last_hash: Option<[u8; 32]>,
+    /// Simulated OS sequence number, bumped on every copy/apply so
+    /// tests exercise the same gate as the native backend.
+    sequence: u64,
+    last_sequence: Option<u64>,
 }
 
 impl FakeClipboardBackend {
@@ -142,11 +263,14 @@ impl FakeClipboardBackend {
         Self {
             current: None,
             last_hash: None,
+            sequence: 0,
+            last_sequence: None,
         }
     }
 
     /// Simulates the user copying `payload` on this machine.
     pub fn simulate_user_copy(&mut self, payload: ClipboardPayload) {
+        self.sequence = self.sequence.wrapping_add(1);
         self.current = Some(payload);
     }
 
@@ -159,6 +283,10 @@ impl FakeClipboardBackend {
 
 impl ClipboardBackend for FakeClipboardBackend {
     fn poll_change(&mut self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        if !sequence_requires_poll(self.last_sequence, Some(self.sequence)) {
+            return Ok(None);
+        }
+        self.last_sequence = Some(self.sequence);
         let Some(payload) = self.current.clone() else {
             return Ok(None);
         };
@@ -171,6 +299,8 @@ impl ClipboardBackend for FakeClipboardBackend {
     }
 
     fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.last_sequence = Some(self.sequence);
         self.last_hash = Some(hash_clipboard_payload(payload));
         self.current = Some(payload.clone());
         Ok(())
@@ -181,7 +311,20 @@ impl ClipboardBackend for FakeClipboardBackend {
 mod tests {
     use driftpad_protocol::ClipboardPayload;
 
-    use super::{ClipboardBackend, FakeClipboardBackend};
+    use super::{ClipboardBackend, FakeClipboardBackend, sequence_requires_poll};
+
+    #[test]
+    fn sequence_gate_skips_poll_only_when_known_and_unchanged() {
+        // Unchanged known sequence: no copy/hash work at all.
+        assert!(!sequence_requires_poll(Some(7), Some(7)));
+        // Changed sequence: must poll.
+        assert!(sequence_requires_poll(Some(7), Some(8)));
+        // First poll (nothing observed yet): must poll.
+        assert!(sequence_requires_poll(None, Some(7)));
+        // Platform without a sequence number: always poll.
+        assert!(sequence_requires_poll(Some(7), None));
+        assert!(sequence_requires_poll(None, None));
+    }
 
     #[test]
     fn clipboard_sync_suppresses_echo_loops_for_text_and_images() {
@@ -212,5 +355,19 @@ mod tests {
         peer_a.apply_remote(&img_changed).unwrap();
         assert_eq!(peer_a.poll_change().unwrap(), None);
         assert_eq!(peer_a.current(), Some(&img));
+    }
+
+    #[test]
+    fn recopying_identical_content_is_deduped_by_hash() {
+        // Sequence changes (user copied again) but content is the
+        // same: the hash check still suppresses a redundant send.
+        let mut peer = FakeClipboardBackend::new();
+        let text = ClipboardPayload::Text {
+            utf8: "same".to_owned(),
+        };
+        peer.simulate_user_copy(text.clone());
+        assert_eq!(peer.poll_change().unwrap(), Some(text.clone()));
+        peer.simulate_user_copy(text);
+        assert_eq!(peer.poll_change().unwrap(), None);
     }
 }

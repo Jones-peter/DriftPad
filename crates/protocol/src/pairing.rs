@@ -63,8 +63,8 @@ pub enum PairingRejectReason {
     UnsupportedVersion,
     /// Consent pairing is disabled on the host.
     Disabled,
-    /// The host is already connected to a computer (one client <-> one
-    /// server): disconnect the existing session first.
+    /// The host is busy: already controlled by another system, or
+    /// controlling other systems itself. Disconnect first.
     SessionBusy,
 }
 

@@ -27,7 +27,7 @@ describe("resolveEffectiveMode", () => {
     ).toBe("get-connected");
   });
 
-  it("forces the connect view while controlling (one-to-one)", () => {
+  it("forces the connect view while controlling clients", () => {
     expect(
       resolveEffectiveMode({ stored: "get-connected", controlled: false, controlling: true }),
     ).toBe("connect");

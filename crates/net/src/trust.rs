@@ -26,7 +26,7 @@ pub const DEFAULT_MAX_PAIRING_ATTEMPTS: u8 = 3;
 /// and the session it approved are one approval, not two — every
 /// *new* connection still prompts, pinned or not.
 pub const SESSION_GRANT_TTL_SECS: u64 = 60;
-/// How long a consent accept reserves the one-to-one session slot for
+/// How long a consent accept reserves the inbound session slot for
 /// the approved peer while it opens its pinned session.
 pub const SESSION_RESERVATION_TTL_SECS: u64 = 60;
 /// After the host declines/times out a direct-session prompt, further
@@ -312,7 +312,19 @@ impl core::fmt::Debug for PendingConsent {
     }
 }
 
-/// What currently occupies the one-to-one session slot.
+/// Maximum systems one controller drives at once (A -> B, C, D, ...).
+/// Screen numbers run 2..=9 and the desk stays arrangeable; the cap
+/// also bounds per-peer supervisor/motion work on the controller.
+pub const MAX_OUTBOUND_CLIENTS: usize = 8;
+
+/// What kind of session a peer currently holds on this machine.
+///
+/// Multi-client model: a machine is either a *controller* holding up
+/// to [`MAX_OUTBOUND_CLIENTS`] outbound sessions, or *controlled*
+/// holding exactly one inbound session (plus at most one reservation
+/// for the approved peer opening it) — never both. A controlled
+/// machine therefore refuses every other controller as busy, and a
+/// controller refuses inbound control while it drives others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSlotKind {
     /// Consent accepted; the approved peer is opening its session.
@@ -325,7 +337,6 @@ enum SessionSlotKind {
 
 #[derive(Debug, Clone)]
 struct ActiveSession {
-    peer_id_hex: String,
     kind: SessionSlotKind,
     /// Reservation expiry; established sessions do not expire here
     /// (they are cleared explicitly on disconnect/session end).
@@ -345,9 +356,10 @@ struct PairingGateInner {
     /// Single-use session grants by peer fingerprint hex (see
     /// [`SESSION_GRANT_TTL_SECS`]).
     session_grants: BTreeMap<String, Instant>,
-    /// The one-to-one session slot: at most one connected peer, in
-    /// either direction. Everyone else is refused as busy.
-    active_session: Option<ActiveSession>,
+    /// Live sessions by peer id hex: many `Outbound` (this machine
+    /// controls them) XOR at most one `Reserved`/`Inbound` (that peer
+    /// controls this machine). See [`SessionSlotKind`].
+    active_sessions: BTreeMap<String, ActiveSession>,
     /// Direct-session prompt cooldowns by peer fingerprint hex.
     session_prompt_cooldowns: BTreeMap<String, Instant>,
     /// Intentional-disconnect tombstones by peer id hex (first 32
@@ -381,7 +393,7 @@ impl Default for PairingGate {
                 next_request_id: 1,
                 rate_limiter: crate::rate_limit::PairingRateLimiter::new(),
                 session_grants: BTreeMap::new(),
-                active_session: None,
+                active_sessions: BTreeMap::new(),
                 session_prompt_cooldowns: BTreeMap::new(),
                 intentional_disconnects: BTreeMap::new(),
             })),
@@ -577,13 +589,9 @@ impl PairingGate {
         inner
             .intentional_disconnects
             .retain(|_, expiry| *expiry > now);
-        if inner
-            .active_session
-            .as_ref()
-            .is_some_and(|session| session.expires_at.is_some_and(|expiry| expiry <= now))
-        {
-            inner.active_session = None;
-        }
+        inner
+            .active_sessions
+            .retain(|_, session| session.expires_at.is_none_or(|expiry| expiry > now));
     }
 
     fn peer_id_hex_of(fingerprint_hex: &str) -> String {
@@ -621,31 +629,58 @@ impl PairingGate {
         guard.session_grants.remove(fingerprint_hex).is_some()
     }
 
-    /// Whether the one-to-one session slot is occupied (connected or
-    /// reserved), so a new pairing/session attempt must be refused
-    /// as busy without disturbing the existing session.
+    /// Whether this machine cannot accept a *new inbound* session:
+    /// it is already controlled (or an approved peer is opening its
+    /// session), or it is busy controlling other systems. Pairing
+    /// requests check this before prompting, so a busy machine
+    /// refuses without a popup and never disturbs live sessions.
+    /// (Outbound connects are not gated by this: a controller may
+    /// add more clients, see [`Self::claim_outbound_session`].)
     #[must_use]
     pub fn session_busy(&self) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return true;
         };
         Self::prune_session_state(&mut guard);
-        guard.active_session.is_some()
+        !guard.active_sessions.is_empty()
     }
 
-    /// Peer id hex occupying the session slot, if any.
+    /// Peer id hexes of every live session (outbound clients, or the
+    /// one inbound controller/reservation).
+    #[must_use]
+    pub fn active_session_peer_ids(&self) -> Vec<String> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        Self::prune_session_state(&mut guard);
+        guard.active_sessions.keys().cloned().collect()
+    }
+
+    /// First live session peer id hex, if any. Prefer
+    /// [`Self::active_session_peer_ids`] in multi-client code.
     #[must_use]
     pub fn active_session_peer_id(&self) -> Option<String> {
-        let mut guard = self.inner.lock().ok()?;
-        Self::prune_session_state(&mut guard);
-        guard
-            .active_session
-            .as_ref()
-            .map(|session| session.peer_id_hex.clone())
+        self.active_session_peer_ids().into_iter().next()
     }
 
-    /// Reserves the session slot for a just-approved peer opening its
-    /// pinned session. Fails when the slot is already occupied.
+    /// Whether this machine is currently controlled by (or reserved
+    /// for) an inbound peer, so it must not dial out as a controller.
+    #[must_use]
+    pub fn inbound_session_active(&self) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        Self::prune_session_state(&mut guard);
+        guard
+            .active_sessions
+            .values()
+            .any(|session| session.kind != SessionSlotKind::Outbound)
+    }
+
+    /// Reserves the inbound slot for a just-approved peer opening its
+    /// pinned session. Fails while this machine controls anyone, is
+    /// controlled/reserved by another peer, or the same peer already
+    /// holds an outbound session (opposite-direction double session).
     pub fn reserve_session(&self, fingerprint_hex: &str) -> bool {
         self.reserve_session_for(
             fingerprint_hex,
@@ -658,20 +693,26 @@ impl PairingGate {
             return false;
         };
         Self::prune_session_state(&mut guard);
-        if guard.active_session.is_some() {
-            return false;
-        }
-        guard.active_session = Some(ActiveSession {
-            peer_id_hex: Self::peer_id_hex_of(fingerprint_hex),
-            kind: SessionSlotKind::Reserved,
-            expires_at: Some(Instant::now() + ttl),
+        let peer_id_hex = Self::peer_id_hex_of(fingerprint_hex);
+        let allowed = guard.active_sessions.iter().all(|(peer, session)| {
+            peer == &peer_id_hex && session.kind == SessionSlotKind::Reserved
         });
-        true
+        if allowed {
+            guard.active_sessions.insert(
+                peer_id_hex.clone(),
+                ActiveSession {
+                    kind: SessionSlotKind::Reserved,
+                    expires_at: Some(Instant::now() + ttl),
+                },
+            );
+        }
+        allowed
     }
 
     /// Whether an inbound session from `fingerprint_hex` would be
-    /// refused as busy right now (anyone else holds the slot, or this
-    /// machine holds it outbound — including to the same peer).
+    /// refused as busy right now: this machine controls anyone
+    /// (including this peer), or another peer controls/reserved it.
+    /// A reconnect of the current inbound peer is not busy.
     #[must_use]
     pub fn session_busy_for_inbound(&self, fingerprint_hex: &str) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
@@ -679,85 +720,90 @@ impl PairingGate {
         };
         Self::prune_session_state(&mut guard);
         let peer_id_hex = Self::peer_id_hex_of(fingerprint_hex);
-        match &guard.active_session {
-            None => false,
-            Some(session) => {
-                !(session.peer_id_hex == peer_id_hex
-                    && matches!(
-                        session.kind,
-                        SessionSlotKind::Reserved | SessionSlotKind::Inbound
-                    ))
-            }
-        }
+        !guard.active_sessions.iter().all(|(peer, session)| {
+            peer == &peer_id_hex
+                && matches!(
+                    session.kind,
+                    SessionSlotKind::Reserved | SessionSlotKind::Inbound
+                )
+        })
     }
 
-    /// Claims the session slot for an inbound pinned session from
-    /// `fingerprint_hex`. Allowed from empty, from that peer's own
+    /// Claims the inbound slot for a pinned session from
+    /// `fingerprint_hex`. Allowed from idle, from that peer's own
     /// reservation, or as a reconnect of that peer's inbound session;
-    /// refused (busy) while anyone else — or this machine outbound to
-    /// anyone, including the same peer — holds the slot.
+    /// refused (busy) while this machine controls anyone or another
+    /// peer controls it.
     pub fn claim_inbound_session(&self, fingerprint_hex: &str) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
         Self::prune_session_state(&mut guard);
         let peer_id_hex = Self::peer_id_hex_of(fingerprint_hex);
-        let allowed = match &guard.active_session {
-            None => true,
-            Some(session) => {
-                session.peer_id_hex == peer_id_hex
-                    && matches!(
-                        session.kind,
-                        SessionSlotKind::Reserved | SessionSlotKind::Inbound
-                    )
-            }
-        };
+        let allowed = guard.active_sessions.iter().all(|(peer, session)| {
+            peer == &peer_id_hex
+                && matches!(
+                    session.kind,
+                    SessionSlotKind::Reserved | SessionSlotKind::Inbound
+                )
+        });
         if allowed {
-            guard.active_session = Some(ActiveSession {
-                peer_id_hex,
-                kind: SessionSlotKind::Inbound,
-                expires_at: None,
-            });
+            guard.active_sessions.insert(
+                peer_id_hex.clone(),
+                ActiveSession {
+                    kind: SessionSlotKind::Inbound,
+                    expires_at: None,
+                },
+            );
         }
         allowed
     }
 
-    /// Claims the session slot for an outbound session this machine
-    /// established to `peer_id_hex`. Refused while an inbound session
-    /// (or another outbound) holds the slot.
+    /// Claims an outbound client slot for a session this machine
+    /// established to `peer_id_hex`. A controller may hold up to
+    /// [`MAX_OUTBOUND_CLIENTS`] distinct clients at once (re-claiming
+    /// the same peer is a reconnect and always allowed); refused
+    /// while this machine is controlled/reserved inbound, or at cap.
     pub fn claim_outbound_session(&self, peer_id_hex: &str) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
         Self::prune_session_state(&mut guard);
-        let allowed = match &guard.active_session {
-            None => true,
-            Some(session) => {
-                session.peer_id_hex == peer_id_hex && session.kind == SessionSlotKind::Outbound
-            }
-        };
+        let peer_id_hex = Self::peer_id_hex_of(peer_id_hex);
+        let already = guard
+            .active_sessions
+            .get(&peer_id_hex)
+            .is_some_and(|session| session.kind == SessionSlotKind::Outbound);
+        let outbound_count = guard
+            .active_sessions
+            .values()
+            .filter(|session| session.kind == SessionSlotKind::Outbound)
+            .count();
+        let allowed = guard
+            .active_sessions
+            .values()
+            .all(|session| session.kind == SessionSlotKind::Outbound)
+            && (already || outbound_count < MAX_OUTBOUND_CLIENTS);
         if allowed {
-            guard.active_session = Some(ActiveSession {
-                peer_id_hex: peer_id_hex.to_owned(),
-                kind: SessionSlotKind::Outbound,
-                expires_at: None,
-            });
+            guard.active_sessions.insert(
+                peer_id_hex.clone(),
+                ActiveSession {
+                    kind: SessionSlotKind::Outbound,
+                    expires_at: None,
+                },
+            );
         }
         allowed
     }
 
-    /// Releases the session slot if `peer_id_hex` holds it
-    /// (disconnect, session end, supervisor teardown).
+    /// Releases `peer_id_hex`'s session if it holds one (disconnect,
+    /// session end, supervisor teardown). Other clients are untouched.
     pub fn clear_session(&self, peer_id_hex: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             Self::prune_session_state(&mut guard);
-            if guard
-                .active_session
-                .as_ref()
-                .is_some_and(|session| session.peer_id_hex == peer_id_hex)
-            {
-                guard.active_session = None;
-            }
+            guard
+                .active_sessions
+                .remove(&Self::peer_id_hex_of(peer_id_hex));
         }
     }
 
@@ -1155,39 +1201,81 @@ mod pairing_gate_tests {
     }
 
     #[test]
-    fn session_slot_is_one_to_one_in_either_direction() {
+    fn multi_client_controller_and_controlled_busy_rules() {
         let gate = PairingGate::new();
         let fp_a = "a".repeat(64);
         let fp_b = "b".repeat(64);
         let peer_a = "a".repeat(32);
+        let peer_b = "b".repeat(32);
+        let peer_c = "c".repeat(32);
         assert!(!gate.session_busy());
-        // Consent accept reserves for A; B is busy everywhere.
+        // Controller: many outbound clients at once (A -> B, C, ...).
+        assert!(gate.claim_outbound_session(&peer_b));
+        assert!(gate.claim_outbound_session(&peer_c));
+        assert!(
+            gate.claim_outbound_session(&peer_b),
+            "reconnect same client"
+        );
+        assert_eq!(gate.active_session_peer_ids().len(), 2);
+        assert!(!gate.inbound_session_active());
+        // While controlling, inbound control is busy — from anyone,
+        // including a current client (no opposite-direction session).
+        assert!(gate.session_busy());
+        assert!(gate.session_busy_for_inbound(&fp_a));
+        assert!(!gate.claim_inbound_session(&fp_a));
+        assert!(!gate.reserve_session(&fp_a));
+        assert!(!gate.claim_inbound_session(&fp_b));
+        // Disconnecting one client leaves the other untouched.
+        gate.clear_session(&peer_b);
+        assert_eq!(gate.active_session_peer_ids(), vec![peer_c.clone()]);
+        assert!(gate.claim_outbound_session(&peer_b), "slot reusable");
+        gate.clear_session(&peer_b);
+        gate.clear_session(&peer_c);
+        assert!(!gate.session_busy());
+
+        // Controlled: consent accept reserves for A; B is busy
+        // everywhere, and this machine cannot dial out either.
         assert!(gate.reserve_session(&fp_a));
         assert!(gate.session_busy());
+        assert!(gate.inbound_session_active());
         assert!(!gate.reserve_session(&fp_b));
         assert!(!gate.claim_inbound_session(&fp_b), "B inbound: busy");
-        assert!(!gate.claim_outbound_session(&"b".repeat(32)));
-        // A's pinned session converts its reservation; reconnect of the
-        // same inbound peer re-claims, B still busy.
+        assert!(!gate.claim_outbound_session(&peer_b));
+        // A's pinned session converts its reservation; reconnect of
+        // the same inbound peer re-claims, B still busy.
         assert!(gate.claim_inbound_session(&fp_a));
         assert!(gate.claim_inbound_session(&fp_a), "same-peer reconnect");
+        assert!(!gate.session_busy_for_inbound(&fp_a));
+        assert!(gate.session_busy_for_inbound(&fp_b));
         assert!(!gate.claim_inbound_session(&fp_b));
         assert_eq!(
             gate.active_session_peer_id().as_deref(),
             Some(peer_a.as_str())
         );
-        // Clearing by the wrong peer does nothing; by A frees the slot.
-        gate.clear_session(&"b".repeat(32));
+        // Clearing by the wrong peer does nothing; by A frees it.
+        gate.clear_session(&peer_b);
         assert!(gate.session_busy());
         gate.clear_session(&peer_a);
         assert!(!gate.session_busy());
-        // Outbound claim blocks inbound even from the same peer
-        // (simultaneous opposite-direction sessions are one too many).
-        assert!(gate.claim_outbound_session(&peer_a));
-        assert!(!gate.claim_inbound_session(&fp_a));
-        assert!(gate.claim_outbound_session(&peer_a), "re-attach same peer");
-        gate.clear_session(&peer_a);
-        assert!(gate.claim_inbound_session(&fp_b), "slot free for B now");
+        assert!(gate.claim_inbound_session(&fp_b), "free for B now");
+    }
+
+    #[test]
+    fn outbound_client_cap_is_enforced() {
+        let gate = PairingGate::new();
+        for n in 0..MAX_OUTBOUND_CLIENTS {
+            assert!(gate.claim_outbound_session(&format!("{n:032x}")));
+        }
+        assert!(
+            !gate.claim_outbound_session(&"f".repeat(32)),
+            "ninth client refused at cap"
+        );
+        assert!(
+            gate.claim_outbound_session(&format!("{:032x}", 0)),
+            "existing client reconnect still allowed at cap"
+        );
+        gate.clear_session(&format!("{:032x}", 0));
+        assert!(gate.claim_outbound_session(&"f".repeat(32)));
     }
 
     #[test]

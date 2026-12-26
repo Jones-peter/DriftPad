@@ -3,7 +3,7 @@ title: Wire Protocol v1
 description: QUIC channels for input, clipboard, network file sharing, and the approval handshake.
 ---
 
-DriftPad uses **QUIC over TLS 1.3** (mutual, pinned peer keys) on **UDP 24800**, with discovery via mDNS and a broadcast beacon on **UDP 24801**. A session is one-to-one: one Connect to systems side, one Get connected side, and the Get connected side approves every connection before input, clipboard or file data flows. A busy computer refuses a second session.
+DriftPad uses **QUIC over TLS 1.3** (mutual, pinned peer keys) on **UDP 24800**, with discovery via mDNS and a broadcast beacon on **UDP 24801**. One Connect to systems controller may hold sessions with multiple Get connected clients at once (up to eight), each approving every connection before input, clipboard or file data flows. A computer already controlled by another system is busy and refuses other controllers; a controller refuses inbound control while driving clients.
 
 ## Channels
 

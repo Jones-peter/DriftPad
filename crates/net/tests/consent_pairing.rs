@@ -181,7 +181,7 @@ async fn consent_accept_pins_both_sides() {
 
 #[tokio::test]
 async fn busy_session_rejects_other_peers_without_prompt() {
-    // One client <-> one server: while A is connected, B's pairing
+    // Controlled = busy: while A controls this host, B's pairing
     // request and B's direct pinned attempt are both refused as busy
     // with a clear reason, no prompt, existing session untouched.
     let pair = make_pair(true);
@@ -500,4 +500,113 @@ async fn intentional_disconnect_refuses_direct_reconnect_without_prompt() {
     ));
     assert!(cli_conn.is_ok());
     assert!(pair.server_gate.pending_request().is_none());
+}
+
+#[tokio::test]
+async fn multi_client_controller_drives_two_hosts_and_controlled_refuses_third() {
+    // A (controller) connects to B and C, each approving its own
+    // popup; both pinned sessions stay live together. D then gets
+    // busy from B (already controlled by A) and from A (busy
+    // controlling B and C), with no prompt on either.
+    let controller_gate = PairingGate::new();
+    controller_gate.set_consent_enabled(true);
+    let controller_trust = TrustStore::new();
+    let controller_ep = QuicEndpoint::bind(
+        loopback_addr(),
+        DeviceIdentity::generate("controller-a").unwrap(),
+        controller_trust,
+        controller_gate.clone(),
+    )
+    .unwrap();
+    let controller_addr = controller_ep.local_addr().unwrap();
+
+    let mut held = Vec::new();
+    for name in ["client-b", "client-c"] {
+        let host_gate = PairingGate::new();
+        host_gate.set_consent_enabled(true);
+        let host_ep = QuicEndpoint::bind(
+            loopback_addr(),
+            DeviceIdentity::generate(name).unwrap(),
+            TrustStore::new(),
+            host_gate.clone(),
+        )
+        .unwrap();
+        let host_addr = host_ep.local_addr().unwrap();
+        let gate = host_gate.clone();
+        let accept_task = tokio::spawn(async move {
+            let req = wait_for_pending(&gate).await;
+            assert!(gate.resolve_consent(req.id, true));
+        });
+        let (srv, cli) = bounded("multi-client pairing exchange", async {
+            tokio::join!(
+                host_ep.accept_incoming_event(),
+                controller_ep.connect_and_request_pairing(host_addr),
+            )
+        })
+        .await;
+        bounded("host accept task", accept_task).await.unwrap();
+        assert!(matches!(srv.unwrap(), IncomingQuicEvent::Paired(_)));
+        let (peer, _code) = cli.unwrap();
+        // Hub-side slot claim, as attach_peer does in the desktop app.
+        assert!(
+            controller_gate.claim_outbound_session(&peer.peer_id_hex),
+            "adding {name} as another client must be allowed"
+        );
+        let (srv_conn, cli_conn) = bounded("multi-client granted session", async {
+            tokio::join!(
+                host_ep.accept_incoming_event(),
+                controller_ep.connect_pinned(host_addr),
+            )
+        })
+        .await;
+        assert!(matches!(
+            srv_conn.unwrap(),
+            IncomingQuicEvent::PinnedConnected(_)
+        ));
+        held.push((name, host_ep, host_gate, host_addr, cli_conn.unwrap()));
+    }
+    assert_eq!(controller_gate.active_session_peer_ids().len(), 2);
+
+    // D tries to take over B, which A already controls: busy, no prompt.
+    let d_ep = QuicEndpoint::bind(
+        loopback_addr(),
+        DeviceIdentity::generate("third-d").unwrap(),
+        TrustStore::new(),
+        PairingGate::new(),
+    )
+    .unwrap();
+    let (_, host_b_ep, host_b_gate, host_b_addr, _) = &held[0];
+    let (srv, cli) = bounded("busy controlled host", async {
+        tokio::join!(
+            host_b_ep.accept_incoming_event(),
+            d_ep.connect_and_request_pairing(*host_b_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "controlled B must refuse D");
+    assert!(
+        cli.unwrap_err().to_string().contains("already connected"),
+        "D must get a clear busy reason"
+    );
+    assert!(host_b_gate.pending_request().is_none(), "no prompt on B");
+
+    // D tries to control A while A drives B and C: also busy.
+    let (srv, cli) = bounded("busy controller", async {
+        tokio::join!(
+            controller_ep.accept_incoming_event(),
+            d_ep.connect_and_request_pairing(controller_addr),
+        )
+    })
+    .await;
+    assert!(srv.is_err(), "controller A must refuse inbound control");
+    assert!(cli.unwrap_err().to_string().contains("already connected"));
+    assert!(
+        controller_gate.pending_request().is_none(),
+        "no prompt on A"
+    );
+    assert_eq!(
+        controller_gate.active_session_peer_ids().len(),
+        2,
+        "both client sessions untouched"
+    );
 }

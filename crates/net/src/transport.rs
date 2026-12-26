@@ -113,7 +113,7 @@ pub const RECONNECT_WINDOW_SECS: u64 = 120;
 pub enum ReconnectDecision {
     /// Try again after backoff (transient loss, inside the window).
     Retry,
-    /// Stop: clear session intent, free the one-to-one slot, and do
+    /// Stop: clear session intent, free its session slot, and do
     /// not prompt again for this session.
     Stop,
 }
@@ -163,8 +163,13 @@ fn build_transport_config() -> Result<Arc<TransportConfig>, NetError> {
     let idle = IdleTimeout::try_from(Duration::from_secs(10))
         .map_err(|e| NetError::Quic(format!("invalid idle timeout: {e}")))?;
     transport.max_idle_timeout(Some(idle));
-    transport.datagram_receive_buffer_size(Some(65_536));
-    transport.datagram_send_buffer_size(65_536);
+    // Motion datagrams are 32-byte cumulative counters: a stale one is
+    // worthless once a newer one exists. Keep the queues tiny (2 KiB,
+    // ~64 datagrams) so a burst or a stalled peer drops superseded
+    // motion instead of replaying seconds of buffered cursor lag; the
+    // previous 64 KiB could queue ~2000 stale datagrams.
+    transport.datagram_receive_buffer_size(Some(2_048));
+    transport.datagram_send_buffer_size(2_048);
     Ok(Arc::new(transport))
 }
 
@@ -397,8 +402,9 @@ impl QuicEndpoint {
         Ok(PeerConnection::new(conn, peer_fp, send, recv))
     }
 
-    /// Authorises one inbound pinned session: one-to-one busy check
-    /// plus host consent. Pinning verifies identity only — it never
+    /// Authorises one inbound pinned session: multi-client busy check
+    /// (controlled machines refuse other controllers; controllers
+    /// refuse inbound control) plus host consent. Pinning verifies identity only — it never
     /// skips approval. The only prompt-free path is consuming the
     /// single-use grant created when the host approved the pairing
     /// request that immediately preceded this session. A direct
@@ -492,7 +498,7 @@ impl QuicEndpoint {
     }
 
     /// Accepts one incoming pinned mTLS peer connection and its prioritized Control Stream A.
-    /// Host consent and the one-to-one busy rule apply (see
+    /// Host consent and the multi-client busy rule apply (see
     /// `authorize_pinned_session`).
     ///
     /// # Errors
@@ -591,7 +597,7 @@ fn close_for_authorize_error(conn: &quinn::Connection, err: &NetError) {
     match err {
         NetError::SessionBusy => conn.close(
             (CLOSE_CODE_SESSION_BUSY as u32).into(),
-            b"busy: already connected to another computer",
+            b"busy: already connected (controlled by another system or controlling others)",
         ),
         _ => conn.close(
             (CLOSE_CODE_CONSENT_DECLINED as u32).into(),
@@ -603,7 +609,7 @@ fn close_for_authorize_error(conn: &quinn::Connection, err: &NetError) {
 impl PendingIncoming {
     /// Routes this connection by its first stream preface: `P2`
     /// consent pairing (always prompts), `D1` pinned session (host
-    /// approval + one-to-one busy rule), or a legacy SPAKE2 hello
+    /// approval + multi-client busy rule), or a legacy SPAKE2 hello
     /// while a one-time code window is open.
     ///
     /// # Errors
@@ -910,6 +916,29 @@ impl PeerConnection {
             .await
             .map_err(|e| NetError::Quic(format!("read_datagram failed: {e}")))?;
         Ok(MotionDatagram::decode(&raw)?)
+    }
+
+    /// Non-blocking receive of one already-queued [`MotionDatagram`]:
+    /// `None` if no datagram is buffered right now.
+    ///
+    /// Receiver drain-to-latest: after a blocking receive wakes, the
+    /// caller polls this until `None`, keeping only the newest cumulative
+    /// datagram and dropping superseded ones instead of replaying stale
+    /// cursor positions one by one. Ordered control frames are untouched
+    /// (separate stream), so draining can never delay or drop a key,
+    /// button, or leave. Polling once with a no-op waker is safe here:
+    /// quinn returns buffered datagrams synchronously, and dropping the
+    /// pending future unregisters its notify waiter, so the next blocking
+    /// receive still wakes normally.
+    pub fn try_recv_motion_datagram(&self) -> Option<Result<MotionDatagram, NetError>> {
+        let mut fut = std::pin::pin!(self.conn.read_datagram());
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(raw)) => Some(MotionDatagram::decode(&raw).map_err(NetError::from)),
+            Poll::Ready(Err(e)) => Some(Err(NetError::Quic(format!("read_datagram failed: {e}")))),
+            Poll::Pending => None,
+        }
     }
 
     /// Encodes and sends a hot-path [`FastControlMsg`] on prioritized Stream A using a stack buffer.
@@ -1343,5 +1372,77 @@ mod tests {
                 "{kind:?} must never auto-reconnect / re-prompt"
             );
         }
+    }
+    #[tokio::test]
+    async fn try_recv_motion_datagram_drains_only_buffered() -> Result<(), NetError> {
+        let server_id = DeviceIdentity::generate("drain-server")?;
+        let client_id = DeviceIdentity::generate("drain-client")?;
+        let server_trust = TrustStore::new();
+        let client_trust = TrustStore::new();
+        server_trust.pin_peer(TrustedPeer::new(
+            client_id.fingerprint(),
+            "drain-client".to_owned(),
+        ));
+        client_trust.pin_peer(TrustedPeer::new(
+            server_id.fingerprint(),
+            "drain-server".to_owned(),
+        ));
+        let bind_addr: SocketAddr = "127.0.0.1:0"
+            .parse()
+            .map_err(|_| NetError::Quic("invalid loopback addr".to_owned()))?;
+        let server_ep = QuicEndpoint::bind(bind_addr, server_id, server_trust, PairingGate::new())?;
+        let server_addr = server_ep.local_addr()?;
+        let client_ep = QuicEndpoint::bind(bind_addr, client_id, client_trust, PairingGate::new())?;
+        // Bounded: if the client handshake fails, accept_pinned would
+        // otherwise wait forever and hang the whole test suite.
+        let (server_conn, client_conn) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                server_ep.accept_pinned(),
+                client_ep.connect_pinned(server_addr),
+            )
+        })
+        .await
+        .map_err(|_| NetError::Quic("timed out establishing pinned session".to_owned()))?;
+        let server_conn = server_conn?;
+        let client_conn = client_conn?;
+
+        let datagram = |seq: u32| MotionDatagram {
+            version: driftpad_protocol::ProtocolVersion::current(),
+            seq,
+            acc_x: i64::from(seq) * 10,
+            acc_y: 0,
+            acc_scroll_x: 0,
+            acc_scroll_y: 0,
+        };
+
+        // Nothing buffered: non-blocking drain is empty, and polling it
+        // must not consume the wakeup for the next blocking receive.
+        assert!(server_conn.try_recv_motion_datagram().is_none());
+        client_conn.send_motion_datagram(&datagram(1))?;
+        let first =
+            tokio::time::timeout(Duration::from_secs(2), server_conn.recv_motion_datagram())
+                .await
+                .map_err(|_| NetError::Quic("timed out waiting for datagram".to_owned()))??;
+        assert_eq!(first.seq, 1);
+
+        // Burst: several datagrams queue up; drain returns the buffered
+        // ones without blocking, then reports empty again.
+        for seq in 2..=4 {
+            client_conn.send_motion_datagram(&datagram(seq))?;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut drained = Vec::new();
+        while let Some(result) = server_conn.try_recv_motion_datagram() {
+            drained.push(result?.seq);
+        }
+        assert!(!drained.is_empty(), "burst should be buffered for drain");
+        assert!(drained.iter().all(|seq| (2..=4).contains(seq)));
+        assert!(server_conn.try_recv_motion_datagram().is_none());
+
+        client_conn.close();
+        server_conn.close();
+        client_ep.close();
+        server_ep.close();
+        Ok(())
     }
 }

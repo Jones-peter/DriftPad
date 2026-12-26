@@ -26,6 +26,31 @@ Keys/buttons are only injected while `active_remote` (after EnterScreen).
 Anything that loses EnterScreen or desyncs the control stream makes the
 keyboard appear dead while the mouse may still move.
 
+## Session model (multi-client)
+
+Goal: **one mouse + keyboard controls multiple network systems, plus a
+local file sharing platform** — all on the LAN, no account/relay.
+
+- A machine is either a **controller** (Connect to systems) holding up to
+  `MAX_OUTBOUND_CLIENTS` (8) outbound client sessions at once, or
+  **controlled** (Get connected) by exactly one peer — never both.
+  `PairingGate` (`crates/net/src/trust.rs`) owns the slots: many
+  `Outbound` XOR one `Reserved`/`Inbound`. A system already controlled
+  by another is **busy** and refuses other controllers before any
+  prompt; a controller refuses inbound control while driving clients;
+  a controlled machine refuses to dial out. Every connection still
+  needs the approval popup on the controlled side, every time.
+- The hub (`ServerHub`) keeps one supervisor/motion slot per client;
+  the single capture loop routes input to the one active remote and
+  edge crossings resolve over the whole arranged desk
+  (`resolve_graph_crossing`), so the cursor chains A -> B -> C -> D.
+  Disconnecting/goodbye from one client only returns control locally
+  if the cursor is on that client.
+- Desk sync carries the whole connected desk; the controller relays an
+  arrangement edit applied from one client to the other clients
+  (sender excluded, so no echo). Clipboard is mesh-broadcast; the
+  network file shelf relays through the controller as before.
+
 ## Crates
 
 | Crate | Role | Notes |
@@ -161,8 +186,9 @@ Transfers shares files/folders *into the network*, not to one chosen peer:
   `crates/core/src/layout.rs::resolve_crossing`: the arranged side
   (left/right/top/bottom) decides the entry edge, the return crossing
   uses the mating edge, and only the overlapping seam segment crosses.
-- Desk arrangement syncs live between the connected pair (round 6):
-  `ControlFrame::DeskLayoutUpdate` carries both machines' monitor
+- Desk arrangement syncs live across the connected desk (round 6,
+  multi-client since): `ControlFrame::DeskLayoutUpdate` carries every
+  connected system's monitor
   positions in the sender's desk frame plus a last-writer-wins stamp
   (`updated_at_unix_ms`, origin peer, seq; hybrid-logical-clock bump
   on local edit, persisted as `desk_layout_stamp` in config). Sent on
@@ -170,8 +196,9 @@ Transfers shares files/folders *into the network*, not to one chosen peer:
   directions (the controlled side registers the controller's
   monitors and can rearrange too). The receiver re-anchors by pure
   translation on its own first local monitor — relative geometry is
-  preserved, so "B right of A" shows as "A left of B" — and applying
-  never re-broadcasts; a stale update is answered with the newer
+  preserved, so "B right of A" shows as "A left of B". Applying never
+  echoes to the sender; the controller relays an applied client edit
+  to its other clients, and a stale update is answered with the newer
   layout so simultaneous edits converge. Pure logic + tests:
   `crates/daemon/src/desk_sync.rs`. Mixed-version caveat: pre-round-6
   peers reject the unknown control tag and drop the link, so both

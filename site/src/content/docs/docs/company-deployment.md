@@ -3,7 +3,7 @@ title: Company Deployment & Managed Policy
 description: "Offline managed controls: policy.json, Windows Registry GPO, device allow-lists, and BLAKE3-chained audit logs."
 ---
 
-Managed controls are offline: a local policy file or Windows registry policy, enforced by the app. Note the current limits before planning a rollout — builds are unsigned, Windows is the reference platform, and sessions are one-to-one with approval on every connection (policy does not bypass that approval).
+Managed controls are offline: a local policy file or Windows registry policy, enforced by the app. Note the current limits before planning a rollout — builds are unsigned, Windows is the reference platform, and one controller may drive multiple approved systems with approval on every connection (policy does not bypass that approval; a system already controlled by someone else refuses other controllers).
 
 ## Managed Policy File (`policy.json`)
 

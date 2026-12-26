@@ -21,7 +21,7 @@ It checks session capability, OS permissions, the UDP listen port, trust store, 
 
 ## "Busy" — connection refused
 
-Sessions are one-to-one. If the Get connected computer is already in a session with someone else, it is busy and refuses new connections. Disconnect the existing session first, then connect again — approval is still required.
+If the Get connected computer is already controlled by someone else, it is busy and refuses other controllers. Disconnect the existing session first, then connect again — approval is still required. (A controller adding *another* client is not busy: connect to each system in turn, each approving its own request.)
 
 ## The request was declined or timed out
 
@@ -29,7 +29,7 @@ Nothing connects without approval on the Get connected side, and approval is ask
 
 ## Cursor will not cross
 
-- In the Desk tab, the other computer must be snapped directly against an **outer edge** of the controlling computer's layout. Edges between monitors of the same computer are handled by the OS and never cross.
+- In the Desk tab, each system must be snapped directly against an **outer edge** of its neighbour's layout. Edges between monitors of the same computer are handled by the OS and never cross.
 - Check the session is actually connected (not still waiting for approval), and try **Identify** to confirm which screen is which. See [Multi-Monitor Desks](../multi-monitor/).
 
 ## Keyboard or mouse stops in admin windows (Windows UAC)

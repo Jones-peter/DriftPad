@@ -22,8 +22,9 @@ interface NearbyRadarProps {
   /** Key of the peer currently connecting, if any. */
   connectingPeerKey: string | null;
   /**
-   * True while this computer already controls a system (one-to-one):
-   * online tiles stay visible but cannot start another connection.
+   * True only at the controlled-systems cap: online tiles stay
+   * visible but cannot start another connection. Controlling other
+   * systems otherwise never blocks adding another client.
    */
   connectBlocked: boolean;
   /** A connectable tile was tapped; the caller confirms before connecting. */
@@ -140,7 +141,7 @@ export function NearbyRadar({
               }
               title={
                 ready && connectBlocked
-                  ? t("home.busyHint")
+                  ? t("home.maxClients")
                   : ready
                     ? `${t("home.confirmConnectTo")} ${peer.name} — ${label}`
                     : `${peer.name} — ${label}`

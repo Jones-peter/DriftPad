@@ -90,8 +90,9 @@ export interface DiscoveredLanPeer {
    */
   discover_mode?: string | null;
   /**
-   * Advertised busy state from the UDP beacon: true while the peer is
-   * in a one-to-one session with another computer. Advisory only — the
+   * Advertised busy state from the UDP beacon: true while the peer
+   * cannot accept a controller (already controlled by another
+   * system, or controlling others itself). Advisory only — the
    * transport busy-rejection is authoritative. Absent on old clients
    * and mDNS-only sightings.
    */

@@ -47,8 +47,9 @@ export interface RadarPeer {
    */
   discoverMode?: string;
   /**
-   * Advertised busy state: the peer is in a one-to-one session with
-   * another computer. Still online (shown on the radar), but not
+   * Advertised busy state: the peer cannot accept a controller
+   * (already controlled by another system, or controlling others
+   * itself). Still online (shown on the radar), but not
    * connectable until that session ends.
    */
   busy?: boolean;

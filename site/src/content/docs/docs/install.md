@@ -33,7 +33,7 @@ Installers are published on the [DriftPad release page on GitHub](https://github
 | Linux | `.deb` or `.AppImage` | X11 backend. Wayland input capture/injection is a stub and does not work yet. |
 | macOS | No installer | Code exists but is untested on hardware. Build from source if you want to try it. |
 
-Install on **both** computers, on the same local network. Update both sides together: mixed versions may refuse to connect when connection or protocol behaviour changes.
+Install on **every** system you want on the desk, on the same local network. Update them together: mixed versions may refuse to connect when connection or protocol behaviour changes.
 
 ## Verify the download
 
@@ -51,8 +51,8 @@ gh attestation verify .\Driftpad_*_x64-setup.exe --repo Jones-peter/DriftPad
 
 ## Next steps
 
-![Discover screen while controlling another computer, with other online systems shown as busy](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover-connected.svg)
+![Discover screen while controlling connected systems, with other online systems on the radar](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover-connected.svg)
 
-*What a connected session looks like: one computer is being controlled, and other online systems show as busy — sessions are one-to-one.*
+*What a connected session looks like: connected systems are listed with per-system Disconnect, and more online systems can be added to the same desk.*
 
-Follow [Getting Started](../getting-started/): **Get connected** on the computer to be controlled, **Connect to systems** on the other, and approve the request.
+Follow [Getting Started](../getting-started/): **Get connected** on each system to be controlled, **Connect to systems** on the controller, and approve each request.

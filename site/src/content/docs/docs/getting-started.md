@@ -1,39 +1,39 @@
 ---
 title: Getting Started
-description: Connect two computers on your local network — Connect to systems on one side, Get connected and approve on the other.
+description: Control multiple systems on your local network with one mouse and keyboard — Connect to systems on the controller, Get connected and approve on each client.
 ---
 
-**Drift across screens.** DriftPad is an open-source app to share one mouse and keyboard between **two computers on one desk**. One mouse and keyboard, clipboard sync, and network file sharing over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
+**Drift across screens.** DriftPad is an open-source app where **one mouse and keyboard controls multiple systems on your network**, arranged as one desk. Clipboard sync and a local file sharing shelf travel over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
 
 Windows is the reference platform. Linux X11 has a backend; Linux Wayland input is not working yet, and macOS is untested on hardware with no installer (build from source). See the [support matrix](../support-matrix/).
 
 ## The two modes
 
-Every session is one-to-one, with a mode on each side:
+One controller, many clients — with a mode on each side:
 
-- **Connect to systems** — the computer with your physical mouse and keyboard. It starts the connection and controls the other computer.
-- **Get connected** — the computer to be controlled. It waits for a request and **approves every connection**, including from a computer it has connected to before.
+- **Connect to systems** — the computer with your physical mouse and keyboard. It connects to and controls **multiple systems** (up to eight), and the cursor crosses between all of them across the arranged desk.
+- **Get connected** — a computer to be controlled. It waits for a request and **approves every connection**, including from a computer it has connected to before.
 
-A computer already in a session is **busy** and will not accept another connection until it disconnects.
+A computer already controlled by another system is **busy** and refuses other controllers until it disconnects. A controller likewise cannot be controlled while it is driving other systems.
 
-## Connect two computers
+## Connect your systems
 
 ![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover.svg)
 
 *Discover: pick a mode — **Connect to systems** to control the other computer, or **Get connected** to let it control this one. Nearby systems appear on the radar and in the device list.*
 
-1. **Install DriftPad on both computers** from the [Download & Install](../install/) page, and put them on the same local network.
+1. **Install DriftPad on every system** from the [Download & Install](../install/) page, and put them on the same local network.
 2. On the computer to be controlled, choose **Get connected**. Note its 9-digit connection number — it identifies the computer, but grants nothing by itself.
-3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick the other computer from the nearby list or enter its 9-digit number. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
+3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick a system from the nearby list or enter its 9-digit number. Repeat to add more systems to the same desk — each one approves its own connection. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
 4. **Approve the request** on the Get connected computer. For a new computer, check that the confirmation code matches on both screens; a computer that has connected before is labelled as already paired and has no code to compare. Decline, and nothing connects.
-5. **Arrange the desk**: open the Desk tab and snap the other computer against the edge it physically sits on, including outer edges of multi-monitor setups. **Identify** flashes numbered markers so you know which screen is which.
+5. **Arrange the desk**: open the Desk tab and snap every connected system against the edge it physically sits on, including outer edges of multi-monitor setups. The arrangement syncs live to all connected systems. **Identify** flashes numbered markers so you know which screen is which.
 
 Then push the cursor through the shared edge — keyboard and clipboard follow. `Ctrl+Alt+Shift+Esc` returns control to your local computer at any time and releases held keys.
 
 ## Clipboard and files
 
-- **Clipboard**: copy text or an image on one computer, paste on the other. Direction (bidirectional, send only, receive only, off) is set in Settings.
-- **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. The other connected computer sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
+- **Clipboard**: copy text or an image on one system, paste on any other connected system. Direction (bidirectional, send only, receive only, off) is set in Settings.
+- **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. Every connected system sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
 
 ![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
 

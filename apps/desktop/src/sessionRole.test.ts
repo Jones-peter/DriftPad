@@ -75,6 +75,36 @@ describe("deriveSessionRole", () => {
     expect(role.controlling[0]?.name).toBe("Screen 3");
   });
 
+  it("lists every controlled client in multi-client mode", () => {
+    const role = deriveSessionRole({
+      configRole: "server",
+      peers: [homePc],
+      metrics: [
+        metric({ direction: "outbound", display_name: "System B", screen_number: 2 }),
+        metric({
+          peer_id_hex: "b".repeat(32),
+          direction: "outbound",
+          display_name: "System C",
+          screen_number: 3,
+        }),
+        metric({
+          peer_id_hex: "c".repeat(32),
+          direction: "outbound",
+          display_name: "System D",
+          screen_number: 4,
+          connected: false,
+        }),
+      ],
+    });
+    expect(role.kind).toBe("controlling");
+    expect(role.controlling.map((peer) => peer.name)).toEqual([
+      "System B",
+      "System C",
+      "System D",
+    ]);
+    expect(role.controlledBy).toHaveLength(0);
+  });
+
   it("keeps reconnecting peers in their role bucket", () => {
     const role = deriveSessionRole({
       configRole: "client",

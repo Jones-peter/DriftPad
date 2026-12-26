@@ -5,7 +5,7 @@ import { DRIFTPAD_VERSION } from "../version";
 
 const title = "DriftPad — Drift across screens.";
 const description =
-  "DriftPad shares one mouse and keyboard between two computers on the same desk. One computer connects, the other approves every connection. Mouse, keyboard and clipboard cross over encrypted QUIC on your local network, and files are shared through a network shelf. No account, no relay server.";
+  "DriftPad: one mouse and keyboard controls multiple systems on your network. Arrange them as one desk and drift between them — each system approves every connection. Mouse, keyboard and clipboard cross over encrypted QUIC, and files are shared through a local network shelf. No account, no relay server.";
 const rawBase = import.meta.env.BASE_URL || "/";
 const baseUrl = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 const releaseUrl = "https://github.com/Jones-peter/DriftPad/releases/latest";
@@ -308,13 +308,14 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <div class="hero-grid">
           <div>
             <p class="hero-meta">Open source · <b>Local network only</b> · No account</p>
-            <h1>One mouse and keyboard. Two computers.</h1>
+            <h1>One mouse and keyboard. Every system on your desk.</h1>
             <p class="subtitle">Drift across screens.</p>
             <p class="hero-lead">
-              Push the cursor through the edge of the screen and control follows —
+              Connect system after system, arrange them like the real desk, and push
+              the cursor through screen edges — control follows,
               <strong>typing and clipboard come with it</strong>. Files wait on a shared
-              network shelf until the other computer downloads them. Every connection
-              is approved in person, on the other machine.
+              local network shelf until any connected system downloads them. Every
+              connection is approved in person, on that machine.
             </p>
 
             <div class="install">
@@ -453,7 +454,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <dl class="specs">
           <div class="spec">
             <dt>Connection</dt>
-            <dd>One-to-one<span>One controls, one is controlled. A busy computer takes no second connection.</span></dd>
+            <dd>Multi-client<span>One controller drives up to eight systems. A system already controlled by someone else is busy and refuses other controllers.</span></dd>
           </div>
           <div class="spec">
             <dt>Approval</dt>
@@ -461,7 +462,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           </div>
           <div class="spec">
             <dt>Transport</dt>
-            <dd>Encrypted QUIC<span>TLS 1.3, directly between the two computers on your local network.</span></dd>
+            <dd>Encrypted QUIC<span>TLS 1.3, directly between your systems on your local network.</span></dd>
           </div>
           <div class="spec">
             <dt>Account</dt>
@@ -475,20 +476,20 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <div class="section-head">
           <p class="kicker">How it works</p>
           <div>
-            <h2>Connect on one side. Approve on the other.</h2>
-            <p class="lede">Install DriftPad on both computers, pick a mode on each, approve in person. That is the whole setup.</p>
+            <h2>Connect from one desk. Approve on each system.</h2>
+            <p class="lede">Install DriftPad on every system, pick a mode on each, approve in person. That is the whole setup.</p>
           </div>
         </div>
         <div class="steps">
           <div class="step">
             <span class="step-no">01</span>
             <h3>Connect to systems<span class="ui">on the computer with your mouse &amp; keyboard</span></h3>
-            <p>Nearby computers show up on the radar. Pick one and connect. If discovery is blocked on your network, type the other computer’s <strong>IP and 9-digit connection number</strong> instead.</p>
+            <p>Nearby systems show up on the radar. Pick one and connect, then add the next — they all join the same desk. If discovery is blocked on your network, type a system’s <strong>IP and 9-digit connection number</strong> instead.</p>
           </div>
           <div class="step">
             <span class="step-no">02</span>
-            <h3>Get connected<span class="ui">on the computer to be controlled</span></h3>
-            <p>Choose <strong>Get connected</strong> and wait. The screen shows this computer’s name and connection number, and nothing else can connect while a session is running.</p>
+            <h3>Get connected<span class="ui">on each computer to be controlled</span></h3>
+            <p>Choose <strong>Get connected</strong> and wait. The screen shows this computer’s name and connection number; while it is controlled, other controllers are refused as busy.</p>
           </div>
           <div class="step">
             <span class="step-no">03</span>
@@ -542,7 +543,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           <p class="kicker">Features</p>
           <div>
             <h2>What crosses the seam</h2>
-            <p class="lede">Mouse, keyboard and clipboard between the two connected computers. Files through a shelf. All of it on your local network.</p>
+            <p class="lede">Mouse, keyboard and clipboard across every connected system. Files through a local shelf. All of it on your local network.</p>
           </div>
         </div>
         <div class="features">
@@ -553,22 +554,22 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           </div>
           <div class="feature">
             <h3>Clipboard</h3>
-            <p>Copy text or an image on one computer, paste on the other. Direction controls decide which way clipboard content is allowed to travel.</p>
+            <p>Copy text or an image on one system, paste on any other connected system. Direction controls decide which way clipboard content is allowed to travel.</p>
             <span class="fact">text + images</span>
           </div>
           <div class="feature">
             <h3>Network file shelf</h3>
-            <p>Share files and folders to a shelf, grouped under the sharing computer’s name. The other side downloads what it needs, when it needs it. Transfers are resumable and checked, and input never waits on a folder.</p>
+            <p>Share files and folders to a local network shelf, grouped under the sharing system’s name. Every connected system downloads what it needs, when it needs it. Transfers are resumable and checked, and input never waits on a folder.</p>
             <span class="fact">download on demand</span>
           </div>
           <div class="feature">
             <h3>Desk arrangement</h3>
-            <p>Snap each computer against the edge it physically sits on, outer edges of multi-monitor setups included. The arrangement syncs live to the other computer, so both sides agree on the seam.</p>
+            <p>Snap each system against the edge it physically sits on, outer edges of multi-monitor setups included. The arrangement syncs live to every connected system, so all sides agree on every seam.</p>
             <span class="fact">left · right · above · below</span>
           </div>
           <div class="feature">
             <h3>Encrypted, local</h3>
-            <p>The link is encrypted QUIC (TLS 1.3) directly between the two computers. Discovery stays on the local network. There is no relay to route through and no account to sign into.</p>
+            <p>Each link is encrypted QUIC (TLS 1.3) directly between your systems. Discovery stays on the local network. There is no relay to route through and no account to sign into.</p>
             <span class="fact">QUIC · TLS 1.3</span>
           </div>
           <div class="feature">
@@ -623,7 +624,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
             <ul>
               <li><span>Crossing edge</span><b>the side you arranged</b></li>
               <li><span>Return</span><b>back through the same seam</b></li>
-              <li><span>Sync</span><b>live, both computers</b></li>
+              <li><span>Sync</span><b>live, every connected system</b></li>
               <li><span>Identify</span><b>numbered markers on screen</b></li>
             </ul>
           </div>
@@ -651,11 +652,11 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
             </div>
             <div class="limit">
               <h3>Local network only</h3>
-              <p>Both computers must be on the same local network. There is no internet relay, so DriftPad cannot connect machines in different places. That is deliberate.</p>
+              <p>All systems must be on the same local network. There is no internet relay, so DriftPad cannot connect machines in different places. That is deliberate.</p>
             </div>
             <div class="limit">
-              <h3>One-to-one</h3>
-              <p>One computer controls, one is controlled. A computer already in a session is busy and cannot take a second connection.</p>
+              <h3>One controller per system</h3>
+              <p>One controller can drive up to eight systems, but a system already controlled by someone else is busy and refuses other controllers until it disconnects.</p>
             </div>
           </div>
           <aside class="limits-aside">
@@ -675,7 +676,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <div class="faq">
           <details>
             <summary>Do I need an account?</summary>
-            <p>No. There is no account, no sign-in and no relay server. The two computers find each other on your local network and connect directly.</p>
+            <p>No. There is no account, no sign-in and no relay server. Your systems find each other on your local network and connect directly.</p>
           </details>
           <details>
             <summary>Which platforms are supported?</summary>
@@ -691,7 +692,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           </details>
           <details>
             <summary>Can I control more than one other computer?</summary>
-            <p>Not at once. DriftPad is one-to-one: one computer controls, one is controlled, and a connected computer is busy for others.</p>
+            <p>Yes — that is the point. One controller drives up to eight systems on one arranged desk, cursor crossing between all of them. Each system approves every connection, and a system already controlled by someone else is busy and refuses other controllers.</p>
           </details>
           <details>
             <summary>How do I get control back fast?</summary>
@@ -705,7 +706,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <div class="download">
           <div>
             <h2>Install DriftPad</h2>
-            <p class="lede">Run one command on each computer. Then choose Connect to systems on one side, Get connected on the other, and approve.</p>
+            <p class="lede">Run one command on each system. Then choose Connect to systems on the controller, Get connected on each client, and approve each connection.</p>
             <p class="hero-alt">Prefer a file? <a href={releaseUrl}>GitHub latest release</a> · <a href={`${baseUrl}docs/install/`}>Install guide</a></p>
           </div>
           <div class="install">
@@ -735,7 +736,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
             <img src={`${baseUrl}logo.svg`} alt="" width="40" height="40" />
             <div class="name">DriftPad</div>
             <div class="tag">Drift across screens.</div>
-            <p class="small">One mouse and keyboard, shared between two computers on one desk. Open source, local network only, no account.</p>
+            <p class="small">One mouse and keyboard controlling multiple systems on your network, plus a local file sharing shelf. Open source, local network only, no account.</p>
           </div>
           <nav class="footer-col" aria-label="Product">
             <h4>Product</h4>

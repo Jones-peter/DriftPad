@@ -26,8 +26,9 @@ pub use transport::{
 };
 pub use trust::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS, INTENTIONAL_DISCONNECT_TOMBSTONE_SECS,
-    PairingGate, PendingPairingRequest, SESSION_GRANT_TTL_SECS, SESSION_PROMPT_COOLDOWN_SECS,
-    SESSION_RESERVATION_TTL_SECS, TrustStore, TrustedPeer, generate_pairing_code,
+    MAX_OUTBOUND_CLIENTS, PairingGate, PendingPairingRequest, SESSION_GRANT_TTL_SECS,
+    SESSION_PROMPT_COOLDOWN_SECS, SESSION_RESERVATION_TTL_SECS, TrustStore, TrustedPeer,
+    generate_pairing_code,
 };
 
 /// Default link heartbeat and pairing timing constraints.

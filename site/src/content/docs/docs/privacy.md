@@ -5,18 +5,18 @@ description: DriftPad works on your local network only — no account, no relay 
 
 _Last updated: 26 December 2026. This policy describes the DriftPad app and this website as they work today; if that changes, this page changes with it._
 
-DriftPad lets you share one mouse and keyboard between two computers on the same local network. It is built so that your input, clipboard and files never pass through anyone else's server — because there isn't one.
+DriftPad lets one mouse and keyboard control multiple systems on the same local network, with a local file sharing shelf between them. It is built so that your input, clipboard and files never pass through anyone else's server — because there isn't one.
 
 ## The short version
 
 - **No account.** There is no sign-up, login, or user profile.
-- **No relay server.** Sessions run directly between your two computers on your local network over an encrypted QUIC link (TLS 1.3, UDP 24800). DriftPad cannot connect computers on different networks.
+- **No relay server.** Sessions run directly between your systems on your local network over encrypted QUIC links (TLS 1.3, UDP 24800). DriftPad cannot connect computers on different networks.
 - **No telemetry or analytics.** The app contains no analytics, crash-reporting, advertising, or tracking code, and this website loads no analytics or tracking scripts. Nothing about how you use DriftPad is sent to the developer.
-- **Approval every time.** A session only starts when a person at the computer in **Get connected** mode approves the request — including requests from a computer that has connected before. Sessions are one-to-one; a computer already in a session is busy and refuses another connection.
+- **Approval every time.** A session only starts when a person at the computer in **Get connected** mode approves the request — including requests from a computer that has connected before. A controller may drive several approved systems at once; a computer already controlled by another system is busy and refuses other controllers.
 
 ## What other computers on your network can see
 
-So the two computers can find each other, DriftPad advertises itself on your local network (mDNS, plus a broadcast beacon on UDP 24801). That advertisement contains only:
+So your systems can find each other, DriftPad advertises itself on your local network (mDNS, plus a broadcast beacon on UDP 24801). That advertisement contains only:
 
 - the computer's display name,
 - its 9-digit connection number (an identifier, not a password),
@@ -25,13 +25,13 @@ So the two computers can find each other, DriftPad advertises itself on your loc
 
 Anyone on the same local network can see that a DriftPad computer exists and what it is called. They cannot connect without approval on that computer. If your display name is something you would rather not broadcast on a shared network, change it, and only run DriftPad on networks you trust.
 
-## What crosses between the two connected computers
+## What crosses between connected systems
 
-Only after approval, and only between the two computers in the session, over the encrypted link:
+Only after approval, and only between the controller and each approved client, over the encrypted link:
 
 - mouse, keyboard and scroll input from the controlling computer,
 - clipboard text and images, in the direction you allow in Settings (bidirectional, send only, receive only, or off),
-- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when the other computer downloads it** from the network shelf. Files are only shared with the currently connected, approved peer; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
+- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when the other computer downloads it** from the network shelf. Files are only shared with currently connected, approved systems; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
 
 ## What is stored on your computer
 

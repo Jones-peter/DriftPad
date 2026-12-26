@@ -1,8 +1,14 @@
-//! Live desk-arrangement sync between the two connected computers.
+//! Live desk-arrangement sync across the whole desk: one controller
+//! (A) plus every client it drives (B, C, D, ...).
 //!
-//! Both Desk pages must show the same physical layout: if A arranges B
-//! on its right, B's Desk page shows A on its left. The wire update
-//! carries every monitor of the pair in the *sender's* desk frame.
+//! Desk pages must show the same physical layout: if A arranges B on
+//! its right and C on its left, B's Desk page shows A on its left.
+//! The wire update carries every monitor of the connected desk in
+//! the *sender's* desk frame; a client receiving fellow-client
+//! placements it has no monitor geometry for skips those entries
+//! (its own pair geometry with the controller still syncs), and the
+//! controller relays an arrangement edit made on any client to the
+//! other clients.
 //! The receiver re-anchors by pure translation — its own first local
 //! monitor keeps its current position and every other monitor moves
 //! by the same offset — which preserves all relative geometry
@@ -87,11 +93,8 @@ fn stamp_order(a: &DeskLayoutStamp, b: &DeskLayoutStamp) -> Ordering {
     ))
 }
 
-/// Builds the wire update for the connected pair from the local desk.
-/// Only this machine's monitors and the connected peer's monitors are
-/// included: entries for other (offline) peers are neither the
-/// receiver's business nor its to rearrange. Returns `None` when a
-/// peer id is not valid hex or the desk has no monitor of the pair.
+/// Builds the wire update for one connected peer (pair form of
+/// [`build_desk_layout_update_for_peers`]).
 #[must_use]
 pub fn build_desk_layout_update(
     desk_monitors: &[DeskMonitorEntry],
@@ -99,8 +102,28 @@ pub fn build_desk_layout_update(
     local_peer_id_hex: &str,
     remote_peer_id_hex: &str,
 ) -> Option<ControlFrame> {
+    build_desk_layout_update_for_peers(
+        desk_monitors,
+        stamp,
+        local_peer_id_hex,
+        &[remote_peer_id_hex.to_owned()],
+    )
+}
+
+/// Builds the wire update for the connected desk from the local desk.
+/// This machine's monitors plus every included (connected) peer's
+/// monitors are carried, so a controller's arrangement of B, C and D
+/// reaches each client whole. Entries for offline peers are neither
+/// the receiver's business nor its to rearrange. Returns `None` when
+/// a peer id is not valid hex or the desk has no included monitor.
+#[must_use]
+pub fn build_desk_layout_update_for_peers(
+    desk_monitors: &[DeskMonitorEntry],
+    stamp: &DeskLayoutStamp,
+    local_peer_id_hex: &str,
+    included_peer_id_hexes: &[String],
+) -> Option<ControlFrame> {
     let local_id = PeerId(peer_id_hex_to_bytes(local_peer_id_hex)?);
-    let remote_id = PeerId(peer_id_hex_to_bytes(remote_peer_id_hex)?);
     let effective = effective_stamp(stamp, local_peer_id_hex);
     let origin = PeerId(peer_id_hex_to_bytes(&effective.origin_peer_id_hex)?);
     let placements: Vec<DeskMonitorPlacement> = desk_monitors
@@ -108,8 +131,8 @@ pub fn build_desk_layout_update(
         .filter_map(|m| {
             let owner = if m.is_local {
                 local_id
-            } else if m.peer_id_hex == remote_peer_id_hex {
-                remote_id
+            } else if included_peer_id_hexes.contains(&m.peer_id_hex) {
+                PeerId(peer_id_hex_to_bytes(&m.peer_id_hex)?)
             } else {
                 return None;
             };
@@ -152,15 +175,25 @@ pub fn apply_desk_layout_update(
     let Some(local_bytes) = peer_id_hex_to_bytes(local_peer_id_hex) else {
         return DeskLayoutApplyOutcome::Ignored("unknown local peer id");
     };
-    // The stamp origin is whoever made the edit, which may be either
-    // side of this pair (a layout we made, relayed back as the stale
-    // reply), but never a third party.
-    if stamp.origin_peer_id.0 != sender_bytes && stamp.origin_peer_id.0 != local_bytes {
+    // The stamp origin is whoever made the edit: the sender, us (a
+    // layout we made, relayed back as the stale reply), or a fellow
+    // client of the same controller whose edit the controller is
+    // relaying — in that case the origin owns placements in the
+    // update. An origin unrelated to the update is not trusted.
+    let origin_known = stamp.origin_peer_id.0 == sender_bytes
+        || stamp.origin_peer_id.0 == local_bytes
+        || placements
+            .iter()
+            .any(|p| p.owner_peer_id == stamp.origin_peer_id);
+    if !origin_known {
         return DeskLayoutApplyOutcome::Ignored("stamp origin is not in this session");
     }
-    if placements
+    // Fellow-client placements are expected (the controller sends the
+    // whole desk); entries we have no geometry for are skipped below.
+    // But an update with nothing for the sender or us is not ours.
+    if !placements
         .iter()
-        .any(|p| p.owner_peer_id.0 != sender_bytes && p.owner_peer_id.0 != local_bytes)
+        .any(|p| p.owner_peer_id.0 == sender_bytes || p.owner_peer_id.0 == local_bytes)
     {
         return DeskLayoutApplyOutcome::Ignored("placement owner is not in this session");
     }
@@ -201,12 +234,14 @@ pub fn apply_desk_layout_update(
     };
 
     for entry in &mut config.desk_monitors {
+        // Local, sender, and any fellow client we already know
+        // geometry for; unknown owners have no entry and are skipped.
         let owner_bytes = if entry.is_local {
             local_bytes
-        } else if entry.peer_id_hex == sender_peer_id_hex {
-            sender_bytes
+        } else if let Some(bytes) = peer_id_hex_to_bytes(&entry.peer_id_hex) {
+            bytes
         } else {
-            continue; // offline third peer: not part of this pair's layout
+            continue;
         };
         if let Some(p) = placements
             .iter()
@@ -248,7 +283,7 @@ pub fn desk_positions_moved(before: &[DeskMonitorEntry], after: &[DeskMonitorEnt
 mod tests {
     use super::{
         DeskLayoutApplyOutcome, apply_desk_layout_update, build_desk_layout_update,
-        desk_positions_moved, peer_id_hex_to_bytes,
+        build_desk_layout_update_for_peers, desk_positions_moved, peer_id_hex_to_bytes,
     };
     use crate::config::{AppSettings, DaemonPersistentConfig, DeskLayoutStamp, DeskMonitorEntry};
     use driftpad_protocol::{ControlFrame, DeskLayoutStamp as WireStamp, MonitorId, PeerId};
@@ -483,6 +518,73 @@ mod tests {
             panic!("expected desk layout update");
         };
         assert_eq!(placements.len(), 2, "third peer not shared");
+    }
+
+    #[test]
+    fn controller_desk_with_two_clients_syncs_whole_and_relays_edits() {
+        const C: &str = "cccccccccccccccccccccccccccccccc";
+        // A controls B (right) and C (left).
+        let a_desk = vec![
+            entry("local", 1, 0, 0),
+            entry(B, 1, 1920, 0),
+            entry(C, 1, -1920, 0),
+        ];
+        let frame = build_desk_layout_update_for_peers(
+            &a_desk,
+            &stamp(100, A, 1),
+            A,
+            &[B.to_owned(), C.to_owned()],
+        )
+        .unwrap();
+        let ControlFrame::DeskLayoutUpdate {
+            stamp: wire,
+            placements,
+        } = frame
+        else {
+            panic!("expected desk layout update");
+        };
+        assert_eq!(placements.len(), 3, "whole desk carried");
+        // B knows only itself + A: C's placement is skipped, pair
+        // geometry still applies (A on B's left).
+        let mut b_cfg = config(
+            vec![entry("local", 1, 0, 0), entry(A, 1, 1920, 0)],
+            DeskLayoutStamp::default(),
+        );
+        assert_eq!(
+            apply_desk_layout_update(&mut b_cfg, A, B, wire, &placements),
+            DeskLayoutApplyOutcome::Applied
+        );
+        assert_eq!(pos(&b_cfg, A, 1), (-1920, 0));
+
+        // C rearranges on its own desk; A applies and relays to B with
+        // origin=C. B must accept the relayed stamp (origin owns
+        // placements) instead of ignoring it as a third party.
+        let relayed = build_desk_layout_update_for_peers(
+            &[
+                entry("local", 1, 0, 0),
+                entry(B, 1, 1920, 1080),
+                entry(C, 1, -1920, 0),
+            ],
+            &stamp(200, C, 1),
+            A,
+            &[B.to_owned(), C.to_owned()],
+        )
+        .unwrap();
+        let ControlFrame::DeskLayoutUpdate {
+            stamp: wire,
+            placements,
+        } = relayed
+        else {
+            panic!("expected desk layout update");
+        };
+        assert_eq!(
+            apply_desk_layout_update(&mut b_cfg, A, B, wire, &placements),
+            DeskLayoutApplyOutcome::Applied,
+            "relayed fellow-client edit applies"
+        );
+        // B anchored at origin; A moved up relative to B.
+        assert_eq!(pos(&b_cfg, "local", 1), (0, 0));
+        assert_eq!(pos(&b_cfg, A, 1), (-1920, -1080));
     }
 
     #[test]

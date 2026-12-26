@@ -245,6 +245,37 @@ mod tests {
     }
 
     #[test]
+    fn cursor_chains_across_multiple_clients() {
+        // Desk: C | A | B | D in a row. From B's right edge the
+        // cursor crosses into D (not back to A); from B's left edge
+        // into A; from A's left edge into C.
+        let a = rect(0, 0);
+        let b = peer(1920, 0);
+        let c = peer(-1920, 0);
+        let d = peer(3840, 0);
+        let (idx, ex, _) = cross_index(resolve_crossing(
+            b.rect,
+            ScreenEdge::Right,
+            MID,
+            &[peer(0, 0), d],
+        ));
+        assert_eq!(idx, 1, "B right -> D");
+        assert_eq!(ex, ENTRY_INSET_PX);
+        let (idx, ex, _) = cross_index(resolve_crossing(
+            b.rect,
+            ScreenEdge::Left,
+            MID,
+            &[peer(0, 0), d],
+        ));
+        assert_eq!(idx, 0, "B left -> A");
+        assert_eq!(ex, 1920 - ENTRY_INSET_PX - 1);
+        let (idx, _, _) = cross_index(resolve_crossing(a, ScreenEdge::Left, MID, &[b, c, d]));
+        assert_eq!(idx, 1, "A left -> C");
+        let (idx, _, _) = cross_index(resolve_crossing(a, ScreenEdge::Right, MID, &[b, c, d]));
+        assert_eq!(idx, 0, "A right -> B");
+    }
+
+    #[test]
     fn peer_on_left_crosses_left_and_returns_right() {
         let local = rect(0, 0);
         let remote = peer(-1920, 0);

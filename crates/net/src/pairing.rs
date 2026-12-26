@@ -505,7 +505,7 @@ pub async fn request_pairing_as_client(
                     "pairing requests are disabled on the other computer"
                 }
                 PairingRejectReason::SessionBusy => {
-                    "the other computer is already connected to a computer; disconnect that session first, then try again"
+                    "the other computer is already connected (controlled by another system, or controlling others); disconnect that session first, then try again"
                 }
             })),
             PairingMessage::Request { .. } => Err(NetError::PairingFailed(
@@ -522,7 +522,8 @@ pub async fn request_pairing_as_client(
 }
 
 /// Handles an incoming consent-pairing stream (`P2` preface already read by
-/// the transport): refuses as busy while another session is connected,
+/// the transport): refuses as busy while this machine is controlled by
+/// another system (or is itself controlling others),
 /// rate-limits, surfaces a prompt via the gate for the host user to
 /// accept/reject within the consent timeout, and pins the peer only on
 /// explicit accept. This always prompts, pinned or not. On accept the
@@ -583,10 +584,13 @@ pub async fn handle_pairing_request_as_server(
         let _ = reject!(&mut send, PairingRejectReason::Disabled).await;
         return Err(NetError::PairingClosed);
     }
-    // One client <-> one server: while a session is connected (either
-    // direction) or reserved, refuse before prompting so the existing
-    // session is never disturbed and the initiator gets a clear busy
-    // reason instead of a prompt nobody should accept.
+    // Busy rule: a machine already controlled by another system (or
+    // reserved for its approved controller, or itself controlling
+    // other systems) refuses before prompting, so live sessions are
+    // never disturbed and the initiator gets a clear busy reason
+    // instead of a prompt nobody should accept. Adding another
+    // client to a controller is the initiator dialling out, which
+    // does not pass through here.
     if pairing_gate.session_busy() {
         let _ = reject!(&mut send, PairingRejectReason::SessionBusy).await;
         return Err(NetError::PairingFailed(
@@ -623,9 +627,9 @@ pub async fn handle_pairing_request_as_server(
     let decision = tokio::time::timeout(timeout, decision_rx).await;
     match decision {
         Ok(Ok(true)) => {
-            // Reserve the one-to-one slot + grant the following pinned
-            // session. If another session claimed the slot while the
-            // prompt was up, refuse as busy instead of double-connecting.
+            // Reserve the inbound slot + grant the following pinned
+            // session. If another session claimed it while the prompt
+            // was up, refuse as busy instead of double-connecting.
             if !pairing_gate.reserve_session(&client_fp.to_hex()) {
                 let _ = reject!(&mut send, PairingRejectReason::SessionBusy).await;
                 return Err(NetError::PairingFailed(

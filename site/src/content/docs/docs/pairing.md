@@ -1,16 +1,16 @@
 ---
 title: Pairing & Trust Model
-description: Approval on every connection, one-to-one sessions, and why the 9-digit number is only an identifier.
+description: Approval on every connection, multi-client control with busy refusal, and why the 9-digit number is only an identifier.
 ---
 
-DriftPad encrypts the link between the two connected computers with QUIC and TLS 1.3 (mutual, pinned peer keys). There are no user accounts, no cloud relay, and no unencrypted fallback.
+DriftPad encrypts every link between the controller and its clients with QUIC and TLS 1.3 (mutual, pinned peer keys). There are no user accounts, no cloud relay, and no unencrypted fallback.
 
 ## Modes: Connect to systems and Get connected
 
-- **Connect to systems**: the controlling computer, with the physical mouse and keyboard. It initiates.
-- **Get connected**: the controlled computer. It waits, shows the request, and decides.
+- **Connect to systems**: the controlling computer, with the physical mouse and keyboard. It initiates, and may control **multiple systems at once** (up to eight).
+- **Get connected**: a controlled computer. It waits, shows the request, and decides.
 
-Sessions are **one-to-one**. A computer already connected is **busy** and refuses another connection until it disconnects.
+A computer **already controlled by another system is busy** and refuses other controllers until it disconnects — approval popup or not, nobody can take over a controlled system. A controller also refuses inbound control while it drives other systems.
 
 ## Approval every time
 
