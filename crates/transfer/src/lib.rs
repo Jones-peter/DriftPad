@@ -21,11 +21,13 @@ pub use sanitize::{
     MAX_RELATIVE_PATH_BYTES, MAX_RELATIVE_PATH_DEPTH, sanitize_file_name, sanitize_relative_path,
 };
 pub use share::{
-    CachedPeerShares, MAX_SHARE_FILES, MAX_SHARE_FRAME_BYTES, MAX_SHARE_NAME_BYTES,
-    MAX_SHARE_TOTAL_BYTES, MAX_SHARED_ITEMS, RemoteShareCache, SHARE_PROTOCOL_VERSION, ShareList,
-    ShareMessage, ShareRegistry, SharedItemInfo, authorize_download, read_share_message,
-    receive_shared_item, serve_shared_item, validate_download_offer, validate_share_list,
-    validate_shared_item, write_share_message,
+    BrowseEntry, CachedPeerShares, MAX_BROWSE_ENTRIES, MAX_SHARE_ALLOWED_PEERS, MAX_SHARE_FILES,
+    MAX_SHARE_FRAME_BYTES, MAX_SHARE_NAME_BYTES, MAX_SHARE_TOTAL_BYTES, MAX_SHARED_ITEMS,
+    RemoteShareCache, SHARE_PROTOCOL_VERSION, ShareList, ShareMessage, ShareRegistry,
+    SharedItemInfo, authorize_browse, authorize_download, browse_shared_item, read_share_message,
+    receive_shared_item, resolve_shared_subpath, serve_shared_download, serve_shared_item,
+    validate_browse_entries, validate_download_offer, validate_share_list, validate_share_rel_path,
+    validate_shared_item, validate_subpath_download_item, write_share_message,
 };
 
 /// Direction policy for clipboard or file transfers between paired devices.

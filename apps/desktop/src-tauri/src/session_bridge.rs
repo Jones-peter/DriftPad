@@ -2409,6 +2409,9 @@ impl ServerHub {
                 let data_chan = c.data_channel();
                 // Network sharing: announce our list to this client (and
                 // relay other clients' lists to it) on the fresh link.
+                hub_bg
+                    .shares
+                    .set_trust_store(state_bg.trust_store().clone());
                 let share_link_gen = hub_bg.shares.register_link(
                     &pid_bg,
                     &remote_label,
@@ -3278,6 +3281,7 @@ pub(crate) async fn run_client_session(
     // Network sharing as a client: announce our list to the server (which
     // relays it to fellow clients) and receive theirs grouped by system.
     let share_connected = Arc::new(AtomicBool::new(true));
+    hub.shares().set_trust_store(state.trust_store().clone());
     let share_link_gen = hub.shares().register_link(
         &peer_id_hex,
         &server_name,

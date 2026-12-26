@@ -631,6 +631,7 @@ pub async fn handle_pairing_request_as_server(
         remote.to_string(),
         confirmation_code,
         "pairing",
+        None,
     ) {
         Ok(pair) => pair,
         Err(err) => {
@@ -642,7 +643,7 @@ pub async fn handle_pairing_request_as_server(
     let timeout = pairing_gate.consent_timeout();
     let decision = tokio::time::timeout(timeout, decision_rx).await;
     match decision {
-        Ok(Ok(true)) => {
+        Ok(Ok(decision)) if decision.accept => {
             // Reserve the inbound slot + grant the following pinned
             // session. If another session claimed it while the prompt
             // was up, refuse as busy instead of double-connecting.
@@ -657,13 +658,16 @@ pub async fn handle_pairing_request_as_server(
             // granted pinned session the moment Accept arrives, and
             // that dial must never race ahead of the pin and bounce
             // off as "untrusted" after the host already approved.
-            let peer = TrustedPeer::new(client_fp, display_name);
+            // Persist the approval popup's file-access checkbox with
+            // the pin: unchecked = control only, no shared files.
+            let mut peer = TrustedPeer::new(client_fp, display_name);
+            peer.file_access = decision.file_access;
             trust_store.pin_peer(peer.clone());
             write_pairing_message(&mut send, &accept_msg).await?;
             pairing_gate.record_pairing_success(&rate_key);
             Ok(peer)
         }
-        Ok(Ok(false)) => {
+        Ok(Ok(_)) => {
             pairing_gate.record_pairing_failure(&rate_key);
             let _ = reject!(&mut send, PairingRejectReason::Declined).await;
             Err(NetError::PairingFailed("pairing declined by host user"))

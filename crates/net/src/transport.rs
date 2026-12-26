@@ -486,11 +486,14 @@ impl QuicEndpoint {
             if pairing_gate.session_busy_for_inbound(&fp_hex) {
                 return Err(NetError::SessionBusy);
             }
-            let peer_name = trust_store
+            let (peer_name, current_file_access) = trust_store
                 .list_peers()
                 .into_iter()
                 .find(|peer| peer.fingerprint == *peer_fp)
-                .map_or_else(|| "Paired computer".to_owned(), |peer| peer.display_name);
+                .map_or_else(
+                    || ("Paired computer".to_owned(), true),
+                    |peer| (peer.display_name, peer.file_access),
+                );
             let confirmation_code = export_tls_binding(conn).map_or_else(
                 |_| "------".to_owned(),
                 |binding| {
@@ -504,12 +507,18 @@ impl QuicEndpoint {
                     conn.remote_address().to_string(),
                     confirmation_code,
                     "session",
+                    // Checkbox starts at the peer's current permission.
+                    Some(current_file_access),
                 )
                 .map_err(|_| NetError::SessionBusy)?;
             let decision = tokio::time::timeout(pairing_gate.consent_timeout(), decision_rx).await;
             match decision {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
+                Ok(Ok(decision)) if decision.accept => {
+                    // Persist the approval checkbox for this connection
+                    // (the desktop shell saves the trust store).
+                    trust_store.set_file_access_by_fingerprint_hex(&fp_hex, decision.file_access);
+                }
+                Ok(Ok(_)) => {
                     pairing_gate.record_session_prompt_declined(&fp_hex);
                     return Err(NetError::PairingFailed("connection declined by host user"));
                 }

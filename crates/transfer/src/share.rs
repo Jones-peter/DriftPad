@@ -25,6 +25,17 @@
 //! with its own BLAKE3 offer; the receiver validates every offered path
 //! stays under the shared folder name. Empty sub-folders are not recreated
 //! (only files are transferred), and symlinks are never followed.
+//!
+//! File-manager browsing: a connected peer may list one directory level
+//! inside a shared folder ([`ShareMessage::BrowseRequest`]) and download
+//! a single file or sub-folder inside it
+//! ([`ShareMessage::DownloadRequest::rel_path`]). A folder/sub-folder
+//! download requested this way is zipped by the owner into one `.zip`
+//! file and sent through the same transfer engine. A download request
+//! *without* `rel_path` keeps the original whole-item behaviour (folder
+//! = recursive manifest), so old peers keep working; a browse request to
+//! an old peer is an unknown message kind it drops, which the requester
+//! surfaces as an "older version" error.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +70,14 @@ pub const MAX_SHARE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 pub const MAX_SHARE_FRAME_BYTES: usize = 256 * 1024;
 /// Maximum UTF-8 byte length of an owner/requester display name on the wire.
 pub const MAX_SHARE_OWNER_NAME_BYTES: usize = 64;
+/// Maximum entries returned by one browse request (one directory level).
+/// Larger folders report `truncated: true` so the UI can say so instead
+/// of rendering an unbounded list (and the frame stays bounded).
+pub const MAX_BROWSE_ENTRIES: usize = 500;
+/// Internal cap on directory entries scanned while browsing, so a folder
+/// with millions of children cannot stall the owner; anything past this
+/// also reports `truncated: true`.
+const MAX_BROWSE_SCAN: usize = 100_000;
 
 /// Public description of one shared file or folder. Contains no local path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +97,18 @@ pub struct SharedItemInfo {
     /// each BLAKE3-verified individually during download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blake3_hex: Option<String>,
+    /// Per-share access control: peer id hexes allowed to see/download
+    /// this item. `None` = every connected peer with file access (the
+    /// default). Carried in announces to the relaying server so it can
+    /// filter relayed lists per recipient; stripped before a list is
+    /// shown to / forwarded to a non-server peer. Enforcement is always
+    /// at the owner (browse/download), never trusted from the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_peer_ids: Option<Vec<String>>,
 }
+
+/// Maximum peers in one item's explicit allowed set.
+pub const MAX_SHARE_ALLOWED_PEERS: usize = 64;
 
 /// One system's complete share list at a given revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +126,18 @@ pub struct ShareList {
     pub revision: u64,
     /// Currently shared items (empty after unsharing everything).
     pub items: Vec<SharedItemInfo>,
+}
+
+/// One entry in a browsed directory level of a shared folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseEntry {
+    /// Single sanitized path segment (never contains `/`).
+    pub name: String,
+    /// `true` for a sub-folder (browse into it / download as `.zip`).
+    pub is_dir: bool,
+    /// File size in bytes. `0` for folders (recursive sizes are not
+    /// computed for a listing; the UI shows no size for folders).
+    pub size_bytes: u64,
 }
 
 /// Messages exchanged on a dedicated share stream (`S1` preface).
@@ -125,6 +167,13 @@ pub enum ShareMessage {
         /// Display name paired with `requester_peer_id_hex` (relay only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requester_name: Option<String>,
+        /// File-manager sub-path inside the shared item: `Some("")` is the
+        /// item root, `Some("a/b")` a file or sub-folder inside it. A
+        /// folder/sub-folder is zipped by the owner into one `.zip`.
+        /// `None` (old peers, whole-item download) keeps the original
+        /// behaviour: a folder streams as a recursive manifest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
     },
     /// Owner's verdict on a [`ShareMessage::DownloadRequest`].
     DownloadResponse {
@@ -142,6 +191,39 @@ pub enum ShareMessage {
         /// Sum of the following offers' bytes.
         #[serde(default)]
         total_bytes: u64,
+    },
+    /// Ask to list one directory level inside a shared folder.
+    /// Old peers do not know this kind and drop the stream.
+    BrowseRequest {
+        /// Peer id hex of the system that shared the item.
+        owner_peer_id_hex: String,
+        /// [`SharedItemInfo::id`] of the shared folder.
+        item_id: String,
+        /// Directory inside the shared folder: `""` is its root,
+        /// `"a/b"` a sub-folder. Level-by-level only.
+        rel_path: String,
+        /// Set only by a relaying server vouching for the real requester
+        /// (same rule as [`ShareMessage::DownloadRequest`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_peer_id_hex: Option<String>,
+        /// Display name paired with `requester_peer_id_hex` (relay only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_name: Option<String>,
+    },
+    /// Owner's reply to a [`ShareMessage::BrowseRequest`]: one level.
+    BrowseResponse {
+        /// Whether the listing was served.
+        accepted: bool,
+        /// Human-readable rejection reason when `accepted == false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Entries of the requested level, folders first then by name,
+        /// capped at [`MAX_BROWSE_ENTRIES`].
+        #[serde(default)]
+        entries: Vec<BrowseEntry>,
+        /// `true` when the folder has more entries than were returned.
+        #[serde(default)]
+        truncated: bool,
     },
 }
 
@@ -196,6 +278,14 @@ pub fn validate_shared_item(item: &SharedItemInfo) -> Result<(), TransferError> 
     {
         return Err(TransferError::Protocol(
             "invalid share item BLAKE3 hash".to_owned(),
+        ));
+    }
+    if let Some(allowed) = &item.allowed_peer_ids
+        && (allowed.len() > MAX_SHARE_ALLOWED_PEERS
+            || allowed.iter().any(|id| !is_hex_id(id, 16, 64)))
+    {
+        return Err(TransferError::Protocol(
+            "invalid share item allowed peer list".to_owned(),
         ));
     }
     Ok(())
@@ -266,6 +356,67 @@ pub fn authorize_download(
     Ok(())
 }
 
+/// Pure authorisation decision for serving one browse request: exactly
+/// the connected+paired + send-policy rule downloads use (browsing leaks
+/// file names/sizes, so it is never more permissive than downloading).
+///
+/// # Errors
+/// Returns a static rejection reason suitable for
+/// [`ShareMessage::BrowseResponse`].
+pub fn authorize_browse(
+    requester_connected_paired: bool,
+    item_exists: bool,
+    direction: TransferPolicyDirection,
+) -> Result<(), &'static str> {
+    authorize_download(requester_connected_paired, item_exists, direction)
+}
+
+/// Whether `rel_path` is a syntactically safe share sub-path: `""` (the
+/// shared item root) or a sanitized `/`-separated relative path. This is
+/// only the syntax check; owners additionally canonicalize under the
+/// shared root and refuse symlinks ([`resolve_shared_subpath`]).
+#[must_use]
+pub fn validate_share_rel_path(rel_path: &str) -> bool {
+    rel_path.is_empty() || sanitize_relative_path(rel_path).is_some()
+}
+
+/// Validates untrusted browse entries from the wire (count cap, single
+/// sanitized segments, no duplicates, sane sizes).
+#[must_use]
+pub fn validate_browse_entries(entries: &[BrowseEntry]) -> bool {
+    if entries.len() > MAX_BROWSE_ENTRIES {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    entries.iter().all(|entry| {
+        entry.name.len() <= MAX_SHARE_NAME_BYTES
+            && sanitize_file_name(&entry.name).is_some()
+            && entry.size_bytes <= MAX_SHARE_TOTAL_BYTES
+            && seen.insert(entry.name.as_str())
+    })
+}
+
+/// Whether a sub-path download response item is the one the requester
+/// asked for: a single file named after the requested file, or the
+/// requested folder zipped as `<folder>.zip`. Pins the save name so a
+/// hostile owner cannot make the receiver write some other file.
+#[must_use]
+pub fn validate_subpath_download_item(
+    item: &SharedItemInfo,
+    shared_item_name: &str,
+    rel_path: &str,
+) -> bool {
+    if item.is_dir || item.file_count != 1 || validate_shared_item(item).is_err() {
+        return false;
+    }
+    let base = if rel_path.is_empty() {
+        shared_item_name
+    } else {
+        rel_path.rsplit('/').next().unwrap_or(rel_path)
+    };
+    item.name == base || item.name == format!("{base}.zip")
+}
+
 /// Validates one incoming file offer against the item being downloaded.
 ///
 /// The offered relative path must be exactly the shared file name, or live
@@ -304,6 +455,9 @@ pub fn validate_download_offer(
 struct LocalShare {
     path: PathBuf,
     info: SharedItemInfo,
+    /// Explicit allowed peer id hexes; `None` = all connected peers
+    /// with file access.
+    allowed_peers: Option<std::collections::BTreeSet<String>>,
 }
 
 /// Local registry of items this system shares into the network.
@@ -355,15 +509,80 @@ impl ShareRegistry {
     }
 
     /// Public descriptions of all shared items, sorted by name.
+    /// Each info carries its explicit allowed-peer list, if any.
     #[must_use]
     pub fn infos(&self) -> Vec<SharedItemInfo> {
         let mut infos: Vec<SharedItemInfo> = self
             .items
             .values()
-            .map(|share| share.info.clone())
+            .map(|share| {
+                let mut info = share.info.clone();
+                info.allowed_peer_ids = share
+                    .allowed_peers
+                    .as_ref()
+                    .map(|set| set.iter().cloned().collect());
+                info
+            })
             .collect();
         infos.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         infos
+    }
+
+    /// Whether `peer_id_hex` may see/browse/download `item_id`
+    /// (per-share access control; unrestricted items allow everyone —
+    /// the caller still applies connected+paired+file-access checks).
+    #[must_use]
+    pub fn access_allowed(&self, item_id: &str, peer_id_hex: &str) -> bool {
+        self.items.get(item_id).is_some_and(|share| {
+            share
+                .allowed_peers
+                .as_ref()
+                .is_none_or(|set| set.contains(peer_id_hex))
+        })
+    }
+
+    /// Explicit allowed peer set for `item_id`: `None` when the item is
+    /// unrestricted (or unknown — check [`ShareRegistry::get`] first).
+    #[must_use]
+    pub fn allowed_peers(&self, item_id: &str) -> Option<Vec<String>> {
+        self.items
+            .get(item_id)
+            .and_then(|share| share.allowed_peers.as_ref())
+            .map(|set| set.iter().cloned().collect())
+    }
+
+    /// Toggles one system's access to one shared item. The first
+    /// toggle materializes the explicit set from `materialize_from`
+    /// (the currently connected file-access peers the caller supplies)
+    /// so "everyone except X" is representable; systems that connect
+    /// later are then not allowed until toggled on. Returns `false`
+    /// when the item is unknown.
+    pub fn set_access(
+        &mut self,
+        item_id: &str,
+        peer_id_hex: &str,
+        allowed: bool,
+        materialize_from: &[String],
+    ) -> bool {
+        let Some(share) = self.items.get_mut(item_id) else {
+            return false;
+        };
+        let set = share.allowed_peers.get_or_insert_with(|| {
+            materialize_from
+                .iter()
+                .take(MAX_SHARE_ALLOWED_PEERS)
+                .cloned()
+                .collect()
+        });
+        if allowed {
+            if set.len() < MAX_SHARE_ALLOWED_PEERS {
+                set.insert(peer_id_hex.to_owned());
+            }
+        } else {
+            set.remove(peer_id_hex);
+        }
+        self.revision = self.revision.saturating_add(1);
+        true
     }
 
     /// Builds the announceable list for this system.
@@ -375,6 +594,39 @@ impl ShareRegistry {
             owner_name: owner_name.to_owned(),
             revision: self.revision,
             items: self.infos(),
+        }
+    }
+
+    /// Announceable list filtered for one recipient peer: items that
+    /// peer may not access are omitted entirely. `keep_access_lists`
+    /// is for the relaying server only (it needs each item's allowed
+    /// set to filter its relay per recipient); direct recipients get
+    /// the lists stripped.
+    #[must_use]
+    pub fn list_for_peer(
+        &self,
+        owner_peer_id_hex: &str,
+        owner_name: &str,
+        peer_id_hex: &str,
+        keep_access_lists: bool,
+    ) -> ShareList {
+        let items = self
+            .infos()
+            .into_iter()
+            .filter(|info| self.access_allowed(&info.id, peer_id_hex))
+            .map(|mut info| {
+                if !keep_access_lists {
+                    info.allowed_peer_ids = None;
+                }
+                info
+            })
+            .collect();
+        ShareList {
+            version: SHARE_PROTOCOL_VERSION,
+            owner_peer_id_hex: owner_peer_id_hex.to_owned(),
+            owner_name: owner_name.to_owned(),
+            revision: self.revision,
+            items,
         }
     }
 
@@ -425,6 +677,7 @@ impl ShareRegistry {
             LocalShare {
                 path: canonical,
                 info: info.clone(),
+                allowed_peers: None,
             },
         );
         self.revision = self.revision.saturating_add(1);
@@ -448,10 +701,14 @@ impl ShareRegistry {
         let Some(share) = self.items.get_mut(item_id) else {
             return Ok(None);
         };
-        let refreshed = SharedItemInfo {
+        let mut refreshed = SharedItemInfo {
             id: item_id.to_owned(),
             ..scanned
         };
+        refreshed.allowed_peer_ids = share
+            .allowed_peers
+            .as_ref()
+            .map(|set| set.iter().cloned().collect());
         if share.info != refreshed {
             share.info = refreshed.clone();
             self.revision = self.revision.saturating_add(1);
@@ -500,6 +757,7 @@ async fn scan_share_path(path: &Path) -> Result<SharedItemInfo, TransferError> {
             is_dir: false,
             file_count: 1,
             blake3_hex: Some(hash.to_hex().to_string()),
+            allowed_peer_ids: None,
         });
     }
     if !meta.is_dir() {
@@ -555,6 +813,7 @@ async fn scan_share_path(path: &Path) -> Result<SharedItemInfo, TransferError> {
         is_dir: true,
         file_count,
         blake3_hex: None,
+        allowed_peer_ids: None,
     })
 }
 
@@ -859,6 +1118,532 @@ where
     Ok(received_base)
 }
 
+/// Resolves a browse/download sub-path inside a shared item to a real
+/// local path, traversal- and symlink-safe: the syntax must sanitize,
+/// every component under the shared root is checked with
+/// `symlink_metadata` (a symlinked component is refused, never
+/// followed), and the canonical result must stay under the canonical
+/// shared root. `""` resolves to the shared item itself.
+///
+/// # Errors
+/// Returns a human-readable reason for an invalid path, a missing
+/// entry, a symlink, or an escape attempt.
+pub async fn resolve_shared_subpath(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .await
+        .map_err(|_| "shared item no longer exists".to_owned())?;
+    if root_meta.file_type().is_symlink() {
+        return Err("shared item is a symlink".to_owned());
+    }
+    let canonical_root = fs::canonicalize(root)
+        .await
+        .map_err(|_| "shared item no longer exists".to_owned())?;
+    if rel_path.is_empty() {
+        return Ok(canonical_root);
+    }
+    let rel = sanitize_relative_path(rel_path)
+        .ok_or_else(|| "invalid path inside the shared item".to_owned())?;
+    if !root_meta.is_dir() {
+        return Err("shared item is not a folder".to_owned());
+    }
+    let mut current = canonical_root.clone();
+    for segment in rel.components() {
+        current.push(segment.as_os_str());
+        let meta = fs::symlink_metadata(&current)
+            .await
+            .map_err(|_| "path no longer exists inside the shared item".to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks inside a shared folder are not served".to_owned());
+        }
+    }
+    let canonical = fs::canonicalize(&current)
+        .await
+        .map_err(|_| "path no longer exists inside the shared item".to_owned())?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err("path escapes the shared item".to_owned());
+    }
+    Ok(canonical)
+}
+
+/// Lists one directory level inside a shared folder for a browse
+/// request: folders first, then files, each by name; symlinks and
+/// unsanitizable names are hidden (they can never be downloaded).
+/// Returns at most [`MAX_BROWSE_ENTRIES`] entries plus whether the
+/// folder had more (`truncated`). Authorisation is the caller's job
+/// (see [`authorize_browse`]).
+///
+/// # Errors
+/// Returns a human-readable reason when the item is not a folder, the
+/// sub-path is invalid/missing/not a directory, or it cannot be read.
+pub async fn browse_shared_item(
+    root: &Path,
+    item: &SharedItemInfo,
+    rel_path: &str,
+) -> Result<(Vec<BrowseEntry>, bool), String> {
+    if !item.is_dir {
+        return Err("shared item is not a folder".to_owned());
+    }
+    let dir = resolve_shared_subpath(root, rel_path).await?;
+    let meta = fs::symlink_metadata(&dir)
+        .await
+        .map_err(|_| "path no longer exists inside the shared item".to_owned())?;
+    if !meta.is_dir() {
+        return Err("path inside the shared item is not a folder".to_owned());
+    }
+    let mut entries: Vec<BrowseEntry> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    let mut reader = fs::read_dir(&dir)
+        .await
+        .map_err(|err| format!("shared folder could not be read: {err}"))?;
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|err| format!("shared folder could not be read: {err}"))?
+    {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_BROWSE_SCAN {
+            truncated = true;
+            break;
+        }
+        let child = entry.path();
+        let Ok(child_meta) = fs::symlink_metadata(&child).await else {
+            continue;
+        };
+        if child_meta.file_type().is_symlink() || !(child_meta.is_dir() || child_meta.is_file()) {
+            continue;
+        }
+        let Some(name) = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.len() <= MAX_SHARE_NAME_BYTES)
+            .and_then(sanitize_file_name)
+        else {
+            continue;
+        };
+        entries.push(BrowseEntry {
+            name: name.to_owned(),
+            is_dir: child_meta.is_dir(),
+            size_bytes: if child_meta.is_file() {
+                child_meta.len()
+            } else {
+                0
+            },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    if entries.len() > MAX_BROWSE_ENTRIES {
+        truncated = true;
+        entries.truncate(MAX_BROWSE_ENTRIES);
+    }
+    Ok((entries, truncated))
+}
+
+/// One planned zip: directory entry names (including the top folder and
+/// empty sub-folders) and files with traversal-safe entry names.
+#[derive(Debug)]
+struct ZipPlan {
+    dirs: Vec<String>,
+    files: Vec<(PathBuf, String, u64)>,
+    total_input_bytes: u64,
+}
+
+/// Walks `folder` planning a zip whose entries live under `top_name/`.
+/// Symlinks and unsanitizable segments are skipped (never followed),
+/// depth is capped like the manifest scan, and the shared-item file
+/// count / total size caps apply.
+async fn plan_zip(folder: &Path, top_name: &str) -> Result<ZipPlan, String> {
+    let mut plan = ZipPlan {
+        dirs: vec![top_name.to_owned()],
+        files: Vec::new(),
+        total_input_bytes: 0,
+    };
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(folder.to_path_buf(), top_name.to_owned(), 1)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let mut reader = fs::read_dir(&dir)
+            .await
+            .map_err(|err| format!("shared folder could not be read: {err}"))?;
+        let mut children = Vec::new();
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|err| format!("shared folder could not be read: {err}"))?
+        {
+            children.push(entry.path());
+        }
+        children.sort();
+        for child in children {
+            let Ok(meta) = fs::symlink_metadata(&child).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(segment) = child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(sanitize_file_name)
+            else {
+                continue;
+            };
+            let entry_name = format!("{prefix}/{segment}");
+            if sanitize_relative_path(&entry_name).is_none() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth + 1 < MAX_RELATIVE_PATH_DEPTH {
+                    plan.dirs.push(entry_name.clone());
+                    stack.push((child, entry_name, depth + 1));
+                }
+            } else if meta.is_file() {
+                if plan.files.len() >= MAX_SHARE_FILES {
+                    return Err(format!("folder has more than {MAX_SHARE_FILES} files"));
+                }
+                plan.total_input_bytes = plan.total_input_bytes.saturating_add(meta.len());
+                if plan.total_input_bytes > MAX_SHARE_TOTAL_BYTES {
+                    return Err("folder exceeds the shared-item size cap".to_owned());
+                }
+                plan.files.push((child, entry_name, meta.len()));
+            }
+        }
+    }
+    plan.dirs.sort();
+    plan.files.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(plan)
+}
+
+/// Writes the planned zip (deflate) to `dest`, reporting input bytes
+/// copied. Runs on a blocking thread; a file that changes size while
+/// zipping is copied as-is (the zip CRC still matches its contents).
+fn build_zip_file(
+    plan: &ZipPlan,
+    dest: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let file = std::fs::File::create(dest)
+        .map_err(|err| format!("could not create temporary zip: {err}"))?;
+    let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+    for dir in &plan.dirs {
+        writer
+            .add_directory(format!("{dir}/"), options)
+            .map_err(|err| format!("could not write zip: {err}"))?;
+    }
+    let mut copied = 0u64;
+    on_progress(0, plan.total_input_bytes);
+    let mut buf = vec![0u8; 64 * 1024];
+    for (src, entry_name, _) in &plan.files {
+        writer
+            .start_file(entry_name.clone(), options)
+            .map_err(|err| format!("could not write zip: {err}"))?;
+        let mut input = std::fs::File::open(src)
+            .map_err(|err| format!("shared file could not be read: {err}"))?;
+        loop {
+            let read = input
+                .read(&mut buf)
+                .map_err(|err| format!("shared file could not be read: {err}"))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..read])
+                .map_err(|err| format!("could not write zip: {err}"))?;
+            copied = copied.saturating_add(read as u64);
+            on_progress(copied, plan.total_input_bytes);
+        }
+    }
+    let mut inner = writer
+        .finish()
+        .map_err(|err| format!("could not write zip: {err}"))?;
+    inner
+        .flush()
+        .map_err(|err| format!("could not write zip: {err}"))?;
+    Ok(())
+}
+
+/// `<folder>.zip`, trimmed so the single segment stays within the share
+/// name cap even for a maximum-length folder name.
+fn zip_file_name(folder_name: &str) -> String {
+    let mut stem = folder_name.to_owned();
+    while stem.len() + ".zip".len() > MAX_SHARE_NAME_BYTES {
+        stem.pop();
+    }
+    format!("{stem}.zip")
+}
+
+async fn write_download_rejection<S>(stream: &mut S, reason: &str)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_share_message(
+        stream,
+        &ShareMessage::DownloadResponse {
+            accepted: false,
+            reason: Some(reason.to_owned()),
+            item: None,
+            file_count: 0,
+            total_bytes: 0,
+        },
+    )
+    .await;
+}
+
+/// Serves a download request on an already-authorized share stream,
+/// dispatching on `rel_path`: `None` is the original whole-item
+/// behaviour ([`serve_shared_item`], folder = recursive manifest, old
+/// peers); `Some(rel)` serves one file inside the item, or zips the
+/// requested folder/sub-folder (`""` = the whole shared folder) into a
+/// single `.zip` file. Either way `item` is refreshed in place with
+/// what is actually being served (for a sub-path: the file/zip name,
+/// `is_dir == false`, `file_count == 1`, actual size and BLAKE3).
+/// Authorisation is the caller's job (see [`authorize_download`]).
+/// Progress during zipping reports input bytes; the send phase then
+/// reports zip bytes (the requester only sees the send phase).
+///
+/// # Errors
+/// Returns a human-readable reason (also sent as the rejection
+/// response) when the sub-path is invalid, policy refuses, zipping
+/// fails, or the stream fails mid-download.
+pub async fn serve_shared_download<S>(
+    stream: &mut S,
+    path: &Path,
+    item: &mut SharedItemInfo,
+    rel_path: Option<&str>,
+    policy: &crate::engine::TransferPolicy,
+    pacer: &TransferPacer,
+    on_progress: impl FnMut(u64, u64) + Send + 'static,
+) -> Result<u64, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match rel_path {
+        None => serve_shared_item(stream, path, item, policy, pacer, on_progress).await,
+        Some(rel) => {
+            serve_shared_subpath(stream, path, item, rel, policy, pacer, on_progress).await
+        }
+    }
+}
+
+async fn serve_shared_subpath<S>(
+    stream: &mut S,
+    path: &Path,
+    item: &mut SharedItemInfo,
+    rel_path: &str,
+    policy: &crate::engine::TransferPolicy,
+    pacer: &TransferPacer,
+    mut on_progress: impl FnMut(u64, u64) + Send + 'static,
+) -> Result<u64, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    macro_rules! reject {
+        ($reason:expr) => {{
+            let reason: String = $reason;
+            write_download_rejection(stream, &reason).await;
+            return Err(reason);
+        }};
+    }
+    let resolved = match resolve_shared_subpath(path, rel_path).await {
+        Ok(resolved) => resolved,
+        Err(reason) => reject!(reason),
+    };
+    let meta = match fs::symlink_metadata(&resolved).await {
+        Ok(meta) => meta,
+        Err(_) => reject!("path no longer exists inside the shared item".to_owned()),
+    };
+    let base_name = match resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.len() <= MAX_SHARE_NAME_BYTES)
+        .and_then(sanitize_file_name)
+    {
+        Some(name) => name.to_owned(),
+        None => reject!("path inside the shared item has an unsafe name".to_owned()),
+    };
+
+    if meta.is_file() {
+        let plans = match plan_outgoing_path(&resolved).await {
+            Ok(plans) => plans,
+            Err(err) => reject!(format!("shared file could not be read: {err}")),
+        };
+        let Some((src_file, offer)) = plans.into_iter().next() else {
+            reject!("shared file could not be read".to_owned());
+        };
+        if offer.relative_path != base_name {
+            reject!("shared file has an unsafe name".to_owned());
+        }
+        if let Err(err) = policy.check_outgoing(&offer) {
+            reject!(err.to_string());
+        }
+        item.name = base_name;
+        item.is_dir = false;
+        item.file_count = 1;
+        item.size_bytes = offer.total_bytes;
+        item.blake3_hex = Some(offer.blake3_hex.clone());
+        let response = ShareMessage::DownloadResponse {
+            accepted: true,
+            reason: None,
+            item: Some(item.clone()),
+            file_count: 1,
+            total_bytes: offer.total_bytes,
+        };
+        write_share_message(stream, &response)
+            .await
+            .map_err(|err| err.to_string())?;
+        on_progress(0, offer.total_bytes);
+        send_file_stream_with_policy(stream, &src_file, &offer, policy, pacer, |sent| {
+            on_progress(sent, offer.total_bytes);
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        on_progress(offer.total_bytes, offer.total_bytes);
+        return Ok(offer.total_bytes);
+    }
+    if !meta.is_dir() {
+        reject!("path inside the shared item is not a file or folder".to_owned());
+    }
+
+    // Folder/sub-folder: zip it on the owner, send one .zip file.
+    let plan = match plan_zip(&resolved, &base_name).await {
+        Ok(plan) => plan,
+        Err(reason) => reject!(reason),
+    };
+    // Policy (direction/size/extension) applies to every file inside,
+    // exactly as the manifest download checked each offer, so zipping
+    // cannot smuggle a blocked extension past policy.
+    for (_, entry_name, size) in &plan.files {
+        let probe = TransferOffer {
+            transfer_id_hex: String::new(),
+            relative_path: entry_name.clone(),
+            total_bytes: *size,
+            blake3_hex: String::new(),
+            chunk_bytes: 0,
+        };
+        if let Err(err) = policy.check_outgoing(&probe) {
+            reject!(err.to_string());
+        }
+    }
+    let zip_name = zip_file_name(&base_name);
+    let zip_path = std::env::temp_dir().join(format!(
+        "driftpad-share-{}-{}.zip",
+        std::process::id(),
+        new_item_id(&resolved, &zip_name)
+    ));
+    let total_input = plan.total_input_bytes;
+    on_progress(0, total_input);
+    let zip_dest = zip_path.clone();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
+    let progress_zip = std::sync::Arc::clone(&progress);
+    let built = tokio::task::spawn_blocking(move || {
+        build_zip_file(&plan, &zip_dest, |done, total| {
+            if let Ok(mut callback) = progress_zip.lock() {
+                callback(done, total);
+            }
+        })
+    })
+    .await;
+    let mut on_progress = match std::sync::Arc::try_unwrap(progress) {
+        Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
+        Err(_) => {
+            let _ = fs::remove_file(&zip_path).await;
+            reject!("could not build zip".to_owned());
+        }
+    };
+    match built {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            let _ = fs::remove_file(&zip_path).await;
+            reject!(reason);
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&zip_path).await;
+            reject!("could not build zip".to_owned());
+        }
+    }
+    let result = serve_zip_file(
+        stream,
+        &zip_path,
+        &zip_name,
+        item,
+        policy,
+        pacer,
+        &mut on_progress,
+    )
+    .await;
+    let _ = fs::remove_file(&zip_path).await;
+    result
+}
+
+/// Sends the built zip as the single file of an accepted download.
+async fn serve_zip_file<S>(
+    stream: &mut S,
+    zip_path: &Path,
+    zip_name: &str,
+    item: &mut SharedItemInfo,
+    policy: &crate::engine::TransferPolicy,
+    pacer: &TransferPacer,
+    on_progress: &mut (impl FnMut(u64, u64) + Send),
+) -> Result<u64, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (zip_bytes, hash) = match compute_file_blake3_streaming(zip_path, None).await {
+        Ok(hashed) => hashed,
+        Err(err) => {
+            write_download_rejection(stream, &format!("could not build zip: {err}")).await;
+            return Err(format!("could not build zip: {err}"));
+        }
+    };
+    if zip_bytes > MAX_SHARE_TOTAL_BYTES {
+        write_download_rejection(stream, "zipped folder exceeds the size cap").await;
+        return Err("zipped folder exceeds the size cap".to_owned());
+    }
+    let offer = TransferOffer {
+        transfer_id_hex: new_item_id(zip_path, zip_name),
+        relative_path: zip_name.to_owned(),
+        total_bytes: zip_bytes,
+        blake3_hex: hash.to_hex().to_string(),
+        chunk_bytes: crate::protocol::DEFAULT_FILE_CHUNK_BYTES as u32,
+    };
+    if let Err(err) = policy.check_outgoing(&offer) {
+        write_download_rejection(stream, &err.to_string()).await;
+        return Err(err.to_string());
+    }
+    item.name = zip_name.to_owned();
+    item.is_dir = false;
+    item.file_count = 1;
+    item.size_bytes = zip_bytes;
+    item.blake3_hex = Some(offer.blake3_hex.clone());
+    let response = ShareMessage::DownloadResponse {
+        accepted: true,
+        reason: None,
+        item: Some(item.clone()),
+        file_count: 1,
+        total_bytes: zip_bytes,
+    };
+    write_share_message(stream, &response)
+        .await
+        .map_err(|err| err.to_string())?;
+    on_progress(0, zip_bytes);
+    send_file_stream_with_policy(stream, zip_path, &offer, policy, pacer, |sent| {
+        on_progress(sent, zip_bytes);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    on_progress(zip_bytes, zip_bytes);
+    Ok(zip_bytes)
+}
+
 /// Reads one share message from a share stream (bounded frame).
 ///
 /// # Errors
@@ -902,6 +1687,7 @@ mod tests {
             is_dir: false,
             file_count: 1,
             blake3_hex: Some("a".repeat(64)),
+            allowed_peer_ids: None,
         }
     }
 
@@ -1018,6 +1804,7 @@ mod tests {
             is_dir: true,
             file_count: 2,
             blake3_hex: None,
+            allowed_peer_ids: None,
         };
         let offer = |path: &str, bytes: u64| TransferOffer {
             transfer_id_hex: "d".repeat(32),
@@ -1239,6 +2026,385 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn browse_and_subpath_messages_codec_and_old_peer_compat() {
+        use super::{BrowseEntry, validate_share_rel_path};
+        let browse = ShareMessage::BrowseRequest {
+            owner_peer_id_hex: "b".repeat(32),
+            item_id: "c".repeat(32),
+            rel_path: "docs/2026".to_owned(),
+            requester_peer_id_hex: None,
+            requester_name: None,
+        };
+        let json = serde_json::to_string(&browse).unwrap();
+        assert!(json.contains("\"kind\":\"browse_request\""));
+        assert_eq!(serde_json::from_str::<ShareMessage>(&json).unwrap(), browse);
+        let response = ShareMessage::BrowseResponse {
+            accepted: true,
+            reason: None,
+            entries: vec![BrowseEntry {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                size_bytes: 3,
+            }],
+            truncated: true,
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ShareMessage>(&json).unwrap(),
+            response
+        );
+        // Old peer download request (no rel_path field) decodes as None.
+        let old = format!(
+            "{{\"kind\":\"download_request\",\"owner_peer_id_hex\":\"{}\",\"item_id\":\"{}\"}}",
+            "b".repeat(32),
+            "c".repeat(32)
+        );
+        let ShareMessage::DownloadRequest { rel_path, .. } =
+            serde_json::from_str::<ShareMessage>(&old).unwrap()
+        else {
+            panic!("expected download request");
+        };
+        assert_eq!(rel_path, None);
+        for bad in ["../x", "a/../../x", "/etc", "a\\b", "a//b", "C:x", "a/"] {
+            assert!(!validate_share_rel_path(bad), "{bad:?} must be invalid");
+        }
+        for good in ["", "a", "a/b.txt"] {
+            assert!(validate_share_rel_path(good), "{good:?} must be valid");
+        }
+    }
+
+    #[test]
+    fn browse_auth_and_entry_validation() {
+        use super::{
+            BrowseEntry, MAX_BROWSE_ENTRIES, authorize_browse, validate_browse_entries,
+            validate_subpath_download_item,
+        };
+        use TransferPolicyDirection::{Bidirectional, Off, ReceiveOnly};
+        assert!(authorize_browse(true, true, Bidirectional).is_ok());
+        assert!(authorize_browse(false, true, Bidirectional).is_err());
+        assert!(authorize_browse(true, false, Bidirectional).is_err());
+        assert!(authorize_browse(true, true, ReceiveOnly).is_err());
+        assert!(authorize_browse(true, true, Off).is_err());
+
+        let entry = |name: &str| BrowseEntry {
+            name: name.to_owned(),
+            is_dir: false,
+            size_bytes: 1,
+        };
+        assert!(validate_browse_entries(&[entry("a.txt"), entry("b")]));
+        assert!(!validate_browse_entries(&[entry("../evil")]));
+        assert!(!validate_browse_entries(&[entry("a/b")]));
+        assert!(!validate_browse_entries(&[entry("a.txt"), entry("a.txt")]));
+        let many: Vec<BrowseEntry> = (0..=MAX_BROWSE_ENTRIES)
+            .map(|i| entry(&format!("f{i}.txt")))
+            .collect();
+        assert!(!validate_browse_entries(&many));
+
+        let mut served = item(&"c".repeat(32), "photos.zip");
+        served.size_bytes = 10;
+        assert!(validate_subpath_download_item(&served, "project", "photos"));
+        assert!(validate_subpath_download_item(&served, "photos", ""));
+        assert!(!validate_subpath_download_item(&served, "project", "other"));
+        served.name = "evil.exe".to_owned();
+        assert!(!validate_subpath_download_item(
+            &served, "project", "photos"
+        ));
+    }
+
+    fn browse_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("driftpad-browse-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("project");
+        std::fs::create_dir_all(folder.join("src/nested")).unwrap();
+        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        std::fs::write(folder.join("README.md"), b"hello").unwrap();
+        std::fs::write(folder.join("src/main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(folder.join("src/nested/deep.txt"), b"deep").unwrap();
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+        (root, folder)
+    }
+
+    #[tokio::test]
+    async fn browse_lists_one_level_and_blocks_traversal() {
+        use super::{browse_shared_item, resolve_shared_subpath};
+        let (root, folder) = browse_fixture("levels");
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+
+        let (entries, truncated) = browse_shared_item(&path, &info, "").await.unwrap();
+        assert!(!truncated);
+        let names: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("empty", true), ("src", true), ("README.md", false)]
+        );
+        assert_eq!(entries[2].size_bytes, 5);
+        let (entries, _) = browse_shared_item(&path, &info, "src").await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "nested");
+        // Browsing a file / missing path / traversal all reject.
+        assert!(browse_shared_item(&path, &info, "README.md").await.is_err());
+        assert!(browse_shared_item(&path, &info, "nope").await.is_err());
+        for bad in ["..", "../", "src/../../", "/etc", "src\\..\\.."] {
+            assert!(
+                browse_shared_item(&path, &info, bad).await.is_err(),
+                "{bad:?} must not browse"
+            );
+            assert!(resolve_shared_subpath(&path, bad).await.is_err());
+        }
+        // A shared file cannot be browsed into.
+        let file_info = registry.add_path(&root.join("secret.txt")).await.unwrap();
+        let (file_path, _) = registry.get(&file_info.id).unwrap();
+        assert!(
+            browse_shared_item(&file_path, &file_info, "")
+                .await
+                .is_err()
+        );
+        assert!(resolve_shared_subpath(&file_path, "x").await.is_err());
+        assert!(resolve_shared_subpath(&file_path, "").await.is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_and_resolve_refuse_symlinks() {
+        use super::{browse_shared_item, resolve_shared_subpath};
+        let (root, folder) = browse_fixture("symlink");
+        std::os::unix::fs::symlink(root.join("secret.txt"), folder.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, folder.join("linkdir")).unwrap();
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let (entries, _) = browse_shared_item(&path, &info, "").await.unwrap();
+        assert!(
+            entries.iter().all(|e| !e.name.starts_with("link")),
+            "symlinks are hidden from browse: {entries:?}"
+        );
+        assert!(resolve_shared_subpath(&path, "link.txt").await.is_err());
+        assert!(
+            resolve_shared_subpath(&path, "linkdir/secret.txt")
+                .await
+                .is_err()
+        );
+        assert!(browse_shared_item(&path, &info, "linkdir").await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn browse_caps_entries_with_truncated_flag() {
+        use super::{MAX_BROWSE_ENTRIES, browse_shared_item};
+        let root = std::env::temp_dir().join(format!("driftpad-browse-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("many");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..(MAX_BROWSE_ENTRIES + 5) {
+            std::fs::write(folder.join(format!("f{i:04}.txt")), b"x").unwrap();
+        }
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let (entries, truncated) = browse_shared_item(&path, &info, "").await.unwrap();
+        assert_eq!(entries.len(), MAX_BROWSE_ENTRIES);
+        assert!(truncated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn registry_per_share_access_control() {
+        let (root, folder) = browse_fixture("access");
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let peer_a = "a".repeat(32);
+        let peer_b = "b".repeat(32);
+        // Default: everyone allowed, no explicit set.
+        assert!(registry.access_allowed(&info.id, &peer_a));
+        assert_eq!(registry.allowed_peers(&info.id), None);
+        // First toggle materializes from connected peers.
+        assert!(registry.set_access(&info.id, &peer_b, false, &[peer_a.clone(), peer_b.clone()]));
+        assert!(registry.access_allowed(&info.id, &peer_a));
+        assert!(!registry.access_allowed(&info.id, &peer_b));
+        assert!(!registry.access_allowed(&info.id, &"c".repeat(32)));
+        // Announce filtering per recipient; access list kept only for relay.
+        let for_b = registry.list_for_peer(&"d".repeat(32), "PC", &peer_b, false);
+        assert!(for_b.items.is_empty());
+        let for_a = registry.list_for_peer(&"d".repeat(32), "PC", &peer_a, false);
+        assert_eq!(for_a.items.len(), 1);
+        assert_eq!(for_a.items[0].allowed_peer_ids, None);
+        let for_server = registry.list_for_peer(&"d".repeat(32), "PC", &peer_a, true);
+        assert_eq!(
+            for_server.items[0].allowed_peer_ids,
+            Some(vec![peer_a.clone()])
+        );
+        assert!(validate_share_list(&for_server).is_ok());
+        // Re-allow.
+        assert!(registry.set_access(&info.id, &peer_b, true, &[]));
+        assert!(registry.access_allowed(&info.id, &peer_b));
+        assert!(!registry.set_access("missing", &peer_b, true, &[]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn serve_and_receive(
+        path: std::path::PathBuf,
+        mut item: SharedItemInfo,
+        rel_path: Option<&str>,
+        dest: &std::path::Path,
+    ) -> Result<(SharedItemInfo, u64), String> {
+        use super::{read_share_message, receive_shared_item, serve_shared_download};
+        use crate::engine::TransferPolicy;
+        use crate::pacer::TransferPacer;
+        let rel_owned = rel_path.map(str::to_owned);
+        let (mut owner_stream, mut requester_stream) = tokio::io::duplex(256 * 1024);
+        let owner = tokio::spawn(async move {
+            let pacer = TransferPacer::new();
+            serve_shared_download(
+                &mut owner_stream,
+                &path,
+                &mut item,
+                rel_owned.as_deref(),
+                &TransferPolicy::default(),
+                &pacer,
+                |_, _| {},
+            )
+            .await
+        });
+        let response = read_share_message(&mut requester_stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ShareMessage::DownloadResponse {
+            accepted,
+            reason,
+            item: served,
+            file_count,
+            ..
+        } = response
+        else {
+            panic!("expected download response");
+        };
+        if !accepted {
+            let _ = owner.await;
+            return Err(reason.unwrap_or_default());
+        }
+        let served = served.unwrap();
+        let received = receive_shared_item(
+            &mut requester_stream,
+            &served,
+            file_count,
+            dest,
+            &TransferPolicy::default(),
+            |_, _| {},
+        )
+        .await?;
+        owner.await.unwrap()?;
+        Ok((served, received))
+    }
+
+    #[tokio::test]
+    async fn subpath_file_and_folder_zip_downloads_end_to_end() {
+        use std::io::Read as _;
+        let (root, folder) = browse_fixture("zip");
+        let mut registry = ShareRegistry::new();
+        let info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let dest = root.join("downloads");
+
+        // Single file inside the folder.
+        let (served, _) = serve_and_receive(path.clone(), info.clone(), Some("src/main.rs"), &dest)
+            .await
+            .unwrap();
+        assert_eq!(served.name, "main.rs");
+        assert!(!served.is_dir);
+        assert_eq!(
+            std::fs::read(dest.join("main.rs")).unwrap(),
+            b"fn main() {}"
+        );
+
+        // Sub-folder downloads as one valid zip with prefixed entries.
+        let (served, received) = serve_and_receive(path.clone(), info.clone(), Some("src"), &dest)
+            .await
+            .unwrap();
+        assert_eq!(served.name, "src.zip");
+        assert_eq!(received, served.size_bytes);
+        let zip_file = std::fs::File::open(dest.join("src.zip")).unwrap();
+        let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+        let mut names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["src/", "src/main.rs", "src/nested/", "src/nested/deep.txt"]
+        );
+        let mut content = String::new();
+        archive
+            .by_name("src/nested/deep.txt")
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "deep");
+
+        // Whole shared folder via rel_path "" also zips (incl. empty dir).
+        let (served, _) = serve_and_receive(path.clone(), info.clone(), Some(""), &dest)
+            .await
+            .unwrap();
+        assert_eq!(served.name, "project.zip");
+        let zip_file = std::fs::File::open(dest.join("project.zip")).unwrap();
+        let archive = zip::ZipArchive::new(zip_file).unwrap();
+        assert!(archive.file_names().any(|n| n == "project/empty/"));
+        assert!(archive.file_names().any(|n| n == "project/README.md"));
+
+        // Traversal sub-path is rejected with a reason, not served.
+        let err = serve_and_receive(path, info, Some("../secret.txt"), &dest)
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!dest.join("secret.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn zip_download_respects_blocked_extension_policy() {
+        use super::{read_share_message, serve_shared_download};
+        use crate::engine::TransferPolicy;
+        use crate::pacer::TransferPacer;
+        let (root, folder) = browse_fixture("policy");
+        std::fs::write(folder.join("evil.exe"), b"MZ").unwrap();
+        let mut registry = ShareRegistry::new();
+        let mut info = registry.add_path(&folder).await.unwrap();
+        let (path, _) = registry.get(&info.id).unwrap();
+        let policy = TransferPolicy {
+            blocked_extensions: vec!["exe".to_owned()],
+            ..TransferPolicy::default()
+        };
+        let (mut owner_stream, mut requester_stream) = tokio::io::duplex(64 * 1024);
+        let owner = tokio::spawn(async move {
+            serve_shared_download(
+                &mut owner_stream,
+                &path,
+                &mut info,
+                Some(""),
+                &policy,
+                &TransferPacer::new(),
+                |_, _| {},
+            )
+            .await
+        });
+        let response = read_share_message(&mut requester_stream).await.unwrap();
+        let ShareMessage::DownloadResponse {
+            accepted, reason, ..
+        } = response
+        else {
+            panic!("expected download response");
+        };
+        assert!(!accepted);
+        assert!(reason.unwrap().contains("exe"));
+        assert!(owner.await.unwrap().is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn download_rejects_offer_outside_shared_item() {
         use super::receive_shared_item;
@@ -1259,6 +2425,7 @@ mod tests {
             is_dir: true,
             file_count: 1,
             blake3_hex: None,
+            allowed_peer_ids: None,
         };
         let (mut sender_stream, mut receiver_stream) = tokio::io::duplex(64 * 1024);
         let sender = tokio::spawn(async move {

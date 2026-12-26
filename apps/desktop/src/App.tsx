@@ -18,6 +18,7 @@ import {
   fetchPendingPairingRequest,
   fetchUiSnapshot,
   isSessionRequest,
+  loadFileAccessByDefault,
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
@@ -279,6 +280,9 @@ function MainApp() {
       : null,
   );
   const [pairingResponding, setPairingResponding] = useState(false);
+  // Approval popup "Can access my shared files" checkbox; reset to the
+  // Settings default (checked unless turned off) for each new request.
+  const [pairingFileAccess, setPairingFileAccess] = useState(true);
   // Discover mode (Connect / Get connected), persisted locally; a live
   // session overrides it in HomePage. Dev ?mode= forces it for previews.
   const [discoverMode, setDiscoverMode] = useState<DiscoverMode>(() => {
@@ -501,12 +505,34 @@ function MainApp() {
     }
   }, [pendingPairingId, notificationsEnabled]);
 
+  // Each new request starts from the Settings file-access default
+  // (checked unless the user turned it off); snapshot polls during
+  // the same request must not undo the user's uncheck.
+  const fileAccessDefault = loadFileAccessByDefault(
+    snapshot.config.settings.default_file_access,
+  );
+  const fileAccessResetForRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (pendingPairingId === undefined) {
+      fileAccessResetForRef.current = undefined;
+      return;
+    }
+    if (fileAccessResetForRef.current !== pendingPairingId) {
+      fileAccessResetForRef.current = pendingPairingId;
+      setPairingFileAccess(fileAccessDefault);
+    }
+  }, [pendingPairingId, fileAccessDefault]);
+
   const respondToPendingPairing = async (accept: boolean) => {
     if (!pendingPairing || pairingResponding) return;
     const request = pendingPairing;
     setPairingResponding(true);
     try {
-      const resolved = await respondToPairingRequest(request.id, accept);
+      const resolved = await respondToPairingRequest(
+        request.id,
+        accept,
+        accept && pairingFileAccess,
+      );
       setPendingPairing(null);
       if (!resolved) {
         // The 30s window closed (or it was already resolved) before the
@@ -536,7 +562,7 @@ function MainApp() {
     return () => document.removeEventListener("keydown", onKeyDown);
     // respondToPendingPairing reads current state; rebind per request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPairing, pairingResponding]);
+  }, [pendingPairing, pairingResponding, pairingFileAccess]);
 
   /**
    * Applies a config edit locally and persists it via save_ui_config.
@@ -739,6 +765,18 @@ function MainApp() {
                 </span>
               </div>
             )}
+            <label className="dp-modal-checkbox">
+              <input
+                type="checkbox"
+                checked={pairingFileAccess}
+                disabled={pairingResponding}
+                onChange={(e) => setPairingFileAccess(e.target.checked)}
+              />
+              <span>
+                <strong>{t("approval.fileAccess")}</strong>
+                <small>{t("approval.fileAccessHint")}</small>
+              </span>
+            </label>
             <div className="dp-modal-actions">
               <ActionButton
                 disabled={pairingResponding}

@@ -2897,6 +2897,107 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
 .dp-progress-track { width: 110px; height: 6px; display: inline-block; }
 .dp-progress-fill { display: block; background: var(--dp-accent); }
 
+/* ---- transfers: file manager (systems -> shared items -> folders) ---- */
+.dp-fm-sharebar { padding: 0.55rem 0.8rem 0.15rem; }
+.dp-fm-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
+  padding: 0.45rem 0.8rem 0.35rem; flex-wrap: wrap;
+}
+.dp-fm-filter {
+  display: inline-flex; align-items: center; gap: 0.4rem;
+  padding: 0.3rem 0.55rem; border: 1px solid var(--dp-hairline); border-radius: 7px;
+  background: var(--dp-bg-soft); color: var(--dp-muted); min-width: 200px; flex: 0 1 280px;
+}
+.dp-fm-filter:focus-within { border-color: var(--dp-accent); background: var(--dp-surface); }
+.dp-fm-filter input {
+  border: none; background: transparent; outline: none; width: 100%;
+  font: inherit; font-size: 0.82rem; color: var(--dp-ink);
+}
+.dp-fm-crumbs {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0.15rem;
+  padding: 0.45rem 0.8rem 0.1rem; font-size: 0.82rem;
+}
+.dp-fm-crumb { display: inline-flex; align-items: center; gap: 0.15rem; min-width: 0; }
+.dp-fm-crumb-sep { display: inline-flex; color: var(--dp-muted); }
+.dp-fm-crumb-btn {
+  appearance: none; border: none; background: transparent; cursor: pointer;
+  font: inherit; font-weight: 600; color: var(--dp-accent);
+  padding: 0.15rem 0.3rem; border-radius: 5px;
+  max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dp-fm-crumb-btn:hover { background: var(--dp-hover); }
+.dp-fm-crumb-current {
+  font-weight: 700; color: var(--dp-ink); padding: 0.15rem 0.3rem;
+  max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dp-fm-systems { display: flex; flex-direction: column; padding: 0.15rem 0.8rem 0.6rem; gap: 0.45rem; }
+.dp-fm-system {
+  appearance: none; width: 100%; text-align: left; cursor: pointer;
+  display: flex; align-items: center; gap: 0.65rem;
+  padding: 0.55rem 0.7rem; border: 1px solid var(--dp-hairline); border-radius: 8px;
+  background: var(--dp-surface); color: var(--dp-ink); font: inherit;
+}
+.dp-fm-system:hover { background: var(--dp-hover); border-color: var(--dp-border); }
+.dp-fm-system-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.dp-fm-system-text strong {
+  font-size: 0.9rem; font-weight: 700;
+  display: inline-flex; align-items: center; gap: 0.5rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dp-fm-system-text > span {
+  display: inline-flex; align-items: center; gap: 0.4rem;
+  font-size: 0.76rem; color: var(--dp-muted);
+}
+.dp-fm-row-chevron { display: inline-flex; color: var(--dp-muted); flex-shrink: 0; }
+.dp-fm-list { padding: 0 0.8rem 0.55rem; display: flex; flex-direction: column; }
+.dp-fm-item-main {
+  appearance: none; border: none; background: transparent; cursor: pointer;
+  flex: 1; min-width: 0; display: flex; flex-direction: column; text-align: left;
+  font: inherit; color: var(--dp-ink); padding: 0.1rem 0.2rem; border-radius: 5px;
+}
+.dp-fm-item-main:hover { background: var(--dp-hover); }
+.dp-fm-item-main strong {
+  font-size: 0.85rem; font-weight: 650;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dp-fm-item-main span { font-size: 0.76rem; color: var(--dp-muted); }
+.dp-fm-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 0.4rem;
+  padding: 0.9rem 0.8rem 1.1rem; text-align: center;
+}
+.dp-fm-empty p { margin: 0; font-size: 0.83rem; color: var(--dp-muted); max-width: 420px; }
+.dp-fm-truncated {
+  margin: 0 0.8rem 0.45rem; padding: 0.45rem 0.65rem; border-radius: 7px;
+  background: var(--dp-amber-soft); color: var(--dp-amber); font-size: 0.79rem;
+}
+.dp-fm-skeleton {
+  height: 34px; border-radius: 7px; margin: 0.25rem 0;
+  background: linear-gradient(90deg, var(--dp-bg-soft), var(--dp-hover), var(--dp-bg-soft));
+  background-size: 200% 100%; animation: dp-fm-shimmer 1.2s ease-in-out infinite;
+}
+@keyframes dp-fm-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dp-fm-skeleton { animation: none; }
+}
+.dp-fm-tabs { margin-bottom: 0.8rem; }
+.dp-share-item + .dp-share-item { border-top: 1px solid var(--dp-hairline); }
+.dp-share-item .dp-net-item { border-top: none; }
+.dp-share-access {
+  margin: 0 0.2rem 0.55rem 2.35rem; padding: 0.45rem 0.65rem;
+  background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); border-radius: 8px;
+}
+.dp-share-access-hint { margin: 0 0 0.3rem; font-size: 0.76rem; color: var(--dp-muted); }
+.dp-share-access-row {
+  display: flex; align-items: center; gap: 0.6rem; padding: 0.35rem 0;
+}
+.dp-share-access-row + .dp-share-access-row { border-top: 1px solid var(--dp-hairline); }
+@media (max-width: 680px) {
+  .dp-share-access { margin-left: 0.2rem; }
+}
+
 /* ---- settings ---- */
 .dp-ios-settings {
   grid-template-columns: 232px minmax(0, 1fr);
@@ -2928,6 +3029,18 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
   background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); border-radius: 8px;
 }
 .dp-modal-code-value { font-size: 1.6rem; }
+.dp-modal-checkbox {
+  display: flex; align-items: flex-start; gap: 0.55rem; cursor: pointer;
+  margin-top: 0.8rem; padding: 0.55rem 0.7rem; text-align: left;
+  background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); border-radius: 8px;
+}
+.dp-modal-checkbox input {
+  width: 16px; height: 16px; margin: 0.1rem 0 0; flex-shrink: 0;
+  accent-color: var(--dp-accent); cursor: pointer;
+}
+.dp-modal-checkbox span { display: flex; flex-direction: column; gap: 0.1rem; }
+.dp-modal-checkbox strong { font-size: 0.86rem; font-weight: 650; color: var(--dp-ink); }
+.dp-modal-checkbox small { font-size: 0.76rem; color: var(--dp-muted); }
 .dp-modal-actions { margin-top: 0.8rem; gap: 0.5rem; }
 .dp-modal-actions .dp-btn { padding: 0.5rem 0.9rem; font-size: 0.88rem; border-radius: 7px; }
 .dp-toast { padding: 0.6rem 0.75rem; border-radius: 8px; gap: 0.55rem; }
