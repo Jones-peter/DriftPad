@@ -15,7 +15,7 @@ A DriftPad session is **two computers** — one in Connect to systems mode, one 
 
 Open the **Desk** tab and snap the other computer against the edge it physically sits on (left, right, top or bottom), including outer edges of an extended multi-monitor setup. **Identify** flashes numbered markers on each screen so you can tell them apart. If you plug or unplug a monitor, reopen the Desk tab to refresh the layout and re-snap if needed.
 
-![Desk screen before a computer is connected, showing this computer ready to arrange](../../../assets/screenshots/desk.svg)
+![Desk screen before a computer is connected, showing this computer ready to arrange](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/desk.svg)
 
 *The Desk tab before connecting. Once connected, the other computer appears here to snap against the edge it physically sits on, and the layout syncs live with it.*
 

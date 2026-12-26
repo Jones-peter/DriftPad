@@ -18,7 +18,7 @@ A computer already in a session is **busy** and will not accept another connecti
 
 ## Connect two computers
 
-![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](../../../assets/screenshots/discover.svg)
+![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/discover.svg)
 
 *Discover: pick a mode — **Connect to systems** to control the other computer, or **Get connected** to let it control this one. Nearby systems appear on the radar and in the device list.*
 
