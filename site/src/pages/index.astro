@@ -23,314 +23,270 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
     <link rel="icon" type="image/svg+xml" href={`${baseUrl}logo.svg`} />
     <title>{title}</title>
     <style>
-      /* DriftPad landing — calm light UI matching the desktop app
-         (apps/desktop/src/styles/tokens.css): soft canvas, white
-         surfaces, hairline borders, 8px radius, small text, one
-         soft blue accent. No dark bands, no oversized type. */
+      /* Editorial, product-first. Paper background, hairlines, one
+         accent, real screenshots. No cards, pills, gradients, glows. */
       :root {
-        --bg: #eef1f6;
-        --bg-soft: #f6f8fb;
+        --paper: #fafaf7;
         --surface: #ffffff;
-        --subtle: #eef1f6;
-        --hover: #f3f6fb;
-        --border: #dde3ec;
-        --hairline: #e6ebf2;
-        --ink: #101623;
-        --secondary: #3d4657;
-        --muted: #6b7587;
-        --accent: #0066ff;
-        --accent-hover: #0052d6;
-        --accent-soft: #e8f1ff;
-        --green: #128a43;
-        --green-soft: #e7f6ec;
-        --amber: #9a5b00;
-        --amber-soft: #fef5e7;
-        --radius: 8px;
-        --shadow: 0 1px 2px rgba(16, 35, 72, 0.05), 0 8px 24px rgba(16, 35, 72, 0.06);
+        --ink: #14181f;
+        --secondary: #454d5a;
+        --muted: #7a828f;
+        --hairline: #e3e1da;
+        --hairline-strong: #cfccc2;
+        --accent: #0066cc;
+        --accent-hover: #0052a3;
         --font-ui: "Instrument Sans Variable", "Instrument Sans", -apple-system,
           BlinkMacSystemFont, "Segoe UI", sans-serif;
         --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace,
           SFMono-Regular, Consolas, monospace;
-        --page: 1080px;
+        --page: 1180px;
       }
       *, *::before, *::after { box-sizing: border-box; }
       html { scroll-behavior: smooth; }
       body {
-        margin: 0;
-        background: var(--bg-soft);
-        color: var(--ink);
-        font-family: var(--font-ui);
-        font-size: 15px;
-        line-height: 1.55;
-        -webkit-font-smoothing: antialiased;
-        text-rendering: optimizeLegibility;
+        margin: 0; background: var(--paper); color: var(--ink);
+        font-family: var(--font-ui); font-size: 15px; line-height: 1.55;
+        -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
       }
-      ::selection { background: var(--accent-soft); }
+      ::selection { background: #dbeafe; }
       a { color: inherit; }
       a:focus-visible, button:focus-visible, summary:focus-visible {
-        outline: 2px solid var(--accent);
-        outline-offset: 2px;
+        outline: 2px solid var(--accent); outline-offset: 2px;
       }
-      .wrap {
-        max-width: var(--page);
-        margin: 0 auto;
-        padding-left: 1.25rem;
-        padding-right: 1.25rem;
-      }
+      .wrap { max-width: var(--page); margin: 0 auto; padding: 0 1.5rem; }
+      .mono { font-family: var(--font-mono); }
 
-      /* ---------- top bar ---------- */
-      .topbar {
-        position: sticky; top: 0; z-index: 40;
-        background: rgba(255, 255, 255, 0.85);
-        backdrop-filter: blur(10px);
-        border-bottom: 1px solid var(--hairline);
-      }
-      .topbar-in {
-        height: 54px;
-        display: flex; align-items: center; justify-content: space-between; gap: 1.5rem;
-      }
-      .brand {
-        display: inline-flex; align-items: center; gap: 0.55rem;
-        text-decoration: none; font-weight: 750; letter-spacing: -0.02em; font-size: 1.02rem;
-      }
-      .brand img { display: block; width: 30px; height: 30px; flex: none; }
-      .brand .ver {
-        font-size: 0.72rem; font-weight: 650; color: var(--accent);
-        background: var(--accent-soft); border-radius: 999px; padding: 0.08rem 0.5rem;
-      }
-      .topnav { display: flex; align-items: center; gap: 1.35rem; font-size: 0.88rem; color: var(--secondary); font-weight: 550; }
+      /* top bar */
+      .topbar { border-bottom: 1px solid var(--hairline); background: var(--paper); }
+      .topbar-in { height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; }
+      .brand { display: inline-flex; align-items: baseline; gap: 0.55rem; text-decoration: none; font-weight: 750; letter-spacing: -0.02em; font-size: 1.05rem; }
+      .brand img { display: block; width: 28px; height: 28px; align-self: center; }
+      .brand .ver { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 500; color: var(--muted); }
+      .topnav { display: flex; align-items: center; gap: 1.5rem; font-size: 0.88rem; color: var(--secondary); font-weight: 550; }
       .topnav a { text-decoration: none; }
       .topnav a:hover { color: var(--accent); }
-      .topnav .dl {
-        font-weight: 650; color: #fff; background: var(--accent);
-        border-radius: var(--radius); padding: 0.42rem 0.9rem;
-      }
-      .topnav .dl:hover { background: var(--accent-hover); color: #fff; }
+      .topnav .dl { color: var(--ink); border-bottom: 2px solid var(--accent); padding-bottom: 1px; font-weight: 700; }
       @media (max-width: 760px) { .topnav a:not(.dl) { display: none; } }
 
-      /* ---------- hero ---------- */
-      .hero {
-        background:
-          radial-gradient(640px 340px at 78% 0%, rgba(120, 180, 255, 0.18) 0%, rgba(255,255,255,0) 70%),
-          linear-gradient(180deg, #fdfdff 0%, var(--bg-soft) 100%);
-        border-bottom: 1px solid var(--hairline);
-      }
+      /* hero — asymmetric: narrow text column, screenshot takes the room */
+      .hero { padding: 3.4rem 0 0; }
       .hero-grid {
-        display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-        gap: 2.5rem; align-items: center;
-        padding: 3.2rem 0 3rem;
+        display: grid; grid-template-columns: minmax(300px, 5fr) minmax(0, 8fr);
+        gap: 3.5rem; align-items: start;
       }
-      .eyebrow {
-        display: inline-flex; align-items: center; gap: 0.45rem;
-        font-size: 0.76rem; font-weight: 650; color: var(--accent);
-        background: var(--accent-soft); border-radius: 999px; padding: 0.24rem 0.7rem;
+      .hero-meta {
+        font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.04em;
+        color: var(--muted); text-transform: uppercase; margin: 0 0 1.1rem;
       }
-      .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; flex: none; }
+      .hero-meta b { color: var(--accent); font-weight: 600; }
       .hero h1 {
-        margin: 0.9rem 0 0;
-        font-size: clamp(1.9rem, 4.2vw, 2.75rem); /* max 44px */
-        font-weight: 760; line-height: 1.12; letter-spacing: -0.032em;
+        margin: 0; font-size: clamp(2rem, 3.6vw, 3rem); font-weight: 760;
+        line-height: 1.06; letter-spacing: -0.035em;
       }
-      .hero .subtitle {
-        margin: 0.55rem 0 0;
-        font-size: 1.12rem; font-weight: 650; color: var(--accent); letter-spacing: -0.015em;
-      }
-      .hero-lead { margin: 0.6rem 0 0; color: var(--secondary); max-width: 52ch; }
+      .hero .subtitle { margin: 0.7rem 0 0; font-size: 1.15rem; font-weight: 650; color: var(--accent); letter-spacing: -0.015em; }
+      .hero-lead { margin: 0.9rem 0 0; color: var(--secondary); max-width: 42ch; }
       .hero-lead strong { color: var(--ink); font-weight: 650; }
 
-      /* install commands — primary, light rows */
-      .install { margin-top: 1.4rem; display: flex; flex-direction: column; gap: 0.65rem; max-width: 560px; }
+      .install { margin-top: 1.8rem; border-top: 1px solid var(--hairline-strong); }
+      .cmd { padding: 0.85rem 0 0.9rem; border-bottom: 1px solid var(--hairline); }
       .cmd-label {
-        font-size: 0.74rem; font-weight: 700; letter-spacing: 0.06em;
-        text-transform: uppercase; color: var(--muted); margin: 0 0 0.3rem;
+        font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.08em;
+        text-transform: uppercase; color: var(--muted); margin: 0 0 0.35rem;
       }
-      .cmd-row {
-        display: flex; align-items: center; gap: 0.6rem;
-        background: var(--surface); border: 1px solid var(--border);
-        border-radius: var(--radius); padding: 0.5rem 0.5rem 0.5rem 0.8rem;
-        box-shadow: 0 1px 2px rgba(16, 35, 72, 0.05);
-      }
+      .cmd-row { display: flex; align-items: center; gap: 0.75rem; }
       .cmd-row code {
-        flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap;
-        font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: -0.02em; color: var(--ink);
+        flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.5;
+        font-family: var(--font-mono); font-size: 0.74rem; letter-spacing: -0.02em;
         scrollbar-width: none;
       }
       .cmd-row code::-webkit-scrollbar { display: none; }
       .copy-btn {
-        flex: none; appearance: none; cursor: pointer;
-        font: inherit; font-size: 0.82rem; font-weight: 650;
-        color: var(--accent); background: var(--accent-soft);
-        border: 1px solid transparent; border-radius: 7px; padding: 0.38rem 0.85rem;
+        flex: none; appearance: none; cursor: pointer; font: inherit;
+        font-size: 0.8rem; font-weight: 650; color: var(--accent);
+        background: none; border: 1px solid var(--hairline-strong);
+        border-radius: 6px; padding: 0.3rem 0.75rem;
       }
-      .copy-btn:hover { background: #d8e7ff; }
-      .copy-btn.copied { color: var(--green); background: var(--green-soft); }
-      .hero-alt { margin: 0.9rem 0 0; font-size: 0.88rem; color: var(--muted); }
+      .copy-btn:hover { border-color: var(--accent); }
+      .copy-btn.copied { color: #128a43; border-color: #128a43; }
+      .hero-alt { margin: 1rem 0 0; font-size: 0.87rem; color: var(--muted); }
       .hero-alt a { color: var(--accent); font-weight: 600; text-underline-offset: 3px; }
-      .hero-alt a:hover { color: var(--accent-hover); }
+      .hero-note {
+        margin-top: 1.6rem; display: flex; gap: 0.9rem; align-items: flex-start;
+        font-size: 0.86rem; color: var(--secondary); max-width: 40ch;
+      }
+      .hero-note svg { flex: none; margin-top: -2px; }
+      .hero-note strong { color: var(--ink); }
 
-      /* hero illustration card */
-      .hero-art {
-        position: relative;
-        background: var(--surface); border: 1px solid var(--hairline);
-        border-radius: var(--radius); box-shadow: var(--shadow);
-        padding: 1.4rem 1.4rem 1.1rem;
+      .shot { margin: 0; }
+      .shot-frame {
+        border: 1px solid var(--hairline-strong); border-radius: 10px;
+        overflow: hidden; background: var(--surface);
+        box-shadow: 0 18px 44px rgba(20, 24, 31, 0.10);
       }
-      .hero-art svg.screens { display: block; width: 100%; height: auto; }
-      .hero-art .caption {
-        margin: 0.7rem 0 0; font-size: 0.82rem; color: var(--muted); text-align: center;
+      .shot-frame img, .shot-frame svg { display: block; width: 100%; height: auto; }
+      .shot figcaption {
+        display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+        margin-top: 0.65rem; font-size: 0.8rem; color: var(--muted);
       }
-      .hero-mascot { position: absolute; right: 0.9rem; bottom: 2.1rem; }
-      .dp-mascot-svg { display: block; flex-shrink: 0; }
-      .dp-mascot-bob { animation: dp-bob 3.2s ease-in-out infinite; }
-      .dp-mascot-wave { transform-box: fill-box; transform-origin: 85% 90%; animation: dp-wave 1.6s ease-in-out infinite; }
-      .dp-mascot-pulse { animation: dp-pulse 1.8s ease-in-out infinite; }
-      @keyframes dp-bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
-      @keyframes dp-wave { 0%,100% { transform: rotate(-5deg); } 50% { transform: rotate(7deg); } }
-      @keyframes dp-pulse { 0%,100% { opacity: 0.45; } 50% { opacity: 1; } }
-      @media (prefers-reduced-motion: reduce) {
-        html { scroll-behavior: auto; }
-        .dp-mascot-bob, .dp-mascot-wave, .dp-mascot-pulse { animation: none; }
-      }
-      @media (max-width: 880px) {
-        .hero-grid { grid-template-columns: 1fr; gap: 1.8rem; padding: 2.4rem 0 2.2rem; }
-        .install { max-width: none; }
+      .shot figcaption .mono { font-size: 0.72rem; }
+      @media (max-width: 920px) {
+        .hero-grid { grid-template-columns: 1fr; gap: 2.2rem; }
+        .hero-lead, .hero-note { max-width: none; }
       }
 
-      /* trust strip */
-      .trust {
-        display: flex; flex-wrap: wrap; gap: 0.5rem 1.6rem;
-        padding: 0.95rem 0; font-size: 0.86rem; color: var(--secondary); font-weight: 550;
+      /* spec strip */
+      .specs {
+        margin-top: 3.2rem; border-top: 1px solid var(--hairline-strong);
+        border-bottom: 1px solid var(--hairline);
+        display: grid; grid-template-columns: repeat(4, 1fr);
       }
-      .trust span { display: inline-flex; align-items: center; gap: 0.42rem; }
-      .trust svg { color: var(--green); flex: none; }
+      .spec { padding: 1rem 1.2rem 1.05rem 0; }
+      .spec + .spec { border-left: 1px solid var(--hairline); padding-left: 1.2rem; }
+      .spec dt {
+        font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.08em;
+        text-transform: uppercase; color: var(--muted); margin-bottom: 0.3rem;
+      }
+      .spec dd { margin: 0; font-size: 0.92rem; font-weight: 600; letter-spacing: -0.01em; }
+      .spec dd span { display: block; font-weight: 450; color: var(--secondary); font-size: 0.85rem; margin-top: 0.15rem; }
+      @media (max-width: 820px) {
+        .specs { grid-template-columns: 1fr 1fr; }
+        .spec:nth-child(3) { border-left: none; padding-left: 0; }
+        .spec:nth-child(n+3) { border-top: 1px solid var(--hairline); }
+      }
 
-      /* ---------- sections ---------- */
-      .section { padding: 3.2rem 0 0.4rem; }
-      .section-head { max-width: 640px; margin-bottom: 1.5rem; }
+      /* sections — editorial rows, not cards */
+      .section { padding: 4rem 0 0; }
+      .section-head {
+        display: grid; grid-template-columns: minmax(180px, 3fr) minmax(0, 9fr);
+        gap: 2rem; margin-bottom: 1.8rem; align-items: baseline;
+      }
       .section-head .kicker {
-        font-size: 0.74rem; font-weight: 700; letter-spacing: 0.08em;
-        text-transform: uppercase; color: var(--accent); margin: 0 0 0.4rem;
+        font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.08em;
+        text-transform: uppercase; color: var(--accent); margin: 0;
       }
-      h2 { margin: 0; font-size: 1.5rem; font-weight: 750; letter-spacing: -0.028em; line-height: 1.2; }
-      .lede { margin: 0.55rem 0 0; color: var(--secondary); }
+      h2 { margin: 0; font-size: 1.65rem; font-weight: 750; letter-spacing: -0.03em; line-height: 1.15; max-width: 22ch; }
+      .lede { margin: 0.6rem 0 0; color: var(--secondary); max-width: 58ch; }
+      @media (max-width: 760px) { .section-head { grid-template-columns: 1fr; gap: 0.5rem; } }
 
-      .cards { display: grid; gap: 0.9rem; }
-      .cards-3 { grid-template-columns: repeat(3, 1fr); }
-      .cards-2 { grid-template-columns: repeat(2, 1fr); }
-      @media (max-width: 880px) { .cards-3 { grid-template-columns: 1fr; } }
-      @media (max-width: 680px) { .cards-2 { grid-template-columns: 1fr; } }
-      .card {
-        background: var(--surface); border: 1px solid var(--hairline);
-        border-radius: var(--radius); box-shadow: var(--shadow);
-        padding: 1.15rem 1.2rem;
+      .steps { border-top: 1px solid var(--hairline-strong); }
+      .step {
+        display: grid; grid-template-columns: 64px minmax(180px, 3fr) minmax(0, 7fr);
+        gap: 1.5rem; padding: 1.5rem 0; border-bottom: 1px solid var(--hairline);
+        align-items: start;
       }
-      .card h3 { margin: 0.65rem 0 0.35rem; font-size: 0.98rem; font-weight: 700; letter-spacing: -0.015em; }
-      .card p { margin: 0; font-size: 0.9rem; color: var(--secondary); }
-      .card p strong { color: var(--ink); font-weight: 650; }
-      .icon-tile {
-        width: 34px; height: 34px; border-radius: var(--radius);
-        background: var(--accent-soft); color: var(--accent);
-        display: inline-flex; align-items: center; justify-content: center;
+      .step-no { font-family: var(--font-mono); font-size: 0.85rem; color: var(--accent); padding-top: 0.2rem; }
+      .step h3 { margin: 0; font-size: 1.05rem; font-weight: 720; letter-spacing: -0.02em; }
+      .step h3 .ui { display: block; margin-top: 0.35rem; font-family: var(--font-mono); font-size: 0.72rem; font-weight: 500; color: var(--muted); letter-spacing: 0.02em; }
+      .step p { margin: 0; color: var(--secondary); max-width: 62ch; }
+      .step p strong { color: var(--ink); font-weight: 650; }
+      .step .with-mascot { display: flex; gap: 1.1rem; align-items: flex-start; }
+      .step .with-mascot svg { flex: none; }
+      @media (max-width: 760px) {
+        .step { grid-template-columns: 44px 1fr; }
+        .step p, .step .with-mascot { grid-column: 2; }
       }
-      .step-no {
-        display: inline-flex; align-items: center; justify-content: center;
-        width: 34px; height: 34px; border-radius: var(--radius);
-        background: var(--accent-soft); color: var(--accent);
-        font-size: 0.92rem; font-weight: 750;
-      }
-      .card .card-mascot { float: right; margin: -0.2rem -0.2rem 0.4rem 0.8rem; }
 
-      /* desk arrangement band */
-      .desk-band {
-        margin-top: 0.9rem;
-        display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-        gap: 1.8rem; align-items: center;
-        background: var(--surface); border: 1px solid var(--hairline);
-        border-radius: var(--radius); box-shadow: var(--shadow);
-        padding: 1.4rem 1.5rem;
+      .features { border-top: 1px solid var(--hairline-strong); }
+      .feature {
+        display: grid; grid-template-columns: minmax(180px, 3fr) minmax(0, 7fr) minmax(120px, 2fr);
+        gap: 1.5rem; padding: 1.15rem 0; border-bottom: 1px solid var(--hairline);
+        align-items: baseline;
       }
-      .desk-band h3 { margin: 0 0 0.4rem; font-size: 1.05rem; font-weight: 720; letter-spacing: -0.02em; }
-      .desk-band p { margin: 0; font-size: 0.9rem; color: var(--secondary); }
-      .desk-band svg { display: block; width: 100%; height: auto; }
-      @media (max-width: 760px) { .desk-band { grid-template-columns: 1fr; } }
+      .feature h3 { margin: 0; font-size: 0.98rem; font-weight: 700; letter-spacing: -0.015em; }
+      .feature p { margin: 0; color: var(--secondary); font-size: 0.93rem; max-width: 60ch; }
+      .feature .fact { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); text-align: right; }
+      @media (max-width: 820px) {
+        .feature { grid-template-columns: 1fr; gap: 0.35rem; }
+        .feature .fact { text-align: left; }
+      }
 
-      /* honest limits */
-      .limits {
-        background: var(--surface); border: 1px solid var(--hairline);
-        border-radius: var(--radius); box-shadow: var(--shadow);
-        overflow: hidden;
+      .desk {
+        display: grid; grid-template-columns: minmax(0, 7fr) minmax(260px, 5fr);
+        gap: 3rem; align-items: center;
       }
-      .limit-row {
-        display: grid; grid-template-columns: 170px 1fr; gap: 0.4rem 1.6rem;
-        padding: 0.9rem 1.2rem; align-items: baseline;
+      .desk .shot-frame { box-shadow: 0 12px 32px rgba(20, 24, 31, 0.08); }
+      .desk-copy p { color: var(--secondary); margin: 0 0 0.9rem; max-width: 46ch; }
+      .desk-copy p strong { color: var(--ink); font-weight: 650; }
+      .desk-copy ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--hairline); }
+      .desk-copy li {
+        padding: 0.6rem 0; border-bottom: 1px solid var(--hairline);
+        font-size: 0.92rem; color: var(--secondary);
+        display: flex; justify-content: space-between; gap: 1rem;
       }
-      .limit-row + .limit-row { border-top: 1px solid var(--hairline); }
-      .limit-row .tag {
-        font-size: 0.72rem; font-weight: 700; letter-spacing: 0.07em;
-        text-transform: uppercase; color: var(--amber);
-      }
-      .limit-row .tag.design { color: var(--accent); }
-      .limit-row p { margin: 0; font-size: 0.9rem; color: var(--secondary); }
-      .limit-row p strong { color: var(--ink); font-weight: 650; }
-      @media (max-width: 640px) { .limit-row { grid-template-columns: 1fr; } }
+      .desk-copy li b { color: var(--ink); font-weight: 650; }
+      @media (max-width: 920px) { .desk { grid-template-columns: 1fr; gap: 1.8rem; } }
 
-      /* FAQ */
-      .faq { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; align-items: start; }
-      @media (max-width: 760px) { .faq { grid-template-columns: 1fr; } }
-      .faq details {
-        background: var(--surface); border: 1px solid var(--hairline);
-        border-radius: var(--radius); box-shadow: var(--shadow);
-        padding: 0.95rem 1.15rem;
-      }
+      .limits { display: grid; grid-template-columns: minmax(0, 7fr) minmax(260px, 5fr); gap: 3rem; }
+      .limit { padding: 1.05rem 0; border-bottom: 1px solid var(--hairline); }
+      .limit:first-child { border-top: 1px solid var(--hairline-strong); }
+      .limit h3 { margin: 0 0 0.3rem; font-size: 0.98rem; font-weight: 700; }
+      .limit p { margin: 0; color: var(--secondary); font-size: 0.93rem; max-width: 58ch; }
+      .limit p strong { color: var(--ink); font-weight: 650; }
+      .limits-aside { font-size: 0.92rem; color: var(--secondary); }
+      .limits-aside .big { font-size: 1.25rem; font-weight: 720; color: var(--ink); letter-spacing: -0.02em; line-height: 1.3; margin: 0 0 0.7rem; }
+      @media (max-width: 920px) { .limits { grid-template-columns: 1fr; gap: 1.5rem; } }
+
+      .faq { border-top: 1px solid var(--hairline-strong); max-width: 820px; }
+      .faq details { border-bottom: 1px solid var(--hairline); padding: 1rem 0; }
       .faq summary {
-        cursor: pointer; font-weight: 650; font-size: 0.94rem; list-style: none;
+        cursor: pointer; font-weight: 650; font-size: 0.97rem; list-style: none;
         display: flex; justify-content: space-between; gap: 1rem;
       }
       .faq summary::-webkit-details-marker { display: none; }
       .faq summary::after { content: "+"; color: var(--accent); font-weight: 700; }
       .faq details[open] summary::after { content: "–"; }
-      .faq p { margin: 0.6rem 0 0; font-size: 0.9rem; color: var(--secondary); }
+      .faq p { margin: 0.55rem 0 0; color: var(--secondary); font-size: 0.93rem; max-width: 62ch; }
       .faq a { color: var(--accent); text-underline-offset: 3px; }
-      .faq code { font-family: var(--font-mono); font-size: 0.84em; background: var(--subtle); border-radius: 4px; padding: 0.05em 0.3em; }
+      .faq code { font-family: var(--font-mono); font-size: 0.84em; }
 
-      /* download */
       .download {
-        margin: 3.2rem 0 3.4rem;
-        background: linear-gradient(180deg, #fdfdff 0%, #eef5ff 100%);
-        border: 1px solid var(--hairline); border-radius: var(--radius);
-        box-shadow: var(--shadow); padding: 1.8rem 1.6rem;
-        display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
-        gap: 2rem; align-items: center;
+        margin: 4.5rem 0 0; padding: 2.6rem 0 3rem;
+        border-top: 2px solid var(--ink);
+        display: grid; grid-template-columns: minmax(260px, 5fr) minmax(0, 7fr);
+        gap: 3rem; align-items: start;
       }
-      .download h2 { font-size: 1.35rem; }
-      .download .lede { font-size: 0.92rem; }
-      .download .install { margin-top: 0; max-width: none; }
-      @media (max-width: 820px) { .download { grid-template-columns: 1fr; } }
+      .download h2 { max-width: none; }
+      .download .lede { font-size: 0.95rem; }
+      .download .install { margin-top: 0; }
+      @media (max-width: 820px) { .download { grid-template-columns: 1fr; gap: 1.6rem; } }
 
-      /* footer */
-      footer { border-top: 1px solid var(--hairline); background: var(--surface); }
-      .footer-in {
-        display: flex; flex-wrap: wrap; gap: 1.2rem 3rem;
-        align-items: center; justify-content: space-between;
-        padding: 1.7rem 0 1.9rem;
+      footer { border-top: 1px solid var(--hairline); }
+      .footer-in { padding: 2.4rem 0 2.6rem; display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 3fr) minmax(0, 3fr); gap: 2.5rem; }
+      .footer-brand img { display: block; width: 40px; height: 40px; margin-bottom: 0.8rem; }
+      .footer-brand .name { font-size: 1.3rem; font-weight: 760; letter-spacing: -0.025em; }
+      .footer-brand .tag { color: var(--accent); font-weight: 650; margin-top: 0.15rem; }
+      .footer-brand .small { color: var(--muted); font-size: 0.86rem; margin-top: 0.7rem; max-width: 38ch; }
+      .footer-col h4 {
+        font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.08em;
+        text-transform: uppercase; color: var(--muted); margin: 0.3rem 0 0.8rem; font-weight: 600;
       }
-      .footer-brand { display: flex; align-items: center; gap: 0.7rem; }
-      .footer-brand img { display: block; width: 36px; height: 36px; }
-      .footer-brand .name { font-weight: 750; letter-spacing: -0.02em; line-height: 1.2; }
-      .footer-brand .tag { font-size: 0.82rem; color: var(--muted); }
-      .footer-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; font-size: 0.88rem; font-weight: 550; }
-      .footer-links a { text-decoration: none; color: var(--secondary); }
-      .footer-links a:hover { color: var(--accent); }
-      .footer-dev { font-size: 0.85rem; color: var(--muted); }
-      .footer-dev a { color: var(--accent); font-weight: 600; text-decoration: none; }
-      .footer-dev a:hover { text-decoration: underline; text-underline-offset: 3px; }
+      .footer-col a { display: block; text-decoration: none; color: var(--secondary); font-size: 0.92rem; padding: 0.28rem 0; font-weight: 550; }
+      .footer-col a:hover { color: var(--accent); }
+      .footer-base {
+        border-top: 1px solid var(--hairline); padding: 1.1rem 0 1.4rem;
+        display: flex; flex-wrap: wrap; gap: 0.6rem 2rem; justify-content: space-between;
+        font-size: 0.85rem; color: var(--muted);
+      }
+      .footer-base a { color: var(--accent); font-weight: 600; text-decoration: none; }
+      .footer-base a:hover { text-decoration: underline; text-underline-offset: 3px; }
+      @media (max-width: 760px) { .footer-in { grid-template-columns: 1fr 1fr; } .footer-brand { grid-column: 1 / -1; } }
+
+      .dp-mascot-svg { display: block; flex-shrink: 0; }
+      .dp-mascot-bob { animation: dp-bob 3.2s ease-in-out infinite; }
+      .dp-mascot-wave { transform-box: fill-box; transform-origin: 85% 90%; animation: dp-wave 1.6s ease-in-out infinite; }
+      @keyframes dp-bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+      @keyframes dp-wave { 0%,100% { transform: rotate(-5deg); } 50% { transform: rotate(7deg); } }
+      @media (prefers-reduced-motion: reduce) {
+        html { scroll-behavior: auto; }
+        .dp-mascot-bob, .dp-mascot-wave { animation: none; }
+      }
     </style>
   </head>
   <body>
     <header class="topbar">
       <div class="wrap topbar-in">
         <a class="brand" href={baseUrl}>
-          <img src={`${baseUrl}logo.svg`} alt="" width="30" height="30" />
+          <img src={`${baseUrl}logo.svg`} alt="" width="28" height="28" />
           DriftPad
           <span class="ver">v{DRIFTPAD_VERSION}</span>
         </a>
@@ -348,27 +304,28 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
 
     <main>
       <!-- ============================ HERO ============================ -->
-      <section class="hero">
-        <div class="wrap hero-grid">
+      <section class="hero wrap">
+        <div class="hero-grid">
           <div>
-            <span class="eyebrow"><span class="dot"></span>Open source · Local network only · No account</span>
+            <p class="hero-meta">Open source · <b>Local network only</b> · No account</p>
             <h1>One mouse and keyboard. Two computers.</h1>
             <p class="subtitle">Drift across screens.</p>
             <p class="hero-lead">
               Push the cursor through the edge of the screen and control follows —
-              <strong>typing and clipboard come with it</strong>. Share files through a
-              local network shelf. The other computer approves every connection.
+              <strong>typing and clipboard come with it</strong>. Files wait on a shared
+              network shelf until the other computer downloads them. Every connection
+              is approved in person, on the other machine.
             </p>
 
             <div class="install">
-              <div>
-                <p class="cmd-label">Install — Windows (PowerShell)</p>
+              <div class="cmd">
+                <p class="cmd-label">Install — Windows · PowerShell</p>
                 <div class="cmd-row">
                   <code>{winCmd}</code>
                   <button type="button" class="copy-btn" data-copy={winCmd}>Copy</button>
                 </div>
               </div>
-              <div>
+              <div class="cmd">
                 <p class="cmd-label">Install — Linux / macOS</p>
                 <div class="cmd-row">
                   <code>{unixCmd}</code>
@@ -378,64 +335,17 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
             </div>
             <p class="hero-alt">
               Prefer a file? <a href={releaseUrl}>GitHub latest release</a> ·
-              <a href={`${baseUrl}docs/getting-started/`}>Read the docs</a><br />
-              Builds are currently unsigned — your OS may ask before opening. See <a href="#limits">Limits</a>.
+              <a href={`${baseUrl}docs/getting-started/`}>Read the docs</a>
             </p>
-          </div>
 
-          <div class="hero-art">
-            <!-- Two screens, cursor crossing the seam -->
-            <svg class="screens" viewBox="0 0 520 300" role="img" aria-label="Two computers side by side; a dashed cursor path crosses from the first screen to the second.">
-              <rect x="18" y="34" width="218" height="150" rx="8" fill="#ffffff" stroke="#dde3ec" stroke-width="1.5" />
-              <rect x="30" y="46" width="194" height="116" rx="6" fill="#e8f1ff" />
-              <rect x="46" y="62" width="104" height="72" rx="6" fill="#ffffff" stroke="#dde3ec" />
-              <path d="M46 80h104" stroke="#dde3ec" />
-              <circle cx="56" cy="71" r="3" fill="#7db8ff" /><circle cx="66" cy="71" r="3" fill="#c9dcf7" />
-              <path d="M58 96h72M58 110h56M58 124h64" stroke="#c9dcf7" stroke-width="5" stroke-linecap="round" />
-              <path d="M127 184v16M92 200h70" stroke="#b6c2d4" stroke-width="3" stroke-linecap="round" fill="none" />
-              <text x="127" y="226" text-anchor="middle" font-size="12.5" font-weight="650" fill="#3d4657">This computer</text>
-              <text x="127" y="243" text-anchor="middle" font-size="11.5" fill="#6b7587">Connect to systems</text>
-
-              <rect x="284" y="34" width="218" height="150" rx="8" fill="#ffffff" stroke="#dde3ec" stroke-width="1.5" />
-              <rect x="296" y="46" width="194" height="116" rx="6" fill="#f6f8fb" />
-              <rect x="312" y="62" width="104" height="72" rx="6" fill="#ffffff" stroke="#dde3ec" />
-              <path d="M312 80h104" stroke="#dde3ec" />
-              <circle cx="322" cy="71" r="3" fill="#7db8ff" /><circle cx="332" cy="71" r="3" fill="#c9dcf7" />
-              <path d="M324 96h72M324 110h56M324 124h64" stroke="#dde3ec" stroke-width="5" stroke-linecap="round" />
-              <g font-size="11" fill="#6b7587">
-                <text x="432" y="92">Clipboard</text>
-                <text x="432" y="108" fill="#128a43" font-weight="650">follows</text>
-                <text x="432" y="134">Approved</text>
-                <text x="432" y="150" fill="#128a43" font-weight="650">every time</text>
-              </g>
-              <path d="M393 184v16M358 200h70" stroke="#b6c2d4" stroke-width="3" stroke-linecap="round" fill="none" />
-              <text x="393" y="226" text-anchor="middle" font-size="12.5" font-weight="650" fill="#3d4657">Other computer</text>
-              <text x="393" y="243" text-anchor="middle" font-size="11.5" fill="#6b7587">Get connected</text>
-
-              <!-- seam + cursor path -->
-              <line x1="260" y1="26" x2="260" y2="192" stroke="#0066ff" stroke-width="2.5" stroke-linecap="round" />
-              <path d="M168 104h176" stroke="#0066ff" stroke-width="1.8" stroke-dasharray="6 6" stroke-linecap="round" />
-              <circle cx="168" cy="104" r="4" fill="#ffffff" stroke="#0066ff" stroke-width="2" />
-              <path d="M352 96l24 13-11 3.2-4.4 10.6z" fill="#101623" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
-
-              <!-- one keyboard + mouse -->
-              <rect x="158" y="262" width="172" height="26" rx="6" fill="#ffffff" stroke="#dde3ec" stroke-width="1.5" />
-              <path d="M170 271h148M170 280h148" stroke="#e6ebf2" stroke-width="2" />
-              <rect x="344" y="258" width="24" height="34" rx="12" fill="#ffffff" stroke="#dde3ec" stroke-width="1.5" />
-              <line x1="356" y1="264" x2="356" y2="274" stroke="#0066ff" stroke-width="2.5" stroke-linecap="round" />
-            </svg>
-            <!-- Mascot: connected pose, simplified from apps/desktop Mascot.tsx -->
-            <div class="hero-mascot">
+            <div class="hero-note">
+              <!-- Mascot: connected pose, from apps/desktop Mascot.tsx -->
               <svg width="72" height="72" viewBox="0 0 120 120" fill="none" role="img" aria-label="DriftPad mascot, a friendly cursor robot, waving" class="dp-mascot-svg">
                 <defs>
                   <clipPath id="dp-mascot-clip-hero"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" /></clipPath>
                   <linearGradient id="dp-mascot-sweep-hero" x1="55" y1="50" x2="95" y2="95" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00a6ff" /><stop offset="1" stop-color="#0b63f6" /></linearGradient>
                 </defs>
                 <ellipse cx="60" cy="112.5" rx="33" ry="4" fill="#dbeafe" />
-                <g fill="none" stroke="#7db8ff" stroke-linecap="round">
-                  <path d="M8 92 Q20 104 38 105" stroke-width="3.4" opacity="0.8" />
-                  <path d="M14 82 Q24 92 38 94" stroke-width="2.6" opacity="0.5" />
-                </g>
                 <g class="dp-mascot-bob">
                   <rect x="45" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
                   <rect x="68" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
@@ -466,82 +376,162 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
                   <path d="M67.5 41 Q72.5 34.5 77.5 41" fill="none" stroke="#7db8ff" stroke-width="3" stroke-linecap="round" />
                   <path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
                 </g>
-                <g fill="none" stroke="#7db8ff" stroke-width="2.8" stroke-linecap="round" class="dp-mascot-pulse">
-                  <path d="M50 2.5 a10 10 0 0 1 7 6" />
-                  <path d="M55 0.8 a15 15 0 0 1 10 9" opacity="0.55" />
-                </g>
               </svg>
             </div>
-            <p class="caption">Move to the screen edge — cursor, typing and clipboard follow.</p>
           </div>
+
+          <figure class="shot">
+            <div class="shot-frame illo">
+              <!-- Crafted illustration: two screens, cursor crossing the seam -->
+              <svg viewBox="0 0 760 520" role="img" aria-label="Illustration: two computers side by side, cursor crossing the seam from the Connect to systems screen to the Get connected screen, which shows an approval popup">
+                <rect width="760" height="520" fill="#f4f6f9"/>
+                <!-- left screen, larger -->
+                <rect x="36" y="64" width="356" height="258" rx="10" fill="#ffffff" stroke="#cfccc2" stroke-width="1.5"/>
+                <rect x="36" y="64" width="356" height="34" rx="10" fill="#fafaf7"/>
+                <path d="M36 98h356" stroke="#e3e1da"/>
+                <circle cx="54" cy="81" r="4" fill="#cfccc2"/><circle cx="68" cy="81" r="4" fill="#cfccc2"/>
+                <text x="86" y="86" font-size="13" font-weight="700" fill="#14181f">Discover</text>
+                <text x="376" y="86" text-anchor="end" font-size="11" fill="#7a828f" font-family="monospace">Connect to systems</text>
+                <!-- radar rings -->
+                <g fill="none" stroke="#dbe7f5">
+                  <circle cx="214" cy="214" r="34"/><circle cx="214" cy="214" r="62"/><circle cx="214" cy="214" r="90"/>
+                </g>
+                <circle cx="214" cy="214" r="17" fill="#0066cc"/>
+                <path d="M208 204l14 8-6 2-2.4 6z" fill="#fff"/>
+                <g font-size="11" fill="#454d5a">
+                  <rect x="286" y="140" width="86" height="30" rx="6" fill="#fff" stroke="#e3e1da"/>
+                  <circle cx="300" cy="155" r="4" fill="#22c55e"/>
+                  <text x="310" y="159" font-weight="650">Home PC</text>
+                  <rect x="92" y="262" width="92" height="30" rx="6" fill="#fff" stroke="#e3e1da"/>
+                  <circle cx="106" cy="277" r="4" fill="#22c55e"/>
+                  <text x="116" y="281" font-weight="650">Office PC</text>
+                </g>
+                <path d="M214 322v22M168 344h92" stroke="#b9bdc7" stroke-width="3" stroke-linecap="round" fill="none"/>
+                <text x="214" y="372" text-anchor="middle" font-size="13" font-weight="700" fill="#14181f">This computer</text>
+                <text x="214" y="391" text-anchor="middle" font-size="11.5" fill="#7a828f">your mouse &amp; keyboard</text>
+
+                <!-- seam -->
+                <line x1="412" y1="48" x2="412" y2="338" stroke="#0066cc" stroke-width="2.5" stroke-linecap="round"/>
+                <path d="M300 214h220" stroke="#0066cc" stroke-width="2" stroke-dasharray="7 7" stroke-linecap="round"/>
+                <path d="M528 202l30 17-14 4-5.6 13z" fill="#14181f" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+
+                <!-- right screen, smaller, offset down -->
+                <rect x="432" y="96" width="292" height="226" rx="10" fill="#ffffff" stroke="#cfccc2" stroke-width="1.5"/>
+                <rect x="432" y="96" width="292" height="34" rx="10" fill="#fafaf7"/>
+                <path d="M432 130h292" stroke="#e3e1da"/>
+                <circle cx="450" cy="113" r="4" fill="#cfccc2"/><circle cx="464" cy="113" r="4" fill="#cfccc2"/>
+                <text x="482" y="118" font-size="13" font-weight="700" fill="#14181f">Home PC</text>
+                <text x="708" y="118" text-anchor="end" font-size="11" fill="#7a828f" font-family="monospace">Get connected</text>
+                <!-- approval popup -->
+                <rect x="482" y="158" width="192" height="118" rx="10" fill="#fff" stroke="#cfccc2" stroke-width="1.5"/>
+                <text x="500" y="186" font-size="13.5" font-weight="750" fill="#14181f">Connection request</text>
+                <text x="500" y="207" font-size="11.5" fill="#454d5a">This computer wants to connect.</text>
+                <text x="500" y="224" font-size="11.5" fill="#7a828f">Approve every time.</text>
+                <rect x="500" y="238" width="76" height="26" rx="6" fill="#0066cc"/>
+                <text x="538" y="255" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">Approve</text>
+                <rect x="584" y="238" width="72" height="26" rx="6" fill="#fff" stroke="#cfccc2"/>
+                <text x="620" y="255" text-anchor="middle" font-size="12" font-weight="650" fill="#454d5a">Decline</text>
+                <path d="M578 322v22M536 344h84" stroke="#b9bdc7" stroke-width="3" stroke-linecap="round" fill="none"/>
+                <text x="578" y="372" text-anchor="middle" font-size="13" font-weight="700" fill="#14181f">Other computer</text>
+                <text x="578" y="391" text-anchor="middle" font-size="11.5" fill="#7a828f">approves, then typing follows</text>
+
+                <!-- one keyboard + mouse, bottom left -->
+                <rect x="120" y="428" width="216" height="34" rx="7" fill="#fff" stroke="#cfccc2" stroke-width="1.5"/>
+                <path d="M134 439h188M134 451h188" stroke="#e3e1da" stroke-width="3" stroke-linecap="round"/>
+                <rect x="352" y="420" width="30" height="44" rx="15" fill="#fff" stroke="#cfccc2" stroke-width="1.5"/>
+                <line x1="367" y1="428" x2="367" y2="440" stroke="#0066cc" stroke-width="3" stroke-linecap="round"/>
+                <text x="120" y="488" font-size="11.5" fill="#7a828f">One keyboard. One mouse. Both screens.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <span>Move through the seam — cursor, typing and clipboard follow. The other side approves first.</span>
+              <span class="mono">Connect → approve → drift</span>
+            </figcaption>
+          </figure>
         </div>
-        <div class="wrap trust" aria-label="Key properties">
-          <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>Approval every time</span>
-          <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>One-to-one connection</span>
-          <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>Encrypted QUIC, local only</span>
-          <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>No account, no relay server</span>
-          <span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>Open source</span>
-        </div>
+
+        <dl class="specs">
+          <div class="spec">
+            <dt>Connection</dt>
+            <dd>One-to-one<span>One controls, one is controlled. A busy computer takes no second connection.</span></dd>
+          </div>
+          <div class="spec">
+            <dt>Approval</dt>
+            <dd>Every time<span>The other side approves each connection in person. No “always allow”.</span></dd>
+          </div>
+          <div class="spec">
+            <dt>Transport</dt>
+            <dd>Encrypted QUIC<span>TLS 1.3, directly between the two computers on your local network.</span></dd>
+          </div>
+          <div class="spec">
+            <dt>Account</dt>
+            <dd>None<span>No sign-up, no relay server. Nothing leaves the desk.</span></dd>
+          </div>
+        </dl>
       </section>
 
       <!-- ============================ HOW ============================ -->
       <section id="how" class="section wrap">
         <div class="section-head">
           <p class="kicker">How it works</p>
-          <h2>Connect on one side. Approve on the other.</h2>
-          <p class="lede">Install DriftPad on both computers, pick a mode on each, and approve the connection in person. That is the whole setup.</p>
+          <div>
+            <h2>Connect on one side. Approve on the other.</h2>
+            <p class="lede">Install DriftPad on both computers, pick a mode on each, approve in person. That is the whole setup.</p>
+          </div>
         </div>
-        <div class="cards cards-3">
-          <div class="card">
-            <span class="step-no">1</span>
-            <h3>Connect to systems</h3>
-            <p>On the computer with your mouse and keyboard, choose <strong>Connect to systems</strong> and pick the other computer from the nearby list. If discovery is blocked on your network, enter its IP and 9-digit connection number instead.</p>
+        <div class="steps">
+          <div class="step">
+            <span class="step-no">01</span>
+            <h3>Connect to systems<span class="ui">on the computer with your mouse &amp; keyboard</span></h3>
+            <p>Nearby computers show up on the radar. Pick one and connect. If discovery is blocked on your network, type the other computer’s <strong>IP and 9-digit connection number</strong> instead.</p>
           </div>
-          <div class="card">
-            <span class="step-no">2</span>
-            <h3>Get connected</h3>
-            <p>On the computer to be controlled, choose <strong>Get connected</strong> and wait for the request. A computer already in a session is busy and cannot take a second connection.</p>
+          <div class="step">
+            <span class="step-no">02</span>
+            <h3>Get connected<span class="ui">on the computer to be controlled</span></h3>
+            <p>Choose <strong>Get connected</strong> and wait. The screen shows this computer’s name and connection number, and nothing else can connect while a session is running.</p>
           </div>
-          <div class="card">
-            <!-- Mascot: approval pose, simplified from Mascot.tsx -->
-            <svg width="52" height="52" viewBox="0 0 120 120" fill="none" role="img" aria-label="DriftPad mascot asking for connection approval" class="dp-mascot-svg card-mascot">
-              <defs>
-                <clipPath id="dp-mascot-clip-approve"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" /></clipPath>
-                <linearGradient id="dp-mascot-sweep-approve" x1="55" y1="50" x2="95" y2="95" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00a6ff" /><stop offset="1" stop-color="#0b63f6" /></linearGradient>
-              </defs>
-              <ellipse cx="60" cy="112.5" rx="33" ry="4" fill="#dbeafe" />
-              <g class="dp-mascot-bob">
-                <rect x="45" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
-                <rect x="68" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
-                <path d="M32 109 L36 93 Q36.8 90 40 90 L55 90 Q58.2 90 58.8 93 L60 103 Q60.6 109 56 109 Z" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round" />
-                <path d="M62 109 L63.2 93 Q63.6 90 66.8 90 L81 90 Q84 90 85.4 93 L88.4 103 Q89.6 109 85.5 109 Z" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round" />
-                <g class="dp-mascot-wave">
-                  <path d="M37 56 Q27 48 23 39" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round" />
-                  <circle cx="22" cy="36" r="7.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
+          <div class="step">
+            <span class="step-no">03</span>
+            <h3>Approve, then move<span class="ui">approval popup, every connection</span></h3>
+            <div class="with-mascot">
+              <!-- Mascot: approval pose -->
+              <svg width="52" height="52" viewBox="0 0 120 120" fill="none" role="img" aria-label="DriftPad mascot asking for connection approval" class="dp-mascot-svg">
+                <defs>
+                  <clipPath id="dp-mascot-clip-approve"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" /></clipPath>
+                  <linearGradient id="dp-mascot-sweep-approve" x1="55" y1="50" x2="95" y2="95" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00a6ff" /><stop offset="1" stop-color="#0b63f6" /></linearGradient>
+                </defs>
+                <ellipse cx="60" cy="112.5" rx="33" ry="4" fill="#dbeafe" />
+                <g class="dp-mascot-bob">
+                  <rect x="45" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
+                  <rect x="68" y="82" width="7.5" height="11" rx="3" fill="#071f4d" />
+                  <path d="M32 109 L36 93 Q36.8 90 40 90 L55 90 Q58.2 90 58.8 93 L60 103 Q60.6 109 56 109 Z" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round" />
+                  <path d="M62 109 L63.2 93 Q63.6 90 66.8 90 L81 90 Q84 90 85.4 93 L88.4 103 Q89.6 109 85.5 109 Z" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" stroke-linejoin="round" />
+                  <g class="dp-mascot-wave">
+                    <path d="M37 56 Q27 48 23 39" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round" />
+                    <circle cx="22" cy="36" r="7.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
+                  </g>
+                  <path d="M87 57 Q95 63 96.5 70" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round" />
+                  <circle cx="97" cy="72" r="6.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
+                  <path d="M46.5 12 Q44 8 42.5 6.5" fill="none" stroke="#071f4d" stroke-width="3.2" stroke-linecap="round" />
+                  <circle cx="41.5" cy="6" r="5.2" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" />
+                  <path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#ffffff" />
+                  <g clip-path="url(#dp-mascot-clip-approve)">
+                    <ellipse cx="40" cy="45" rx="13" ry="34" fill="#e6f2ff" />
+                    <path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="url(#dp-mascot-sweep-approve)" />
+                  </g>
+                  <path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="none" stroke="#071f4d" stroke-width="3" stroke-linejoin="round" />
+                  <rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d" />
+                  <ellipse cx="54.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff" />
+                  <circle cx="54.5" cy="39.5" r="2.6" fill="#0b63f6" />
+                  <ellipse cx="72.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff" />
+                  <circle cx="72.5" cy="39.5" r="2.6" fill="#0b63f6" />
+                  <path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
                 </g>
-                <path d="M87 57 Q95 63 96.5 70" fill="none" stroke="#071f4d" stroke-width="6" stroke-linecap="round" />
-                <circle cx="97" cy="72" r="6.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
-                <path d="M46.5 12 Q44 8 42.5 6.5" fill="none" stroke="#071f4d" stroke-width="3.2" stroke-linecap="round" />
-                <circle cx="41.5" cy="6" r="5.2" fill="#0b63f6" stroke="#071f4d" stroke-width="2.6" />
-                <path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#ffffff" />
-                <g clip-path="url(#dp-mascot-clip-approve)">
-                  <ellipse cx="40" cy="45" rx="13" ry="34" fill="#e6f2ff" />
-                  <path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="url(#dp-mascot-sweep-approve)" />
-                </g>
-                <path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="none" stroke="#071f4d" stroke-width="3" stroke-linejoin="round" />
-                <rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d" />
-                <ellipse cx="54.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff" />
-                <circle cx="54.5" cy="39.5" r="2.6" fill="#0b63f6" />
-                <ellipse cx="72.5" cy="39" rx="4.8" ry="5.8" fill="#ffffff" />
-                <circle cx="72.5" cy="39.5" r="2.6" fill="#0b63f6" />
-                <path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
-              </g>
-              <circle cx="103" cy="17" r="9.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
-              <text x="103" y="22.5" text-anchor="middle" font-size="13" font-weight="800" fill="#0b63f6">?</text>
-            </svg>
-            <span class="step-no">3</span>
-            <h3>Approve every time</h3>
-            <p>Every connection shows an <strong>approval prompt</strong> on the Get connected side — including from a computer you have connected to before. Decline, and nothing connects. Then arrange the desk and just move.</p>
+                <circle cx="103" cy="17" r="9.5" fill="#ffffff" stroke="#071f4d" stroke-width="2.6" />
+                <text x="103" y="22.5" text-anchor="middle" font-size="13" font-weight="800" fill="#0b63f6">?</text>
+              </svg>
+              <p>Every connection shows an <strong>approval popup</strong> on the Get connected side — including from a computer you connected to yesterday. Decline, and nothing connects. Approve, arrange the desk once, then just move the cursor through the edge.</p>
+            </div>
           </div>
         </div>
       </section>
@@ -550,70 +540,93 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
       <section id="features" class="section wrap">
         <div class="section-head">
           <p class="kicker">Features</p>
-          <h2>What crosses the seam</h2>
-          <p class="lede">Mouse, keyboard and clipboard between the two connected computers, files through a network shelf — all on your local network.</p>
-        </div>
-        <div class="cards cards-3">
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="5"/><path d="M12 6v3.5"/></svg></span>
-            <h3>Mouse &amp; keyboard</h3>
-            <p>Edge crossing across mixed-DPI, multi-monitor desks, with adjustable remote pointer speed and corner dead-zones so you do not slip across while aiming for a close button. Held keys release cleanly if the link drops.</p>
-          </div>
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></span>
-            <h3>Clipboard</h3>
-            <p>Copy text or an image on one computer, paste on the other. Direction controls let you choose which way clipboard content may travel.</p>
-          </div>
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5 5.2 4h13.6L21 9.5V19a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19z"/><path d="M3 9.5h18M12 12v5M9.8 14.8 12 12.6l2.2 2.2"/></svg></span>
-            <h3>Network file shelf</h3>
-            <p>Share files and folders to a shelf on the local network and download them on demand from the other computer. Transfers are resumable and checked, and input never waits on a folder.</p>
-          </div>
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="12" height="9" rx="1.5"/><rect x="15.5" y="8" width="6" height="8" rx="1.5"/><path d="M8.5 13v3M5 20h7"/></svg></span>
-            <h3>Desk arrangement</h3>
-            <p>Snap each computer against the edge it physically sits on, including outer edges of multi-monitor setups. Identify flashes numbered markers so you know which screen is which.</p>
-          </div>
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.6"/></svg></span>
-            <h3>Encrypted QUIC, local</h3>
-            <p>The link runs over encrypted QUIC (TLS 1.3) directly between the two computers on your local network. There is no relay server and nothing leaves the desk.</p>
-          </div>
-          <div class="card">
-            <span class="icon-tile"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c1.4-3.4 4.2-5 7.5-5s6.1 1.6 7.5 5"/><path d="M4 4l16 16" stroke="#c5221f"/></svg></span>
-            <h3>No account</h3>
-            <p>No sign-up, no sign-in, no cloud. Discovery is on the local network, approval happens in person, and the panic hotkey Ctrl+Alt+Shift+Esc returns control locally at any moment.</p>
-          </div>
-        </div>
-
-        <div class="desk-band">
           <div>
-            <h3>Arrange the desk once</h3>
-            <p>Place each computer where it really sits — left, right, above or below — and DriftPad crosses at that edge. The arrangement syncs to the other computer, so both sides agree on the seam.</p>
+            <h2>What crosses the seam</h2>
+            <p class="lede">Mouse, keyboard and clipboard between the two connected computers. Files through a shelf. All of it on your local network.</p>
           </div>
-          <svg viewBox="0 0 460 170" role="img" aria-label="Desk arrangement illustration: a laptop below-left and two monitors above, with a dashed cursor path between them.">
-            <rect x="30" y="18" width="170" height="104" rx="8" fill="#e8f1ff" stroke="#c9dcf7" />
-            <rect x="44" y="32" width="86" height="56" rx="6" fill="#ffffff" stroke="#dde3ec" />
-            <path d="M56 48h60M56 62h46M56 76h54" stroke="#c9dcf7" stroke-width="5" stroke-linecap="round" />
-            <circle cx="188" cy="30" r="10" fill="#0066ff" />
-            <text x="188" y="34.5" text-anchor="middle" font-size="11" font-weight="750" fill="#ffffff">1</text>
-            <text x="115" y="142" text-anchor="middle" font-size="11.5" fill="#6b7587">This computer</text>
+        </div>
+        <div class="features">
+          <div class="feature">
+            <h3>Mouse &amp; keyboard</h3>
+            <p>Edge crossing across mixed-DPI, multi-monitor desks. Adjustable remote pointer speed, corner dead-zones so you do not slip across while aiming for a close button, and held keys release cleanly if the link drops.</p>
+            <span class="fact">Ctrl+Alt+Shift+Esc<br />returns control</span>
+          </div>
+          <div class="feature">
+            <h3>Clipboard</h3>
+            <p>Copy text or an image on one computer, paste on the other. Direction controls decide which way clipboard content is allowed to travel.</p>
+            <span class="fact">text + images</span>
+          </div>
+          <div class="feature">
+            <h3>Network file shelf</h3>
+            <p>Share files and folders to a shelf, grouped under the sharing computer’s name. The other side downloads what it needs, when it needs it. Transfers are resumable and checked, and input never waits on a folder.</p>
+            <span class="fact">download on demand</span>
+          </div>
+          <div class="feature">
+            <h3>Desk arrangement</h3>
+            <p>Snap each computer against the edge it physically sits on, outer edges of multi-monitor setups included. The arrangement syncs live to the other computer, so both sides agree on the seam.</p>
+            <span class="fact">left · right · above · below</span>
+          </div>
+          <div class="feature">
+            <h3>Encrypted, local</h3>
+            <p>The link is encrypted QUIC (TLS 1.3) directly between the two computers. Discovery stays on the local network. There is no relay to route through and no account to sign into.</p>
+            <span class="fact">QUIC · TLS 1.3</span>
+          </div>
+          <div class="feature">
+            <h3>Updates in the app</h3>
+            <p>Beta and stable channels. When a newer build is published, the app shows an update banner — one click downloads and installs it, no reinstalling by hand.</p>
+            <span class="fact">beta · stable</span>
+          </div>
+        </div>
+      </section>
 
-            <rect x="214" y="18" width="170" height="104" rx="8" fill="#f6f8fb" stroke="#dde3ec" />
-            <rect x="228" y="32" width="86" height="56" rx="6" fill="#ffffff" stroke="#dde3ec" />
-            <path d="M240 48h60M240 62h46M240 76h54" stroke="#dde3ec" stroke-width="5" stroke-linecap="round" />
-            <circle cx="372" cy="30" r="10" fill="#101623" />
-            <text x="372" y="34.5" text-anchor="middle" font-size="11" font-weight="750" fill="#ffffff">2</text>
-            <text x="299" y="142" text-anchor="middle" font-size="11.5" fill="#6b7587">Other computer</text>
-
-            <line x1="207" y1="14" x2="207" y2="126" stroke="#0066ff" stroke-width="2.5" stroke-linecap="round" />
-            <path d="M150 70h112" stroke="#0066ff" stroke-width="1.8" stroke-dasharray="6 6" stroke-linecap="round" />
-            <path d="M268 62l22 12-10 3-4 9.6z" fill="#101623" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
-
-            <rect x="398" y="58" width="48" height="64" rx="8" fill="#ffffff" stroke="#dde3ec" />
-            <path d="M408 76h28M408 90h28M408 104h18" stroke="#e6ebf2" stroke-width="4" stroke-linecap="round" />
-            <text x="422" y="142" text-anchor="middle" font-size="11.5" fill="#6b7587">Shelf</text>
-          </svg>
+      <!-- ============================ DESK ============================ -->
+      <section class="section wrap">
+        <div class="section-head">
+          <p class="kicker">Desk arrangement</p>
+          <div>
+            <h2>Arrange it like the real desk</h2>
+          </div>
+        </div>
+        <div class="desk">
+          <figure class="shot">
+            <div class="shot-frame illo">
+              <svg viewBox="0 0 640 420" role="img" aria-label="Illustration: desk arrangement with this computer on the left and the other computer above-right, cursor path crossing at the arranged edge">
+                <rect width="640" height="420" fill="#f4f6f9"/>
+                <rect x="44" y="150" width="250" height="168" rx="10" fill="#ffffff" stroke="#cfccc2" stroke-width="1.5"/>
+                <rect x="62" y="170" width="120" height="84" rx="7" fill="#eef4fc" stroke="#dbe7f5"/>
+                <path d="M78 192h88M78 210h66M78 228h78" stroke="#c9dcf7" stroke-width="6" stroke-linecap="round"/>
+                <circle cx="272" cy="172" r="13" fill="#0066cc"/>
+                <text x="272" y="177" text-anchor="middle" font-size="13" font-weight="750" fill="#fff">1</text>
+                <text x="169" y="344" text-anchor="middle" font-size="13" font-weight="700" fill="#14181f">This computer</text>
+                <rect x="330" y="52" width="250" height="168" rx="10" fill="#ffffff" stroke="#cfccc2" stroke-width="1.5"/>
+                <rect x="348" y="72" width="120" height="84" rx="7" fill="#fafaf7" stroke="#e3e1da"/>
+                <path d="M364 94h88M364 112h66M364 130h78" stroke="#e3e1da" stroke-width="6" stroke-linecap="round"/>
+                <circle cx="558" cy="74" r="13" fill="#14181f"/>
+                <text x="558" y="79" text-anchor="middle" font-size="13" font-weight="750" fill="#fff">2</text>
+                <text x="455" y="246" text-anchor="middle" font-size="13" font-weight="700" fill="#14181f">Other computer</text>
+                <text x="455" y="265" text-anchor="middle" font-size="11.5" fill="#7a828f">arranged above-right</text>
+                <line x1="312" y1="120" x2="312" y2="250" stroke="#0066cc" stroke-width="2.5" stroke-linecap="round"/>
+                <path d="M220 200 C 300 190, 360 160, 440 140" fill="none" stroke="#0066cc" stroke-width="2" stroke-dasharray="7 7" stroke-linecap="round"/>
+                <path d="M448 128l28 12-13 5-4 12z" fill="#14181f" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+                <rect x="392" y="292" width="188" height="62" rx="9" fill="#fff" stroke="#e3e1da"/>
+                <text x="410" y="318" font-size="12" font-weight="700" fill="#14181f">Network shelf</text>
+                <text x="410" y="337" font-size="11.5" fill="#7a828f">files, download on demand</text>
+              </svg>
+            </div>
+            <figcaption>
+              <span>Arranged like the real desk — crossing happens at that edge, at that height.</span>
+              <span class="mono">Desk</span>
+            </figcaption>
+          </figure>
+          <div class="desk-copy">
+            <p>Place each computer <strong>where it really sits</strong> — left, right, above or below — and DriftPad crosses at that edge, at the height where the screens actually meet.</p>
+            <ul>
+              <li><span>Crossing edge</span><b>the side you arranged</b></li>
+              <li><span>Return</span><b>back through the same seam</b></li>
+              <li><span>Sync</span><b>live, both computers</b></li>
+              <li><span>Identify</span><b>numbered markers on screen</b></li>
+            </ul>
+          </div>
         </div>
       </section>
 
@@ -621,30 +634,35 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
       <section id="limits" class="section wrap">
         <div class="section-head">
           <p class="kicker">Honest limits</p>
-          <h2>What DriftPad does not do — yet</h2>
-          <p class="lede">Plainly stated, so there are no surprises after installing.</p>
+          <div>
+            <h2>What DriftPad does not do — yet</h2>
+            <p class="lede">Plainly stated, so there are no surprises after installing.</p>
+          </div>
         </div>
         <div class="limits">
-          <div class="limit-row">
-            <span class="tag">Platforms</span>
-            <p><strong>Windows is the reference platform.</strong> Linux builds use X11. <strong>Wayland is not supported yet.</strong> macOS is <strong>untested and has no installer</strong> — build from source if you want to try it.</p>
+          <div>
+            <div class="limit">
+              <h3>Platforms</h3>
+              <p><strong>Windows is the reference platform.</strong> Linux builds use X11. <strong>Wayland is not supported yet.</strong> macOS is <strong>untested and has no installer</strong> — build from source if you want to try it.</p>
+            </div>
+            <div class="limit">
+              <h3>Unsigned builds</h3>
+              <p>Current builds are <strong>unsigned</strong>, so Windows SmartScreen (and similar prompts elsewhere) will ask before opening. Download only from the official GitHub release.</p>
+            </div>
+            <div class="limit">
+              <h3>Local network only</h3>
+              <p>Both computers must be on the same local network. There is no internet relay, so DriftPad cannot connect machines in different places. That is deliberate.</p>
+            </div>
+            <div class="limit">
+              <h3>One-to-one</h3>
+              <p>One computer controls, one is controlled. A computer already in a session is busy and cannot take a second connection.</p>
+            </div>
           </div>
-          <div class="limit-row">
-            <span class="tag">Unsigned builds</span>
-            <p>Current builds are <strong>unsigned</strong>, so Windows SmartScreen (and similar prompts elsewhere) will ask before opening. Verify the download comes from the official GitHub release.</p>
-          </div>
-          <div class="limit-row">
-            <span class="tag design">By design</span>
-            <p><strong>Local network only.</strong> Both computers must be on the same local network. There is no internet relay, so DriftPad cannot connect machines in different places.</p>
-          </div>
-          <div class="limit-row">
-            <span class="tag design">By design</span>
-            <p><strong>Approval every time.</strong> The Get connected side approves each connection in person. There is no “always allow” — that is deliberate.</p>
-          </div>
-          <div class="limit-row">
-            <span class="tag design">By design</span>
-            <p><strong>One-to-one.</strong> One computer controls, one is controlled. A computer already in a session is busy and cannot take a second connection.</p>
-          </div>
+          <aside class="limits-aside">
+            <p class="big">If a limit above is a deal-breaker, do not install it yet.</p>
+            <p>DriftPad is built in the open and released in beta first. The limits shrink in public, in the changelog, not in marketing copy.</p>
+            <p><a href={repoUrl} style="color: var(--accent); font-weight: 600; text-underline-offset: 3px;">Watch the repository</a> to see what lands next.</p>
+          </aside>
         </div>
       </section>
 
@@ -652,7 +670,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
       <section id="faq" class="section wrap">
         <div class="section-head">
           <p class="kicker">FAQ</p>
-          <h2>Short answers</h2>
+          <div><h2>Short answers</h2></div>
         </div>
         <div class="faq">
           <details>
@@ -669,7 +687,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           </details>
           <details>
             <summary>Can someone connect without my knowledge?</summary>
-            <p>No. Every connection needs approval on the Get connected computer, every time. Decline the prompt and nothing connects.</p>
+            <p>No. Every connection needs approval on the Get connected computer, every time. Decline the popup and nothing connects.</p>
           </details>
           <details>
             <summary>Can I control more than one other computer?</summary>
@@ -677,7 +695,7 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
           </details>
           <details>
             <summary>How do I get control back fast?</summary>
-            <p>Move the cursor back through the seam, disconnect in the app, or press the panic hotkey <code>Ctrl+Alt+Shift+Esc</code> to return control locally.</p>
+            <p>Move the cursor back through the seam, disconnect in the app, or press <code>Ctrl+Alt+Shift+Esc</code> to return control locally.</p>
           </details>
         </div>
       </section>
@@ -687,18 +705,18 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
         <div class="download">
           <div>
             <h2>Install DriftPad</h2>
-            <p class="lede">Run one command on each computer, then choose Connect to systems on one side and Get connected on the other.</p>
+            <p class="lede">Run one command on each computer. Then choose Connect to systems on one side, Get connected on the other, and approve.</p>
             <p class="hero-alt">Prefer a file? <a href={releaseUrl}>GitHub latest release</a> · <a href={`${baseUrl}docs/install/`}>Install guide</a></p>
           </div>
           <div class="install">
-            <div>
-              <p class="cmd-label">Windows (PowerShell)</p>
+            <div class="cmd">
+              <p class="cmd-label">Windows · PowerShell</p>
               <div class="cmd-row">
                 <code>{winCmd}</code>
                 <button type="button" class="copy-btn" data-copy={winCmd}>Copy</button>
               </div>
             </div>
-            <div>
+            <div class="cmd">
               <p class="cmd-label">Linux / macOS</p>
               <div class="cmd-row">
                 <code>{unixCmd}</code>
@@ -711,22 +729,31 @@ const unixCmd = "curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | 
     </main>
 
     <footer>
-      <div class="wrap footer-in">
-        <div class="footer-brand">
-          <img src={`${baseUrl}logo.svg`} alt="" width="36" height="36" />
-          <div>
+      <div class="wrap">
+        <div class="footer-in">
+          <div class="footer-brand">
+            <img src={`${baseUrl}logo.svg`} alt="" width="40" height="40" />
             <div class="name">DriftPad</div>
             <div class="tag">Drift across screens.</div>
+            <p class="small">One mouse and keyboard, shared between two computers on one desk. Open source, local network only, no account.</p>
           </div>
+          <nav class="footer-col" aria-label="Product">
+            <h4>Product</h4>
+            <a href="#download">Download</a>
+            <a href={`${baseUrl}docs/getting-started/`}>Getting started</a>
+            <a href={`${baseUrl}docs/install/`}>Install guide</a>
+            <a href={releaseUrl}>Latest release</a>
+          </nav>
+          <nav class="footer-col" aria-label="Project">
+            <h4>Project</h4>
+            <a href={repoUrl}>GitHub</a>
+            <a href={`${baseUrl}docs/privacy/`}>Privacy</a>
+            <a href={`${baseUrl}docs/terms/`}>Terms</a>
+          </nav>
         </div>
-        <nav class="footer-links" aria-label="Footer">
-          <a href={`${baseUrl}docs/getting-started/`}>Docs</a>
-          <a href={repoUrl}>GitHub</a>
-          <a href={`${baseUrl}docs/privacy/`}>Privacy</a>
-          <a href={`${baseUrl}docs/terms/`}>Terms</a>
-        </nav>
-        <div class="footer-dev">
-          Developed by <a href="https://jonespeter.in">Jones Peter</a>
+        <div class="footer-base">
+          <span>DriftPad v{DRIFTPAD_VERSION} · MIT or Apache-2.0</span>
+          <span>Developed by <a href="https://jonespeter.in">Jones Peter</a></span>
         </div>
       </div>
     </footer>
