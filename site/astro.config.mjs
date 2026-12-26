@@ -8,7 +8,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "DriftPad",
-      description: "Open-source app to share one mouse and keyboard between two computers on one desk. Windows reference platform; Linux X11 backend; macOS untested.",
+      description: "Drift across screens. Open-source app to share one mouse and keyboard between two computers on one desk. Windows reference platform; Linux X11 backend; macOS untested.",
       logo: {
         src: "./public/logo.svg",
         alt: "DriftPad",

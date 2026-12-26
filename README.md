@@ -1,27 +1,32 @@
 <p align="center"><img src="site/public/logo.svg" alt="DriftPad logo" width="96" height="96" /></p>
 
-# Driftpad
+<h1 align="center">DriftPad</h1>
+<p align="center"><strong>Drift across screens.</strong></p>
+<p align="center">One mouse and keyboard for two computers. Clipboard and files follow — on your local network, encrypted, no account, no cloud.</p>
+<p align="center">
+  <a href="https://jones-peter.github.io/DriftPad/">Website &amp; Docs</a> ·
+  <a href="https://github.com/Jones-peter/DriftPad/releases/latest">Latest release</a>
+</p>
 
-> **Your computers, one desk.**
+![DriftPad home screen: connected to Home PC, nearby systems on the radar](docs/assets/screenshots/discover.svg)
 
-Driftpad is an open-source app for sharing one mouse and keyboard across computers on your local network over encrypted QUIC (TLS 1.3, pinned peer keys), with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
+## Install
 
-**Platform status, honestly:** Windows is the reference platform. Linux X11 has a backend; Linux Wayland capture/injection is a stub that reports the portal permissions it would need (it does not work yet). macOS code exists but is untested on hardware and has no installer — build from source. Native cross-edge file drag is not implemented on any platform (use send-files / Drop Shelf). Builds are unsigned. See `ARCHITECTURE.md` for what actually runs where.
+**Windows** (PowerShell):
 
-- **Website & Docs**: https://jones-peter.github.io/DriftPad/
-- **Installers (Continuous Builds)**: https://github.com/Jones-peter/DriftPad/releases/tag/continuous
+```powershell
+irm https://jones-peter.github.io/DriftPad/install.ps1 | iex
+```
 
-## Screenshots
+**Linux / macOS:**
 
-| Discover — nearby systems | Get connected — waiting for approval |
-| --- | --- |
-| ![Discover screen: nearby systems on the radar, with Connect to systems and Get connected modes](docs/assets/screenshots/discover.svg) | ![Get connected screen showing this computer's 9-digit connection number and waiting for a request to approve](docs/assets/screenshots/get-connected.svg) |
-| **Desk** — arrange screens to match your physical desk | **Settings** — switching, clipboard, network and security |
-| ![Desk screen for arranging screens so the cursor crosses at the shared edge](docs/assets/screenshots/desk.svg) | ![Settings screen with LAN address, connection number, pointer speed and corner dead-zone](docs/assets/screenshots/settings.svg) |
+```bash
+curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh
+```
 
-![Transfers screen: files shared to the network shelf for the connected computer to download](docs/assets/screenshots/transfers.svg)
+Install on both computers, same network. One side chooses **Connect to systems**, the other **Get connected** and approves — every time.
 
-*Transfers: share a file or folder to the network shelf; the connected computer downloads what it needs. Every connection is approved on the Get connected computer — screenshots show sample device names, and the UI may change between builds.*
+**Platform status, honestly:** Windows is the reference platform. Linux X11 has a backend; Wayland is not yet working. macOS is untested on hardware with no installer — build from source. Builds are unsigned.
 
 ## Run Locally / Build Local Windows `.exe`
 
