@@ -159,7 +159,12 @@ pub struct LatencySummary {
 
 fn build_transport_config() -> Result<Arc<TransportConfig>, NetError> {
     let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    // App heartbeat already proves liveness every 250 ms while a
+    // session is up; QUIC keep-alive only needs to cover phases
+    // without it (pairing/handshake) and a stalled app loop, well
+    // inside the 10 s idle timeout below. 500 ms here just added
+    // redundant PING wakeups on both machines.
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
     let idle = IdleTimeout::try_from(Duration::from_secs(10))
         .map_err(|e| NetError::Quic(format!("invalid idle timeout: {e}")))?;
     transport.max_idle_timeout(Some(idle));

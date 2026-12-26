@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use driftpad_protocol::PROTOCOL_VERSION;
+use driftpad_protocol::{MAX_PEER_NAME_BYTES, PROTOCOL_VERSION};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,14 @@ pub const BEACON_PEER_EXPIRY: Duration = Duration::from_secs(6);
 /// close still removes the peer immediately via the mDNS goodbye
 /// (`ServiceRemoved`).
 pub const MDNS_PEER_EXPIRY: Duration = Duration::from_secs(15);
+/// Hard cap on retained discovered peers. Expiry alone does not
+/// bound the map: a LAN sender flooding beacons/mDNS with fresh
+/// 9-digit ids inserts a new entry per packet inside the expiry
+/// window (and every prune scan is O(map)). At the cap the
+/// least-recently-sighted peer is evicted, so real peers that keep
+/// beaconing stay while sprayed ids churn through. A real LAN has
+/// far fewer Driftpad systems than this.
+pub const MAX_DISCOVERED_PEERS: usize = 256;
 
 /// Which discovery engine last sighted a peer (drives its expiry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,10 +80,20 @@ type Sightings = Arc<RwLock<BTreeMap<String, (Instant, SightingSource)>>>;
 fn record_sighting(
     peers: &RwLock<BTreeMap<String, DiscoveredLanPeer>>,
     sightings: &RwLock<BTreeMap<String, (Instant, SightingSource)>>,
-    peer: DiscoveredLanPeer,
+    mut peer: DiscoveredLanPeer,
     source: SightingSource,
     now: Instant,
 ) {
+    // Advertised names are untrusted and were retained verbatim
+    // (beacon packet / mDNS TXT sized); bound them like every other
+    // peer-name path.
+    if peer.display_name.len() > MAX_PEER_NAME_BYTES {
+        let mut end = MAX_PEER_NAME_BYTES;
+        while !peer.display_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        peer.display_name.truncate(end);
+    }
     let cid = peer.connection_digits.clone();
     if source == SightingSource::Mdns
         && let Ok(guard) = sightings.read()
@@ -83,6 +101,26 @@ fn record_sighting(
         && now.duration_since(*seen_at) < BEACON_PEER_EXPIRY
     {
         return;
+    }
+    // Bound retained peers (see MAX_DISCOVERED_PEERS): a new id at
+    // the cap evicts the least-recently-sighted entry first.
+    let evict = match peers.read() {
+        Ok(guard) if !guard.contains_key(&cid) && guard.len() >= MAX_DISCOVERED_PEERS => {
+            sightings.read().ok().and_then(|seen| {
+                seen.iter()
+                    .min_by_key(|(_, (seen_at, _))| *seen_at)
+                    .map(|(oldest, _)| oldest.clone())
+            })
+        }
+        _ => None,
+    };
+    if let Some(oldest) = evict {
+        if let Ok(mut guard) = sightings.write() {
+            guard.remove(&oldest);
+        }
+        if let Ok(mut guard) = peers.write() {
+            guard.remove(&oldest);
+        }
     }
     if let Ok(mut guard) = sightings.write() {
         guard.insert(cid.clone(), (now, source));
@@ -94,7 +132,7 @@ fn record_sighting(
 
 /// Removes peers whose last sighting is older than their source's
 /// expiry. Returns how many were pruned. Called from the beacon
-/// thread loop (~every 100 ms) so the shared map the UI clones is
+/// thread loop (at least every 1 s) so the shared map the UI clones is
 /// always presence-accurate, and from the read APIs as a belt.
 fn prune_expired_peers(
     peers: &RwLock<BTreeMap<String, DiscoveredLanPeer>>,
@@ -618,7 +656,6 @@ fn start_udp_lan_beacon(
             return;
         };
         let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
 
         let mut buf = [0u8; 512];
         // Send on a wall-clock deadline, NEVER on receive count: a wildcard
@@ -635,11 +672,8 @@ fn start_udp_lan_beacon(
             // deadline stays in the past, so the first beacon after
             // resume goes out immediately instead of up to one
             // interval late.
-            if should_send_beacon(
-                Instant::now(),
-                next_send,
-                broadcast_paused.load(Ordering::Acquire),
-            ) {
+            let paused = broadcast_paused.load(Ordering::Acquire);
+            if should_send_beacon(Instant::now(), next_send, paused) {
                 // Rebuild per send so a UI mode change is advertised
                 // within one beacon interval.
                 let mode = discover_mode
@@ -659,6 +693,12 @@ fn start_udp_lan_beacon(
                 next_send = Instant::now() + Duration::from_millis(LAN_BEACON_INTERVAL_MS);
             }
 
+            // Block until the next beacon is due (or a packet
+            // arrives) instead of waking every 100 ms to poll:
+            // idle this thread now wakes ~once per beacon
+            // interval, not 10x/s. See `beacon_recv_timeout`.
+            let _ =
+                sock.set_read_timeout(Some(beacon_recv_timeout(Instant::now(), next_send, paused)));
             if let Ok((n, src)) = sock.recv_from(&mut buf)
                 && let IpAddr::V4(v4) = src.ip()
                 && !v4.is_loopback()
@@ -693,6 +733,21 @@ fn start_udp_lan_beacon(
 /// (active session) never sends, however overdue the deadline is.
 fn should_send_beacon(now: Instant, next_send: Instant, paused: bool) -> bool {
     !paused && now >= next_send
+}
+
+/// How long the beacon thread may block in `recv_from` before it
+/// must wake to send/prune/check stop. Unpaused: until the next
+/// send deadline, capped at 1 s so peer pruning (6 s expiry) and
+/// the stop flag stay prompt. Paused (in session): 250 ms, so the
+/// first beacon after resume is not delayed — the flag itself is
+/// flipped by a 1 s sync loop, so faster polling buys nothing.
+fn beacon_recv_timeout(now: Instant, next_send: Instant, paused: bool) -> Duration {
+    if paused {
+        return Duration::from_millis(250);
+    }
+    next_send
+        .saturating_duration_since(now)
+        .clamp(Duration::from_millis(5), Duration::from_secs(1))
 }
 
 /// Keeps the mDNS advertisement in sync with `broadcast_paused`:
@@ -738,7 +793,9 @@ fn start_mdns_advertisement_watcher(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(250));
+            // The paused flag is flipped by the owner's 1 s sync
+            // loop; polling it faster only burns idle wakeups.
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
 }
@@ -839,6 +896,36 @@ mod tests {
     }
 
     #[test]
+    fn sprayed_peer_ids_stay_bounded_and_names_truncated() {
+        let peers = RwLock::new(BTreeMap::new());
+        let sightings: Sightings = Arc::new(RwLock::new(BTreeMap::new()));
+        let t0 = Instant::now();
+        for i in 0..(MAX_DISCOVERED_PEERS + 64) {
+            let mut sprayed = peer(&format!("{i:09}"), false);
+            sprayed.display_name = "x".repeat(512);
+            record_sighting(
+                &peers,
+                &sightings,
+                sprayed,
+                SightingSource::Beacon,
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        let guard = peers.read().unwrap();
+        assert!(
+            guard.len() <= MAX_DISCOVERED_PEERS,
+            "discovered-peer map must stay capped, got {}",
+            guard.len()
+        );
+        assert!(
+            guard
+                .values()
+                .all(|p| p.display_name.len() <= MAX_PEER_NAME_BYTES)
+        );
+        assert_eq!(sightings.read().unwrap().len(), guard.len());
+    }
+
+    #[test]
     fn mdns_txt_contains_no_secret_material() {
         let props = mdns_txt_props("1", "482194703", "Desk-PC");
         let keys: Vec<&str> = props.iter().map(|(k, _)| *k).collect();
@@ -866,6 +953,29 @@ mod tests {
             due,
             false
         ));
+    }
+
+    #[test]
+    fn beacon_recv_timeout_blocks_until_send_deadline() {
+        let t0 = Instant::now();
+        let due = t0 + Duration::from_millis(LAN_BEACON_INTERVAL_MS);
+        // Unpaused: block until the deadline, capped at 1 s for
+        // pruning/stop promptness (not the old fixed 100 ms poll).
+        assert_eq!(beacon_recv_timeout(t0, due, false), Duration::from_secs(1));
+        assert_eq!(
+            beacon_recv_timeout(due - Duration::from_millis(300), due, false),
+            Duration::from_millis(300)
+        );
+        // Overdue: wake almost immediately to send.
+        assert_eq!(
+            beacon_recv_timeout(due + Duration::from_secs(60), due, false),
+            Duration::from_millis(5)
+        );
+        // Paused: short block so resume beacons promptly.
+        assert_eq!(
+            beacon_recv_timeout(t0, due, true),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]

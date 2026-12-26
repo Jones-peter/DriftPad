@@ -1162,13 +1162,14 @@ pub fn run() -> Result<(), tauri::Error> {
                             // session ending, whichever direction it
                             // was and however it ended. `busy` is kept
                             // in step for the beacon payload/old peers.
-                            let in_session = busy_hub.active_session_peer().is_some();
+                            let in_session = busy_hub.has_active_session();
                             busy_handle
                                 .store(in_session, std::sync::atomic::Ordering::Release);
                             broadcast_paused_handle
                                 .store(in_session, std::sync::atomic::Ordering::Release);
                             if let Ok(src) = src_map.read()
                                 && let Ok(mut dst) = dst_map.write()
+                                && *dst != *src
                             {
                                 dst.clone_from(&src);
                             }

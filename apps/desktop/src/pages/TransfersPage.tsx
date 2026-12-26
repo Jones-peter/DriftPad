@@ -21,6 +21,7 @@ import {
   isShareAccessAllowed,
   joinRelPath,
   openDownloadsFolder,
+  polledJsonEqual,
   pickFilesForTransfer,
   pickFolderForShare,
   previewSharedItem,
@@ -354,14 +355,18 @@ export function TransfersPage({
   // state (e.g. resurrect an item just unshared). Returns the state
   // it applied, or the last known state on failure/staleness.
   const refreshSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(0);
   const refreshShares = useCallback(async (): Promise<ShareState | null> => {
     const mock = devShareMock();
     if (mock) return mock;
     const seq = ++refreshSeqRef.current;
+    refreshInFlightRef.current += 1;
     try {
       const next = await fetchShareState();
       if (seq !== refreshSeqRef.current) return shareStateRef.current;
-      setShareState(next);
+      // Unchanged share state keeps its identity so the 2s poll does
+      // not re-render the whole file manager while idle.
+      setShareState((prev) => (prev && polledJsonEqual(prev, next) ? prev : next));
       setShareError(null);
       return next;
     } catch (err) {
@@ -371,12 +376,21 @@ export function TransfersPage({
         );
       }
       return shareStateRef.current;
+    } finally {
+      refreshInFlightRef.current -= 1;
     }
   }, []);
 
   useEffect(() => {
     void refreshShares();
-    const pollId = window.setInterval(() => void refreshShares(), 2000);
+    // Skip ticks while hidden or while a refresh is already running
+    // (the shares-changed event still refreshes immediately); the
+    // first tick after the window returns catches up within 2s.
+    const pollId = window.setInterval(() => {
+      if (!document.hidden && refreshInFlightRef.current === 0) {
+        void refreshShares();
+      }
+    }, 2000);
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void subscribeSharesChanged(() => {

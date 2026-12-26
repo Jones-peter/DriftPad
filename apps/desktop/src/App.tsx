@@ -23,6 +23,7 @@ import {
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
+  polledJsonEqual,
   requestConnectionAttention,
   respondToPairingRequest,
   revokePeer,
@@ -319,6 +320,11 @@ function MainApp() {
   const lastDeskEditRef = useRef(0);
   const persistTimerRef = useRef<number | undefined>(undefined);
   const hydratedRef = useRef(false);
+  // Transfer-progress coalescing: the backend emits per chunk, but
+  // the UI shows an integer percent, so non-terminal updates are
+  // applied at most ~5x/s per transfer (terminal states always).
+  const transferProgressAtRef = useRef(new Map<string, number>());
+  const transferFailedToastedRef = useRef(new Set<string>());
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -373,7 +379,25 @@ function MainApp() {
         stampChanged && deskRecentlyEdited ? prevStamp : loadedStamp,
     };
     configRef.current = mergedConfig;
-    return { ...loaded, config: mergedConfig };
+    const merged = { ...loaded, config: mergedConfig };
+    // Health uptime/input counters tick on every poll; they are only
+    // shown as a doctor line in Settings, so they must not force a
+    // whole-app re-render every 1.5s while idle. Everything else
+    // (incl. health.paired_peers/quic_listening) still refreshes.
+    const stripVolatileHealth = (snap: UiSnapshotData) => ({
+      ...snap,
+      health: {
+        ...snap.health,
+        uptime_secs: 0,
+        input_motion_datagrams: 0,
+        input_key_events: 0,
+        input_button_events: 0,
+        input_control_messages: 0,
+      },
+    });
+    return polledJsonEqual(stripVolatileHealth(prev), stripVolatileHealth(merged))
+      ? prev
+      : merged;
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
@@ -408,32 +432,89 @@ function MainApp() {
       }
     });
 
+    // One tick at a time: a slow invoke must not stack overlapping
+    // polls whose replies can land out of order and resurrect stale
+    // state. While the window is hidden only the pairing poll runs
+    // (an approval request still has to flash the taskbar within its
+    // 30s window); radar/snapshot/metrics are invisible then and
+    // refresh on the first tick after the window returns.
+    let pollInFlight = false;
     const pollId = window.setInterval(() => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      const jobs: Promise<unknown>[] = [
+        fetchPendingPairingRequest().then((req) => {
+          // undefined = transient invoke failure: keep showing the modal.
+          if (active && req !== undefined && !devPreviewFlag("pairingMock")) {
+            setPendingPairing((prev) => (polledJsonEqual(prev, req) ? prev : req));
+          }
+        }),
+      ];
       // Refresh the snapshot too, so inbound pairings/connections show up on
       // the home radar (trusted-peer names, own status) without a manual action.
-      if (!devMock) {
-        void fetchUiSnapshot().then((loaded) => {
-          if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
-        });
-        void fetchDiscoveredLanPeers().then((nearby) => {
-          if (active) setDiscoveredPeers(nearby);
-        });
-        void fetchLivePeerMetrics().then((metrics) => {
-          if (active) setLiveMetrics(metrics);
-        });
+      if (!devMock && !document.hidden) {
+        jobs.push(
+          fetchUiSnapshot().then((loaded) => {
+            if (active) setSnapshot((prev) => mergeSnapshot(prev, loaded));
+          }),
+          fetchDiscoveredLanPeers().then((nearby) => {
+            if (active) {
+              setDiscoveredPeers((prev) => (polledJsonEqual(prev, nearby) ? prev : nearby));
+            }
+          }),
+          fetchLivePeerMetrics().then((metrics) => {
+            if (!active) return;
+            // Diagnostic counters (motion coalescing, key capture,
+            // injection failures) change constantly during a session
+            // and are not displayed; only identity/connected/rtt and
+            // direction drive the UI, so they alone decide freshness.
+            const stripDiagnostics = (list: LivePeerMetric[]) =>
+              list.map((m) => ({
+                ...m,
+                motion_coalesced: 0,
+                enter_acked: true,
+                injection_failures: 0,
+                keys_captured_raw: 0,
+                keys_deduped: 0,
+                suppression_active: false,
+                cursor_clipped: false,
+                foreground_is_own_process: false,
+              }));
+            setLiveMetrics((prev) =>
+              polledJsonEqual(stripDiagnostics(prev), stripDiagnostics(metrics))
+                ? prev
+                : metrics,
+            );
+          }),
+        );
       }
-      void fetchPendingPairingRequest().then((req) => {
-        // undefined = transient invoke failure: keep showing the modal.
-        if (active && req !== undefined && !devPreviewFlag("pairingMock")) {
-          setPendingPairing(req);
-        }
+      void Promise.allSettled(jobs).finally(() => {
+        pollInFlight = false;
       });
     }, 1500);
 
     let unlistenTransfer: (() => void) | undefined;
     void subscribeTransferProgress((ev: TransferProgressEvent) => {
+      const terminal =
+        ev.status === "verified" || ev.status === "failed" || ev.status === "paused";
+      const appliedAt = Date.now();
+      if (!terminal && appliedAt - (transferProgressAtRef.current.get(ev.id) ?? 0) < 200) {
+        return;
+      }
+      transferProgressAtRef.current.set(ev.id, appliedAt);
+      if (transferProgressAtRef.current.size > 256) {
+        // Bound the bookkeeping on very long sessions.
+        for (const stale of [...transferProgressAtRef.current.keys()].slice(0, 128)) {
+          transferProgressAtRef.current.delete(stale);
+        }
+      }
       if (ev.status === "failed") {
-        pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+        if (!transferFailedToastedRef.current.has(ev.id)) {
+          transferFailedToastedRef.current.add(ev.id);
+          pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+        }
+      } else {
+        transferFailedToastedRef.current.delete(ev.id);
       }
       setTransfers((prev) => {
         const status: QueuedTransfer["status"] =
@@ -454,6 +535,17 @@ function MainApp() {
               : 0;
         const idx = prev.findIndex((tItem) => tItem.id === ev.id);
         const before = idx >= 0 ? prev[idx] : undefined;
+        if (
+          before &&
+          before.progress === pct &&
+          before.status === status &&
+          before.bytesDone === ev.bytes_done &&
+          before.name === ev.file_name &&
+          before.target === ev.target &&
+          before.sizeBytes === ev.total_bytes
+        ) {
+          return prev;
+        }
         const nowMs = Date.now();
         const updated: QueuedTransfer = {
           id: ev.id,
@@ -488,7 +580,10 @@ function MainApp() {
         return [updated, ...prev].slice(0, 50);
       });
     }).then((fn) => {
-      unlistenTransfer = fn;
+      // Unmounted (or StrictMode-remounted) before listen() resolved:
+      // remove the listener immediately instead of leaking it.
+      if (!active) fn();
+      else unlistenTransfer = fn;
     });
 
     return () => {
@@ -522,7 +617,7 @@ function MainApp() {
     setPairingNowS(Math.floor(Date.now() / 1000));
     const id = window.setInterval(
       () => setPairingNowS(Math.floor(Date.now() / 1000)),
-      500,
+      1000,
     );
     return () => window.clearInterval(id);
   }, [pendingPairing]);
@@ -646,17 +741,31 @@ function MainApp() {
     persistConfigSoon(nextConfig);
   };
 
+  const session = useMemo(
+    () =>
+      deriveSessionRole({
+        configRole: snapshot.config.role,
+        peers: snapshot.peers,
+        metrics: liveMetrics,
+        discovered: discoveredPeers,
+      }),
+    [snapshot.config.role, snapshot.peers, liveMetrics, discoveredPeers],
+  );
+  const deviceCount = useMemo(
+    () =>
+      buildRadarPeers({
+        discovered: discoveredPeers,
+        trusted: snapshot.peers,
+        metrics: liveMetrics,
+      }).length,
+    [discoveredPeers, snapshot.peers, liveMetrics],
+  );
+
   if (isLoading) {
     return <SplashScreen />;
   }
 
   const liveConnectedCount = liveMetrics.filter((m) => m.connected).length;
-  const session = deriveSessionRole({
-    configRole: snapshot.config.role,
-    peers: snapshot.peers,
-    metrics: liveMetrics,
-    discovered: discoveredPeers,
-  });
   const peerNames = (peers: typeof session.controlling) =>
     peers
       .map((peer) => (peer.connected ? peer.name : `${peer.name} (reconnecting)`))
@@ -673,11 +782,6 @@ function MainApp() {
     ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
     : 0;
 
-  const deviceCount = buildRadarPeers({
-    discovered: discoveredPeers,
-    trusted: snapshot.peers,
-    metrics: liveMetrics,
-  }).length;
 
   return (
     <div className="dp-shell">

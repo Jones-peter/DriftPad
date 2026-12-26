@@ -700,13 +700,16 @@ impl ServerHub {
         );
     }
 
-    /// Peer id hex of any currently connected session (either
-    /// direction), if any. Used for the busy/discovery-advertisement
-    /// state: any live session means this machine cannot accept a
-    /// controller right now.
+    /// Whether any session is connected (either direction),
+    /// without cloning peer ids (the 1 s discovery sync asks this
+    /// every tick for the busy/discovery-advertisement state).
     #[must_use]
-    pub(crate) fn active_session_peer(&self) -> Option<String> {
-        self.connected_peer_ids().into_iter().next()
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.peers.read().is_ok_and(|guard| !guard.is_empty())
+            || self
+                .inbound_clients
+                .read()
+                .is_ok_and(|guard| !guard.is_empty())
     }
 
     /// Peer ids of every connected session: outbound clients this
@@ -1173,7 +1176,14 @@ impl ServerHub {
                     {
                         hub.broadcast_clipboard(&payload, None);
                     }
-                    std::thread::sleep(CLIPBOARD_POLL_INTERVAL);
+                    // This thread lives for the process lifetime
+                    // after the first attach; wake half as often
+                    // while no peer is connected (nothing to sync).
+                    std::thread::sleep(if has_connected_peer {
+                        CLIPBOARD_POLL_INTERVAL
+                    } else {
+                        CLIPBOARD_POLL_INTERVAL * 2
+                    });
                 }
             });
         if spawned.is_err() {
@@ -1222,7 +1232,8 @@ impl ServerHub {
             }
             let mut local_monitors = local_monitors_or_fallback();
             let mut local_primary = local_monitors[0];
-            let mut monitor_refresh_ticks: u32 = 0;
+            let mut last_monitor_refresh_ms: u64 = monotonic_ms();
+            let mut high_res_timers = false;
 
             // Single source of truth for local/remote routing: key
             // forwarding, motion forwarding, and OS suppression all
@@ -1290,6 +1301,18 @@ impl ServerHub {
                     );
                 }
                 had_connected_peer = has_connected_peer;
+                // 1 ms OS timer resolution (Windows power cost)
+                // only while a session is live or control is
+                // remote — capture itself is warmed at app start
+                // and must not hold it idle. The motion-coalescer
+                // flush sleep runs on the peer supervisor while
+                // connected, so connected-but-local still counts.
+                let want_high_res_timers =
+                    has_connected_peer || gate.is_remote() || pending_enter.is_some();
+                if want_high_res_timers != high_res_timers {
+                    high_res_timers = want_high_res_timers;
+                    capture.set_high_resolution_timers(high_res_timers);
+                }
 
                 // Fail-safe #1: Explicit panic/force-local trigger.
                 // Targeted requests (one client ended) only return
@@ -1425,19 +1448,26 @@ impl ServerHub {
 
                 // Event-driven wake: input_notify fires within microseconds of every hardware
                 // mouse move or key press (eliminating Windows 15.6 ms timer-polling jitter).
+                // The periodic tick is only a fallback (settings /
+                // monitor refresh, silence + EnterAck watchdogs):
+                // 25 ms while a session is live, but capture is
+                // warmed at app start, so idle with no peer it
+                // drops to 250 ms instead of waking 40x/s forever.
+                // Input and edge hits still wake it immediately.
+                let tick_ms = if want_high_res_timers { 25 } else { 250 };
                 let mut process_inputs = false;
                 tokio::select! {
                     () = input_notify.notified() => {
                         process_inputs = true;
                     }
-                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                    () = tokio::time::sleep(Duration::from_millis(tick_ms)) => {
                         let s = state.effective_settings();
                         corner_dead_zone_px = s.corner_dead_zone_dip.clamp(0, 48);
                         invert_scroll = s.natural_scroll;
                         pointer_gain.set_percent(s.pointer_gain_percent);
-                        monitor_refresh_ticks = monitor_refresh_ticks.wrapping_add(1);
-                        if monitor_refresh_ticks.is_multiple_of(80) {
+                        if monotonic_ms().saturating_sub(last_monitor_refresh_ms) >= 2_000 {
                             // Refresh attached local displays every ~2s for external monitor hot-plug.
+                            last_monitor_refresh_ms = monotonic_ms();
                             local_monitors = local_monitors_or_fallback();
                             local_primary = local_monitors[0];
                             state.sync_local_monitors();
@@ -1855,8 +1885,10 @@ impl ServerHub {
                     if !gate.is_remote()
                         && let Some((mon_id, cx, cy)) = native_cursor_position()
                     {
-                        if let Ok(mut cs) = hub.last_cursor_state.write() {
-                            cs.insert("local".to_owned(), (mon_id, cx, cy));
+                        if prev_local_cx != Some(cx) || prev_local_cy != Some(cy) {
+                            if let Ok(mut cs) = hub.last_cursor_state.write() {
+                                cs.insert("local".to_owned(), (mon_id, cx, cy));
+                            }
                         }
                         let cur_mon = local_monitors
                             .iter()
@@ -3477,8 +3509,16 @@ pub(crate) async fn run_client_session(
     // Flooding the control stream with hits also queued stale hits
     // that could bounce a later entry.
     let mut last_edge_hit: Option<(ScreenEdge, u64, u64)> = None; // (edge, entry_seq, at_ms)
+    let mut high_res_timers = false;
 
     loop {
+        // 1 ms OS timer resolution only while actually being
+        // controlled (smoothing tick); a connected-but-local
+        // session must not pay its idle power cost.
+        if active_remote != high_res_timers {
+            high_res_timers = active_remote;
+            injector.set_high_resolution_timers(high_res_timers);
+        }
         tokio::select! {
             stop = stop_rx.recv() => {
                 // Intentional local disconnect (or app shutdown):

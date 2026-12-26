@@ -6,6 +6,7 @@ import {
   joinRelPath,
   normalizeBrowseResult,
   normalizeSharedPreview,
+  polledJsonEqual,
   parseUpdateChannel,
   resolveFileAccessByDefault,
   sharedPreviewKind,
@@ -187,5 +188,24 @@ describe("estimateSpeedBps", () => {
     expect(
       estimateSpeedBps({ bytesDone: 0, atMs: 1000, speedBps: 900 }, 100, 1010),
     ).toBe(900);
+  });
+});
+
+describe("polledJsonEqual", () => {
+  it("treats structurally identical poll replies as unchanged", () => {
+    expect(polledJsonEqual(null, null)).toBe(true);
+    expect(polledJsonEqual([], [])).toBe(true);
+    expect(
+      polledJsonEqual(
+        { peers: [{ peer_id_hex: "ab", connected: true }], quic_listening: true },
+        { peers: [{ peer_id_hex: "ab", connected: true }], quic_listening: true },
+      ),
+    ).toBe(true);
+  });
+
+  it("detects any displayed-field change", () => {
+    expect(polledJsonEqual([{ rtt_ms: 3 }], [{ rtt_ms: 4 }])).toBe(false);
+    expect(polledJsonEqual(null, { id: 1 })).toBe(false);
+    expect(polledJsonEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
   });
 });

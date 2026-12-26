@@ -315,6 +315,24 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/**
+ * Structural equality for polled backend state. Every Tauri invoke
+ * returns fresh objects, so storing a poll result unconditionally
+ * re-renders the whole app on every tick even when nothing changed
+ * (idle included). Callers keep the previous state reference when
+ * this returns true, letting React bail out. Key order is stable
+ * for serde replies and for objects this module constructs; a
+ * false negative only costs the re-render we already had.
+ */
+export function polledJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
   if (!isTauriRuntime()) {
     return createFallbackSnapshot();

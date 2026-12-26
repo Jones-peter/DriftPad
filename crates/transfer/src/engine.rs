@@ -13,7 +13,19 @@ use crate::protocol::{
     TransferAccept, TransferError, TransferOffer, TransferReceipt, read_json_frame,
     write_chunk_marker, write_data_chunk, write_json_frame,
 };
-use crate::sanitize::{sanitize_file_name, sanitize_relative_path};
+use crate::sanitize::{MAX_RELATIVE_PATH_DEPTH, sanitize_file_name, sanitize_relative_path};
+
+/// Maximum files one planned folder transfer may contain. Planning
+/// hashes every file and retains one offer per file, so an uncapped
+/// walk of a huge tree (a shared folder that grew, a home directory
+/// queued by mistake) is unbounded memory/time before any caller
+/// cap check runs. Generous vs. the share cap (`MAX_SHARE_FILES`,
+/// 10k) so direct folder sends keep working.
+pub const MAX_PLANNED_FILES: usize = 100_000;
+/// Maximum directory entries scanned while planning, so a tree of
+/// millions of empty dirs/symlinks cannot stall the planner even
+/// though it contains few files.
+pub const MAX_PLANNED_SCAN_ENTRIES: usize = 200_000;
 
 /// Policy governing incoming file transfers (direction, size cap, and blocked extensions).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,11 +210,21 @@ pub async fn plan_outgoing_path(
             .and_then(sanitize_file_name)
             .ok_or(TransferError::UnsafePath)?
             .to_owned();
-        let mut stack = vec![(source.to_path_buf(), root_name)];
-        while let Some((dir_path, rel_prefix)) = stack.pop() {
+        // Depth is the relative-path segment count: deeper entries
+        // would be rejected by the receiver's sanitizer anyway, and
+        // not descending bounds the stack on pathological trees.
+        let mut stack = vec![(source.to_path_buf(), root_name, 1usize)];
+        let mut scanned = 0usize;
+        while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
             let mut entries = fs::read_dir(&dir_path).await?;
             let mut child_paths = Vec::new();
             while let Some(entry) = entries.next_entry().await? {
+                scanned = scanned.saturating_add(1);
+                if scanned > MAX_PLANNED_SCAN_ENTRIES {
+                    return Err(TransferError::Rejected(format!(
+                        "folder has more than {MAX_PLANNED_SCAN_ENTRIES} entries"
+                    )));
+                }
                 child_paths.push(entry.path());
             }
             child_paths.sort();
@@ -221,8 +243,15 @@ pub async fn plan_outgoing_path(
                 };
                 let rel = format!("{rel_prefix}/{seg}");
                 if child_meta.is_dir() {
-                    stack.push((child, rel));
+                    if depth + 1 < MAX_RELATIVE_PATH_DEPTH {
+                        stack.push((child, rel, depth + 1));
+                    }
                 } else if child_meta.is_file() {
+                    if out.len() >= MAX_PLANNED_FILES {
+                        return Err(TransferError::Rejected(format!(
+                            "folder has more than {MAX_PLANNED_FILES} files"
+                        )));
+                    }
                     let (total_bytes, hash) = compute_file_blake3_streaming(&child, None).await?;
                     out.push((child, build_offer(rel, total_bytes, hash)));
                 }
