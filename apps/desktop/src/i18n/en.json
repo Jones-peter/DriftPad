@@ -1,7 +1,7 @@
 {
   "app.title": "DriftPad",
   "loading.title": "DriftPad",
-  "loading.status": "Starting local QUIC listener and detecting displays...",
+  "loading.status": "Drift across screens.",
   "nav.home": "Discover",
   "nav.arrange": "Desk",
   "nav.transfers": "Transfers",
@@ -102,7 +102,7 @@
   "desk.positionOf": "Position",
   "desk.noPeer": "Connect a computer and it will appear here to arrange.",
   "desk.thisComputer": "This computer",
-  "app.tagline": "One mouse & keyboard",
+  "app.tagline": "Drift across screens.",
   "nav.network": "Network",
   "nav.localNetwork": "Local Network",
   "nav.connected": "Connected",

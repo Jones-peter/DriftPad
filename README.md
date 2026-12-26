@@ -1,88 +1,117 @@
-<p align="center"><img src="site/public/logo.svg" alt="DriftPad logo" width="96" height="96" /></p>
+<p align="center">
+  <img src="site/public/logo.svg" alt="DriftPad logo" width="96" height="96" />
+</p>
 
-# Driftpad
+<h1 align="center">DriftPad</h1>
 
-> **Your computers, one desk.**
+<p align="center"><strong>Drift across screens.</strong></p>
 
-Driftpad is an open-source app for sharing one mouse and keyboard across computers on your local network over encrypted QUIC (TLS 1.3, pinned peer keys), with clipboard sync, resumable BLAKE3-verified file transfer, and offline company policy controls.
+<p align="center">
+  One mouse and keyboard for two computers — clipboard and files follow.<br />
+  Local network only, encrypted, no account, no cloud.
+</p>
 
-**Platform status, honestly:** Windows is the reference platform. Linux X11 has a backend; Linux Wayland capture/injection is a stub that reports the portal permissions it would need (it does not work yet). macOS code exists but is untested on hardware and has no installer — build from source. Native cross-edge file drag is not implemented on any platform (use send-files / Drop Shelf). Builds are unsigned. See `ARCHITECTURE.md` for what actually runs where.
+<p align="center">
+  <a href="https://github.com/Jones-peter/DriftPad/releases/latest"><img src="https://img.shields.io/github/v/release/Jones-peter/DriftPad?label=release" alt="Latest GitHub release" /></a>
+  <a href="https://github.com/Jones-peter/DriftPad/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Jones-peter/DriftPad/ci.yml?branch=main&amp;label=CI" alt="CI workflow status" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-informational" alt="Platform: Windows and Linux" />
+</p>
 
-- **Website & Docs**: https://jones-peter.github.io/DriftPad/
-- **Installers (Continuous Builds)**: https://github.com/Jones-peter/DriftPad/releases/tag/continuous
+<p align="center">
+  <a href="https://jones-peter.github.io/DriftPad/">Website &amp; docs</a> ·
+  <a href="https://github.com/Jones-peter/DriftPad/releases/latest">Latest release</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a>
+</p>
 
-## Screenshots
+<p align="center">
+  <img src="docs/assets/screenshots/discover.svg" alt="DriftPad Discover screen while controlling Home PC, with other online systems on the radar" width="960" />
+</p>
 
-| Discover — nearby systems | Get connected — waiting for approval |
-| --- | --- |
-| ![Discover screen: nearby systems on the radar, with Connect to systems and Get connected modes](docs/assets/screenshots/discover.svg) | ![Get connected screen showing this computer's 9-digit connection number and waiting for a request to approve](docs/assets/screenshots/get-connected.svg) |
-| **Desk** — arrange screens to match your physical desk | **Settings** — switching, clipboard, network and security |
-| ![Desk screen for arranging screens so the cursor crosses at the shared edge](docs/assets/screenshots/desk.svg) | ![Settings screen with LAN address, connection number, pointer speed and corner dead-zone](docs/assets/screenshots/settings.svg) |
+## Install
 
-![Transfers screen: files shared to the network shelf for the connected computer to download](docs/assets/screenshots/transfers.svg)
-
-*Transfers: share a file or folder to the network shelf; the connected computer downloads what it needs. Every connection is approved on the Get connected computer — screenshots show sample device names, and the UI may change between builds.*
-
-## Run Locally / Build Local Windows `.exe`
-
-### Prerequisites
-- Rust (Edition 2024, MSRV 1.88+) with `rustfmt` and `clippy`
-- Node.js 24+ and `pnpm` 12+
-- On Windows: Visual Studio 2022 Build Tools (Desktop development with C++)
-
-### Run the Desktop App Locally (Live Dev Mode)
-
-```powershell
-pnpm install
-pnpm --filter @driftpad/desktop tauri dev
-```
-
-### Build a Standalone Local Windows `.exe` for Immediate Testing
+**Windows** — in PowerShell:
 
 ```powershell
-# 1. Build the desktop frontend bundle
-pnpm --filter @driftpad/desktop build
-
-# 2. Build the release desktop executable
-cargo build --release -p driftpad-desktop
-
-# 3. Launch immediately
-.\target\release\driftpad-desktop.exe
+irm https://jones-peter.github.io/DriftPad/install.ps1 | iex
 ```
 
-To build full `.msi` and `.exe` NSIS installers locally:
-
-```powershell
-pnpm --filter @driftpad/desktop tauri build --bundles msi,nsis
-```
-
-## Workspace Layout
-
-| Path | Description |
-| --- | --- |
-| `crates/protocol` | Wire message types, versioning, clipboard payloads, and USB HID keycodes |
-| `crates/core` | Shared types only: roles, switch state, held-input tracking, DPI conversion, input counters |
-| `crates/net` | mDNS LAN discovery, SPAKE2 pairing, BLAKE3 key pinning, and QUIC TLS 1.3 transport |
-| `crates/platform` | OS capture/injection/clipboard/policy/monitor backends (Windows real; Wayland stub; macOS untested) |
-| `crates/transfer` | Resumable file/folder transfer engine, path sanitization, BLAKE3 verification, and RTT pacing |
-| `crates/daemon` | Config, managed policy, audit log, structured logging, health status, local IPC (`driftpadd` — not the input engine; see ARCHITECTURE.md) |
-| `crates/cli` | Command-line tool (`driftpad status|doctor [--json]|peers|revoke|policy|audit-export|...`) |
-| `apps/desktop` | Tauri v2 + React + TypeScript app — currently also hosts the real input engine (`session_bridge.rs`) |
-| `site` | Astro + Starlight landing page and documentation |
-
-## Verification Commands
+**Linux:**
 
 ```bash
-pnpm lint
-pnpm typecheck
-pnpm test
-pnpm build
-
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check licenses advisories bans sources
+curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh
 ```
+
+Prefer an installer file? Grab the Windows `.msi` / `.exe` or the Linux
+`.deb` / `.AppImage` from the
+[releases page](https://github.com/Jones-peter/DriftPad/releases/latest).
+Install on **both** computers, on the same local network, and keep both
+sides on the same version. Downloads are verified against the release's
+`SHA256SUMS.txt`; builds are **unsigned**, so Windows SmartScreen will warn
+on first install.
+
+## How it works
+
+1. **Install on both computers** and put them on the same local network.
+   Nearby systems appear on the radar automatically.
+2. **Connect with consent.** One side chooses **Connect to systems**, the
+   other chooses **Get connected** and approves the request — every time.
+   Sessions are one-to-one.
+3. **Drift.** Move the cursor across the screen edge and your mouse and
+   keyboard are on the other computer. Clipboard and files follow; a hotkey
+   (or Disconnect) brings control back.
+
+## Features
+
+| | |
+| --- | --- |
+| **Mouse & keyboard** | Edge crossing between computers, multi-monitor desk arrangement that syncs live on both sides |
+| **Clipboard** | Copy on one computer, paste on the other |
+| **Files & folders** | Share into the network or send directly; resumable transfers with BLAKE3 verification |
+| **Consent pairing** | The controlled computer approves every connection; pairing is pinned to device keys |
+| **Local & encrypted** | LAN discovery, QUIC with TLS 1.3, no account and no cloud relay |
+| **Diagnostics** | `driftpad doctor` checks session, permissions, config, trust, ports and firewall |
+
+## Platform status
+
+Honestly:
+
+| Platform | Status |
+| --- | --- |
+| Windows 10/11 (x64) | Reference platform — `.msi` and `.exe` (NSIS) installers |
+| Linux | X11 backend, `.deb` and `.AppImage`. **Wayland capture/injection does not work yet** |
+| macOS | Code exists but is **untested on hardware** and has no installer — build from source to try it |
+
+All current builds are unsigned.
+
+## Build from source
+
+Prerequisites: Rust 1.88+ (Edition 2024), Node.js 24+, pnpm 12+, and on
+Windows the Visual Studio 2022 Build Tools (Desktop development with C++).
+
+```bash
+pnpm install
+pnpm --filter @driftpad/desktop tauri dev    # run the desktop app (dev mode)
+pnpm --filter @driftpad/desktop tauri build  # build installers for this OS
+```
+
+## Workspace layout
+
+| Path | What it is |
+| --- | --- |
+| `crates/protocol` | Wire message types, versioning, clipboard payloads, USB HID keycodes |
+| `crates/core` | Shared types: roles, switch state, held-input tracking, DPI conversion |
+| `crates/net` | LAN discovery, pairing, key pinning, QUIC TLS 1.3 transport |
+| `crates/platform` | OS capture / injection / clipboard backends (Windows real; Wayland stub; macOS untested) |
+| `crates/transfer` | Resumable file/folder transfer engine with BLAKE3 verification |
+| `crates/daemon` | Config, managed policy, audit log, logging, health, local IPC |
+| `crates/cli` | `driftpad` command-line tool (`status`, `doctor`, `peers`, …) |
+| `apps/desktop` | Tauri v2 + React + TypeScript app; also hosts the live input engine |
+| `site` | Astro + Starlight landing page and documentation |
+| `docs` | Maintainer and releasing guides, screenshot assets |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces actually fit
+together.
 
 ## Diagnostics
 
@@ -92,13 +121,23 @@ driftpad doctor --json   # same, machine-readable; non-zero exit on failures
 driftpad status          # daemon health: uptime, peers, listener, input counters
 ```
 
-Logs: `<data-dir>/logs/driftpad.log`, structured (`unix_ms LEVEL target message`),
-size-rotated (5 MiB × 4 backups), level via `DRIFTPAD_LOG=error|warn|info|debug|trace`.
+Logs live at `<data-dir>/logs/driftpad.log` (structured, size-rotated);
+set the level with `DRIFTPAD_LOG=error|warn|info|debug|trace`.
+
+## Contributing
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
+for setup and the checks CI runs. One ground rule: no feature claim without
+code and a test behind it, and platform support is always stated honestly.
+
+Found a security problem? Please don't open a public issue — follow
+[SECURITY.md](SECURITY.md).
 
 ## License
 
-Dual-licensed under either of:
-- [MIT License](LICENSE-MIT)
-- [Apache License, Version 2.0](LICENSE-APACHE)
+Dual-licensed under either of [MIT](LICENSE-MIT) or
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
 
-at your option.
+---
+
+<p align="center">Developed by <a href="https://jonespeter.in">Jones Peter</a></p>

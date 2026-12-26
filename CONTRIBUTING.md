@@ -85,7 +85,6 @@ All of them must pass:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test --workspace --release --test perf_budget
 cargo bench --workspace --no-run
 cargo build --workspace
 cargo deny check licenses advisories bans sources

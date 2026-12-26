@@ -829,7 +829,7 @@ export function SettingsPage({
             <GroupedRow
               icon={<Mascot pose="connected" size={MASCOT_SIZE.inline} />}
               title="DriftPad"
-              description={`One keyboard and mouse across your systems · protocol v${snapshot.protocol_version}`}
+              description={`Drift across screens. · protocol v${snapshot.protocol_version}`}
               trailing={<span className="dp-mono">v{snapshot.version}</span>}
             />
             <GroupedRow
