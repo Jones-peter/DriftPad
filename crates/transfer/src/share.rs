@@ -2922,7 +2922,10 @@ mod tests {
         assert_eq!(received, served.size_bytes);
         let zip_file = std::fs::File::open(dest.join("src.zip")).unwrap();
         let mut archive = zip::ZipArchive::new(zip_file).unwrap();
-        let mut names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.expect("zip name").into_owned())
+            .collect();
         names.sort();
         assert_eq!(
             names,
@@ -2943,8 +2946,16 @@ mod tests {
         assert_eq!(served.name, "project.zip");
         let zip_file = std::fs::File::open(dest.join("project.zip")).unwrap();
         let archive = zip::ZipArchive::new(zip_file).unwrap();
-        assert!(archive.file_names().any(|n| n == "project/empty/"));
-        assert!(archive.file_names().any(|n| n == "project/README.md"));
+        assert!(
+            archive
+                .file_names()
+                .any(|n| matches!(n.as_deref(), Ok("project/empty/")))
+        );
+        assert!(
+            archive
+                .file_names()
+                .any(|n| matches!(n.as_deref(), Ok("project/README.md")))
+        );
 
         // Traversal sub-path is rejected with a reason, not served.
         let err = serve_and_receive(path, info, Some("../secret.txt"), &dest)
