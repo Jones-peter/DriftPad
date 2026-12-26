@@ -51,7 +51,7 @@ gh attestation verify .\Driftpad_*_x64-setup.exe --repo Jones-peter/DriftPad
 
 ## Next steps
 
-![Discover screen while controlling another computer, with other online systems shown as busy](../../../assets/screenshots/discover-connected.png)
+![Discover screen while controlling another computer, with other online systems shown as busy](../../../assets/screenshots/discover-connected.svg)
 
 *What a connected session looks like: one computer is being controlled, and other online systems show as busy — sessions are one-to-one.*
 

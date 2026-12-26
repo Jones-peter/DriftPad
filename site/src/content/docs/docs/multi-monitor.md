@@ -15,7 +15,7 @@ A DriftPad session is **two computers** — one in Connect to systems mode, one 
 
 Open the **Desk** tab and snap the other computer against the edge it physically sits on (left, right, top or bottom), including outer edges of an extended multi-monitor setup. **Identify** flashes numbered markers on each screen so you can tell them apart. If you plug or unplug a monitor, reopen the Desk tab to refresh the layout and re-snap if needed.
 
-![Desk screen before a computer is connected, showing this computer ready to arrange](../../../assets/screenshots/desk.png)
+![Desk screen before a computer is connected, showing this computer ready to arrange](../../../assets/screenshots/desk.svg)
 
 *The Desk tab before connecting. Once connected, the other computer appears here to snap against the edge it physically sits on, and the layout syncs live with it.*
 
@@ -23,6 +23,6 @@ Open the **Desk** tab and snap the other computer against the edge it physically
 
 Screens with different resolutions and scaling factors (for example a 1920×1080 laptop at 125% next to a 3840×2160 display at 200%) are arranged in logical pixels, and pointer motion is scaled so the cursor travels a consistent physical distance and crossing heights stay aligned. Remote pointer speed and corner dead-zones (so you do not slip across while aiming for a close button) are adjustable in Settings.
 
-![Settings screen with remote pointer speed, corner dead-zone and return-control hotkey](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/settings.png)
+![Settings screen with remote pointer speed, corner dead-zone and return-control hotkey](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/settings.svg)
 
 *Settings: remote pointer speed, corner dead-zones and the return-control hotkey (`Ctrl+Alt+Shift+Esc`) live under Switching & Pointer.*

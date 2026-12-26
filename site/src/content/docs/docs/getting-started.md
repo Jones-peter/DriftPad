@@ -18,7 +18,7 @@ A computer already in a session is **busy** and will not accept another connecti
 
 ## Connect two computers
 
-![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](../../../assets/screenshots/discover.png)
+![Discover screen: Connect to systems and Get connected modes, with nearby systems on the radar](../../../assets/screenshots/discover.svg)
 
 *Discover: pick a mode — **Connect to systems** to control the other computer, or **Get connected** to let it control this one. Nearby systems appear on the radar and in the device list.*
 
@@ -35,7 +35,7 @@ Then push the cursor through the shared edge — keyboard and clipboard follow. 
 - **Clipboard**: copy text or an image on one computer, paste on the other. Direction (bidirectional, send only, receive only, off) is set in Settings.
 - **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. The other connected computer sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
 
-![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.png)
+![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
 
 *Transfers: the network shelf. Shared items show name and size only; the connected computer downloads what it needs.*
 
