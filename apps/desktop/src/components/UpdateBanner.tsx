@@ -8,6 +8,7 @@ import {
   type UpdateCheckResult,
 } from "../daemonClient";
 import { ActionButton } from "./ui/ActionButton";
+import { Mascot, MASCOT_SIZE } from "./ui/Mascot";
 import { NoticeBanner } from "./ui/NoticeBanner";
 
 interface UpdateBannerProps {
@@ -53,10 +54,12 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
 
   return (
     <NoticeBanner tone="info">
-      <span>
-        {label} is available (you have v{result.currentVersion}).
-        {message ? ` ${message}` : ""}
-      </span>{" "}
+      <span className="dp-notice-with-mascot">
+        <Mascot pose="success" size={MASCOT_SIZE.inline} />
+        <span>
+          {label} is available (you have v{result.currentVersion}).
+          {message ? ` ${message}` : ""}
+        </span>
       {result.installerUrl ? (
         <ActionButton
           size="sm"
@@ -92,9 +95,10 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
           View release
         </ActionButton>
       )}{" "}
-      <ActionButton size="sm" onClick={() => setDismissed(true)}>
-        Later
-      </ActionButton>
+        <ActionButton size="sm" onClick={() => setDismissed(true)}>
+          Later
+        </ActionButton>
+      </span>
     </NoticeBanner>
   );
 }

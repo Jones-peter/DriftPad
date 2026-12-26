@@ -8,7 +8,7 @@ import {
 } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import { DeviceIllustration } from "../components/ui/Illustrations";
-import { Mascot } from "../components/ui/Mascot";
+import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import {
   computeDipDimensions,
   findSharedSeams,
@@ -234,7 +234,7 @@ export function DeskPage({
 
         {peerMonitors.length === 0 && (
           <div className="dp-desk-empty" role="status">
-            <Mascot pose="empty" size={76} />
+            <Mascot pose="empty" size={MASCOT_SIZE.empty} />
             <div>
               <h3 className="dp-desk-empty-title">{t("desk.emptyTitle")}</h3>
               <p className="dp-desk-empty-body">{t("desk.emptyBody")}</p>

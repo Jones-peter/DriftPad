@@ -20,6 +20,7 @@ import {
   SlidersIcon,
 } from "../components/ui/Icons";
 import { DriftpadLogo } from "../components/DriftpadLogo";
+import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -694,7 +695,10 @@ export function SettingsPage({
 
         {groupedCategories.length === 0 ? (
           <GroupedSection>
-            <div className="dp-empty-state">{t("settings.emptySearch")}</div>
+            <div className="dp-empty-state">
+              <Mascot pose="empty" size={MASCOT_SIZE.empty} />
+              <p>{t("settings.emptySearch")}</p>
+            </div>
           </GroupedSection>
         ) : (
           groupedCategories.map(({ category, items }) => {
@@ -736,7 +740,12 @@ export function SettingsPage({
 
         {updateError && (
           <div style={{ marginTop: "0.75rem" }}>
-            <NoticeBanner tone="warn">{updateError}</NoticeBanner>
+            <NoticeBanner tone="warn">
+              <span className="dp-notice-with-mascot">
+                <Mascot pose="error" size={MASCOT_SIZE.inline} />
+                <span>{updateError}</span>
+              </span>
+            </NoticeBanner>
           </div>
         )}
 
@@ -744,9 +753,13 @@ export function SettingsPage({
           <GroupedSection title="Software update">
             <GroupedRow
               icon={
-                <GroupedIconBadge tone={updateResult.hasUpdate ? "blue" : "green"}>
-                  <ActivityIcon size={15} />
-                </GroupedIconBadge>
+                updateResult.hasUpdate ? (
+                  <GroupedIconBadge tone="blue">
+                    <ActivityIcon size={15} />
+                  </GroupedIconBadge>
+                ) : (
+                  <Mascot pose="success" size={MASCOT_SIZE.inline} />
+                )
               }
               title={
                 updateResult.hasUpdate
@@ -814,7 +827,7 @@ export function SettingsPage({
             selectedCategory === "diagnostics") && (
           <GroupedSection title={t("settings.about")}>
             <GroupedRow
-              icon={<DriftpadLogo size={28} />}
+              icon={<Mascot pose="connected" size={MASCOT_SIZE.inline} />}
               title="DriftPad"
               description={`One keyboard and mouse across your systems · protocol v${snapshot.protocol_version}`}
               trailing={<span className="dp-mono">v{snapshot.version}</span>}

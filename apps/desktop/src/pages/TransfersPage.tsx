@@ -6,7 +6,7 @@ import {
   FolderIcon,
   TransferIcon,
 } from "../components/ui/Icons";
-import { Mascot } from "../components/ui/Mascot";
+import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import type { ToastKind } from "../components/ui/ToastStack";
 import {
@@ -536,7 +536,10 @@ export function TransfersPage({
 
         {shareState && shareState.groups.length === 0 && (
           <div className="dp-net-nosystems">
-            <span>{t("transfers.noSystems")}</span>
+            <span className="dp-notice-with-mascot">
+              <Mascot pose="searching" size={MASCOT_SIZE.inline} />
+              <span>{t("transfers.noSystems")}</span>
+            </span>
             <ActionButton variant="primary" size="sm" onClick={onGoHome}>
               Go to Discover
             </ActionButton>
@@ -637,7 +640,7 @@ export function TransfersPage({
               gap: "0.35rem",
             }}
           >
-            <Mascot pose="transfer" size={64} />
+            <Mascot pose="transfer" size={MASCOT_SIZE.empty} />
             <p style={{ margin: 0 }}>{t("transfers.empty")}</p>
           </div>
         ) : (

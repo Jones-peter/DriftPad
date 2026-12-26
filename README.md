@@ -11,6 +11,18 @@ Driftpad is an open-source app for sharing one mouse and keyboard across compute
 - **Website & Docs**: https://jones-peter.github.io/DriftPad/
 - **Installers (Continuous Builds)**: https://github.com/Jones-peter/DriftPad/releases/tag/continuous
 
+## Screenshots
+
+| Discover — nearby systems | Get connected — waiting for approval |
+| --- | --- |
+| ![Discover screen: nearby systems on the radar, with Connect to systems and Get connected modes](docs/assets/screenshots/discover.png) | ![Get connected screen showing this computer's 9-digit connection number and waiting for a request to approve](docs/assets/screenshots/get-connected.png) |
+| **Desk** — arrange screens to match your physical desk | **Settings** — switching, clipboard, network and security |
+| ![Desk screen for arranging screens so the cursor crosses at the shared edge](docs/assets/screenshots/desk.png) | ![Settings screen with LAN address, connection number, pointer speed and corner dead-zone](docs/assets/screenshots/settings.png) |
+
+![Transfers screen: files shared to the network shelf for the connected computer to download](docs/assets/screenshots/transfers.png)
+
+*Transfers: share a file or folder to the network shelf; the connected computer downloads what it needs. Every connection is approved on the Get connected computer — screenshots show sample device names, and the UI may change between builds.*
+
 ## Run Locally / Build Local Windows `.exe`
 
 ### Prerequisites

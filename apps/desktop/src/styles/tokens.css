@@ -3227,3 +3227,20 @@ button.dp-radar-tile:focus-visible {
   font-size: 0.76rem;
   letter-spacing: 0.01em;
 }
+
+/* ---------- mascot placements (compact, one per state) ---------- */
+/* Inline mascot + text/buttons in banners and strip rows. */
+.dp-notice-with-mascot {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+/* Settings search empty state: mascot over the message. */
+.dp-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+}
+.dp-empty-state p { margin: 0; }

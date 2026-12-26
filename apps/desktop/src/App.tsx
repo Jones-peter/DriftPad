@@ -5,7 +5,7 @@ import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
 import { ActionButton } from "./components/ui/ActionButton";
-import { Mascot } from "./components/ui/Mascot";
+import { Mascot, MASCOT_SIZE } from "./components/ui/Mascot";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import { UpdateBanner } from "./components/UpdateBanner";
 import {
@@ -673,7 +673,7 @@ function MainApp() {
             aria-modal="true"
             aria-label="Connection request"
           >
-            <Mascot pose="approval" size={72} />
+            <Mascot pose="approval" size={MASCOT_SIZE.modal} />
             <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
             <p className="dp-modal-sub">
               {isSessionRequest(pendingPairing)

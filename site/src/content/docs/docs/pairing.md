@@ -18,6 +18,10 @@ Every connection requires explicit approval on the Get connected computer — **
 
 The prompt shows who is asking. For a **new** computer it also shows a confirmation code that must match on both screens; for a computer that has connected before, the prompt says so and there is no code to compare — approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
 
+![Get connected screen showing the 9-digit connection number and waiting for connection requests](../../../assets/screenshots/get-connected.png)
+
+*Get connected: this computer waits here, and every request pops up for approval before anything connects.*
+
 ## The 9-digit connection number
 
 Each computer generates a local Ed25519 identity and derives a 9-digit connection number from it. The number is advertised on the local network for discovery and is an **identifier only — never a password**. Knowing it lets someone *ask*; only approval on the Get connected side lets them in. Connect only on networks you trust, and approve only requests you expect.
