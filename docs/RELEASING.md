@@ -9,7 +9,7 @@ and self-updates.
 |---|---|
 | Version source of truth | Root [`VERSION`](../VERSION) file. Nothing else is edited by hand. |
 | Sync/check | `node scripts/bump-version.mjs` / `--check` (CI gate) |
-| Beta channel | Every push to `main` → rolling **`beta`** prerelease. Optional immutable `vX.Y.Z-beta.N` snapshot tags. |
+| Beta channel | Every push to `main` → rolling **`beta`** prerelease, versioned `X.Y.Z-beta.<run number>` automatically — no manual version edit, beta installs are offered each new build. Optional immutable `vX.Y.Z-beta.N` snapshot tags. |
 | Stable channel | `vX.Y.Z` tag → stable release (GitHub "latest"). Only after Jones tests the beta on real machines. |
 | Install | `curl -fsSL https://jones-peter.github.io/DriftPad/install.sh \| sh` (Linux/macOS), `irm https://jones-peter.github.io/DriftPad/install.ps1 \| iex` (Windows). `--beta` / `-Beta` for beta. |
 | In-app update | Settings → Check for updates; channel from `settings.update_channel` (`stable` default / `beta`). Installer download is SHA-256-verified against the release's `SHA256SUMS.txt`. |
@@ -24,13 +24,13 @@ and self-updates.
   - `Z` (patch): bug fixes only.
   - `Y` (minor): new features, backwards compatible.
   - `X` (major): breaking changes (protocol/config incompatibility).
-- While a release is being worked on, `VERSION` carries its beta number
-  (`1.1.0-beta.1`, `-beta.2`, …). Increment the beta number
-  (`node scripts/bump-version.mjs --beta`) each time a build is handed to
-  Jones for real-machine testing, so a bug report always names an exact
-  build. Ordinary pushes to `main` between test rounds do **not** need a
-  beta increment — the rolling `beta` prerelease is rebuilt anyway and its
-  `version.json` records the commit.
+- **Beta build numbers are automatic.** Every push to `main` builds
+  `X.Y.Z-beta.<workflow run number>` (core from `VERSION`, beta number
+  from the run), synced into the installers and `version.json` on the
+  runner. Small changes need no version edit at all: each push is a
+  newer beta, and beta-channel installs are offered it as an update.
+  `VERSION` only changes when the core version moves (next feature /
+  fix line, or promoting to stable).
 - Current version at the time of writing: **1.0.0** (stable).
 
 ### Single source of truth
@@ -60,18 +60,20 @@ build.
 ## Release flow (beta → Jones tests → stable)
 
 1. **Start a release line** (first feature/fix for the next version):
+   set the next core version once, e.g.
    `node scripts/bump-version.mjs 1.1.0-beta.1`, commit with the change.
+   After that, beta numbers increment automatically per push.
 2. **Work normally.** Every push to `main` rebuilds the rolling **`beta`**
    prerelease (installers + `SHA256SUMS.txt` + `version.json` recording
    version/channel/commit). Beta-channel installs and
    `install.sh --beta` / `install.ps1 -Beta` always get this build.
-3. **Hand a build to Jones for testing:** bump the beta number
-   (`--beta`), push, and — when the exact build must stay downloadable —
-   tag it: `git tag v1.1.0-beta.2 && git push origin v1.1.0-beta.2`.
+3. **Hand a build to Jones for testing:** just push — the beta build
+   number increments automatically and his beta-channel install offers
+   the update. When an exact build must stay downloadable, tag it.
    That publishes an immutable prerelease under that tag; the rolling
    `beta` prerelease keeps moving with `main`.
 4. **Jones tests on his two Windows systems** (plus Linux/macOS when
-   available). Fixes land on `main`, beta number increments per test round.
+   available). Fixes land on `main`; each push is automatically a newer beta.
 5. **Promote to stable** once Jones approves:
    ```sh
    node scripts/bump-version.mjs --stable   # VERSION -> 1.1.0, syncs all
@@ -91,9 +93,10 @@ build.
 
 Notes:
 
-- The workflow **fails a tag build whose tag does not match `VERSION`**
-  (`v1.1.0` tag requires `VERSION` = `1.1.0`), so installers can never be
-  mislabeled.
+- Stable tags are the source of truth: a `vX.Y.Z` tag syncs every
+  version file from the tag before building, so no manual `VERSION`
+  edit is needed to cut a stable release. Beta snapshot tags must
+  still match `VERSION`.
 - Beta builds skip the Windows MSI bundle: WiX `ProductVersion` must be
   numeric-only and cannot carry `-beta.N`. Beta Windows installs use the
   NSIS `-setup.exe`; stable builds produce both.
@@ -106,10 +109,13 @@ Notes:
 Releases are built and published by the GitHub Actions workflow in
 [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
-- **Push to `main`** rebuilds the rolling `beta` prerelease.
+- **Push to `main`** rebuilds the rolling `beta` prerelease as
+  `X.Y.Z-beta.<run number>` (automatic build number, synced into the
+  installers and `version.json`), so beta-channel installs detect
+  every push as an update with no manual version change.
 - **Version tags** (`vX.Y.Z` stable, `vX.Y.Z-beta.N` beta snapshots)
-  publish immutable releases under that tag. A tag build fails if the
-  tag does not match the root `VERSION` file.
+  publish immutable releases under that tag. Stable tags sync the
+  version from the tag; beta snapshot tags must match `VERSION`.
 - Each build verifies that all version files are in sync
   (`node scripts/bump-version.mjs --check`), builds the Windows and
   Linux installers (beta builds ship the NSIS installer only; stable
