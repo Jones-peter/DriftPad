@@ -7,7 +7,8 @@
 <p align="center"><strong>Drift across screens.</strong></p>
 
 <p align="center">
-  One mouse and keyboard for two computers — clipboard and files follow.<br />
+  One mouse and keyboard controls multiple systems on your network —
+  clipboard follows, and files are shared on a local network shelf.<br />
   Local network only, encrypted, no account, no cloud.
 </p>
 
@@ -45,29 +46,35 @@ curl -fsSL https://jones-peter.github.io/DriftPad/install.sh | sh
 Prefer an installer file? Grab the Windows `.msi` / `.exe` or the Linux
 `.deb` / `.AppImage` from the
 [releases page](https://github.com/Jones-peter/DriftPad/releases/latest).
-Install on **both** computers, on the same local network, and keep both
-sides on the same version. Downloads are verified against the release's
-`SHA256SUMS.txt`; builds are **unsigned**, so Windows SmartScreen will warn
-on first install.
+Install on **every** computer you want on the desk, on the same local
+network, and keep them on the same version. The one-line installers verify
+downloads against the release's `SHA256SUMS.txt` (verify installer files
+against it yourself); builds are **unsigned**, so Windows SmartScreen will
+warn on first install.
 
 ## How it works
 
-1. **Install on both computers** and put them on the same local network.
+1. **Install on every system** and put them on the same local network.
    Nearby systems appear on the radar automatically.
-2. **Connect with consent.** One side chooses **Connect to systems**, the
-   other chooses **Get connected** and approves the request — every time.
-   Sessions are one-to-one.
-3. **Drift.** Move the cursor across the screen edge and your mouse and
-   keyboard are on the other computer. Clipboard and files follow; a hotkey
-   (or Disconnect) brings control back.
+2. **Connect with consent.** Your computer chooses **Connect to systems**;
+   each system you add chooses **Get connected** and approves the request
+   — every connection, every time. Add two, three or more systems (up to
+   eight) to the same desk. A system already controlled by someone else
+   is **busy** and refuses until it disconnects.
+3. **Drift.** Arrange all systems on the Desk tab, then move the cursor
+   across screen edges — mouse and keyboard cross from system to system.
+   Clipboard follows (direction is configurable in Settings), files are
+   shared on the local network shelf, and a hotkey — or Disconnect on one
+   system in the Connected systems list, leaving the others connected —
+   brings control back.
 
 ## Features
 
 | | |
 | --- | --- |
-| **Mouse & keyboard** | Edge crossing between computers, multi-monitor desk arrangement that syncs live on both sides |
-| **Clipboard** | Copy on one computer, paste on the other |
-| **Files & folders** | Share into the network or send directly; resumable transfers with BLAKE3 verification |
+| **Mouse & keyboard** | One controller drives multiple systems; edge crossing between all of them, multi-monitor desk arrangement that syncs live to every connected system |
+| **Clipboard** | Copy on one system, paste on any other connected system (text and images; direction configurable) |
+| **Files & folders** | Local file sharing platform: share into the network shelf for every connected system, or send directly; resumable transfers with BLAKE3 verification |
 | **Consent pairing** | The controlled computer approves every connection; pairing is pinned to device keys |
 | **Local & encrypted** | LAN discovery, QUIC with TLS 1.3, no account and no cloud relay |
 | **Diagnostics** | `driftpad doctor` checks session, permissions, config, trust, ports and firewall |

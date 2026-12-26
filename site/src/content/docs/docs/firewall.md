@@ -40,6 +40,6 @@ sudo firewall-cmd --reload
 
 ## When discovery is blocked
 
-On segmented networks where mDNS and broadcast are both blocked, use the **manual IP fallback** in Connect to systems mode: enter the other computer's LAN address (`IP:24800`) and its 9-digit connection number. The Get connected side still has to approve the connection.
+On segmented networks where mDNS and broadcast are both blocked, use the **manual IP fallback** in Connect to systems mode: enter that system's LAN address (`IP:24800`) and its 9-digit connection number. The Get connected side still has to approve the connection, and a busy system still refuses.
 
 `driftpad doctor` checks the listen port and prints firewall guidance. It cannot verify your actual firewall rules without elevation, and says so rather than guessing.

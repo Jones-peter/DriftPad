@@ -1,6 +1,6 @@
 //! Industrial multi-peer QUIC `ServerHub` & Client runtime:
 //! 1. Latest-only motion slot separate from ordered control (stale cumulative
-//!    motion is replaced, never replayed; 250/s coalescing cap, zero idle latency)
+//!    motion is replaced, never replayed; 500/s coalescing cap, zero idle latency)
 //! 2. Exponential-backoff auto-reconnect supervisor + silence fail-safe watchdog + live RTT;
 //!    `EnterScreen` is ack-tracked with retry and resync after reconnect so the
 //!    keyboard cannot silently die while the mouse still moves
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::{
@@ -27,11 +27,12 @@ use driftpad_net::{
     PeerHotEvent, QuicEndpoint, ReconnectDecision, TrustStore, reconnect_decision,
 };
 use driftpad_platform::{
-    ClipboardBackend, EnterDecision, EnterTracker, InputCaptureBackend, MotionCoalescer,
+    ClipboardBackend, EnterDecision, EnterTracker, InputCaptureBackend, InputInjectionBackend,
+    MAX_MOTION_DRAIN_PER_RECV, MOTION_SMOOTHING_TICK_MS, MotionCoalescer, MotionSmoother,
     NativeClipboardBackend, PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload,
     is_log_worthy_count, native_cursor_position, native_injection_failure_counts,
     native_input_capture, native_input_injection, native_keyboard_diagnostics,
-    native_monitor_backend, register_input_wake,
+    native_monitor_backend, newer_motion_datagram, register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, GoodbyeReason, MonitorId, MonitorSpec,
@@ -56,6 +57,11 @@ const HID_RALT: u16 = 0xE6;
 const HID_ESC: u16 = 0x29;
 const CORNER_DEAD_ZONE_PX: i32 = 12;
 const SILENCE_FAILSAFE_MS: u64 = 3_500;
+/// Local clipboard poll cadence. Polling runs on a dedicated OS
+/// thread (never the injection/capture loops or a tokio worker):
+/// the OS clipboard read is blocking, and even with the platform
+/// sequence-number gate a changed image is a multi-MiB copy + hash.
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Live file transfer progress event emitted to the Transfers UI (`driftpad://transfer-progress`).
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +187,10 @@ impl MotionSlot {
         self.latest.lock().ok().and_then(|mut guard| guard.take())
     }
 
+    fn has_pending(&self) -> bool {
+        self.latest.lock().is_ok_and(|guard| guard.is_some())
+    }
+
     fn clear(&self) {
         if let Ok(mut guard) = self.latest.lock() {
             *guard = None;
@@ -232,6 +242,74 @@ fn publish_motion(hub: &ServerHub, peer_id: &str, datagram: MotionDatagram) -> b
             })
         })
         .is_some()
+}
+
+/// Motion/scroll accumulated from one capture-loop drain. Raw counts
+/// are tracked separately from total deltas: raw counts are
+/// unaccelerated and gain-scaled, already-accelerated
+/// touchpad-fallback pixels are not.
+#[derive(Debug, Default, Clone, Copy)]
+struct MotionBatch {
+    dx: i32,
+    dy: i32,
+    raw_dx: i32,
+    raw_dy: i32,
+    sx: i32,
+    sy: i32,
+}
+
+impl MotionBatch {
+    const fn is_empty(&self) -> bool {
+        self.dx == 0 && self.dy == 0 && self.sx == 0 && self.sy == 0
+    }
+}
+
+/// Gain-scales and publishes one accumulated motion batch as the next
+/// cumulative datagram, clearing the batch. Returns `false` only if
+/// the peer is no longer registered (the caller then returns control
+/// locally); an empty batch is a no-op returning `true`.
+///
+/// This must run before forwarding a mouse button that arrived in
+/// the same capture drain: buttons are sent immediately during the
+/// drain while motion was only accumulated, so a move-then-click
+/// (or drag-release) in one drain used to enqueue the click ahead
+/// of the motion that positions it, and the click landed at the
+/// pre-move cursor position.
+#[allow(clippy::too_many_arguments)]
+fn flush_motion_batch(
+    hub: &ServerHub,
+    peer_id: &str,
+    pointer_gain: &mut PointerGain,
+    motion_seq: &mut u32,
+    acc_x: &mut i64,
+    acc_y: &mut i64,
+    acc_sx: &mut i32,
+    acc_sy: &mut i32,
+    batch: &mut MotionBatch,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    // Raw counts are unaccelerated; scale to pixels with
+    // velocity-based pointer acceleration anchored on the configured
+    // pointer gain setting (slow = finer than the setting, fast
+    // flicks boosted; fractional remainder carried inside
+    // PointerGain so slow movement is not lost). Already-accelerated
+    // touchpad-fallback pixels bypass this. Cumulative counters then
+    // travel via the peer's latest-only slot: an unsent datagram is
+    // replaced by this newer one, never queued and replayed stale.
+    let (gained_raw_dx, gained_raw_dy) =
+        pointer_gain.apply_at(monotonic_ms(), batch.raw_dx, batch.raw_dy);
+    let gained_dx = gained_raw_dx.saturating_add(batch.dx.saturating_sub(batch.raw_dx));
+    let gained_dy = gained_raw_dy.saturating_add(batch.dy.saturating_sub(batch.raw_dy));
+    *motion_seq = motion_seq.wrapping_add(1);
+    *acc_x = acc_x.saturating_add(i64::from(gained_dx));
+    *acc_y = acc_y.saturating_add(i64::from(gained_dy));
+    *acc_sx = acc_sx.wrapping_add(batch.sx);
+    *acc_sy = acc_sy.wrapping_add(batch.sy);
+    let datagram = cumulative_motion(*motion_seq, *acc_x, *acc_y, *acc_sx, *acc_sy);
+    *batch = MotionBatch::default();
+    publish_motion(hub, peer_id, datagram)
 }
 
 /// Sends (or resends) `EnterScreen` for `pending`, followed by a baseline
@@ -320,6 +398,15 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Process-relative monotonic milliseconds for interval logic (the
+/// motion coalescer's 2 ms rate cap). Wall-clock time must not drive
+/// it: an NTP step or manual clock change would stall or burst motion
+/// flushing. Wire timestamps (heartbeat echo) stay on `now_unix_ms`.
+fn monotonic_ms() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 fn parse_policy_direction(dir: &str) -> TransferPolicyDirection {
     match dir {
         "off" => TransferPolicyDirection::Off,
@@ -344,6 +431,66 @@ fn clipboard_allows_send(direction: &str) -> bool {
 
 fn clipboard_allows_receive(direction: &str) -> bool {
     matches!(direction, "bidirectional" | "receive_only")
+}
+
+/// One blocking local-clipboard poll with echo suppression: returns
+/// the payload only when the local contents changed since the last
+/// sent/applied item. The backend's sequence-number gate makes the
+/// unchanged case a single syscall (no copy/hash); a changed image
+/// still copies + hashes megabytes, so this must only ever run on
+/// a dedicated clipboard thread — never an injection/capture loop
+/// or a tokio worker that also services motion.
+fn poll_local_clipboard(
+    backend: &Mutex<Option<NativeClipboardBackend>>,
+    last_hash: &Mutex<Option<[u8; 32]>>,
+) -> Option<ClipboardPayload> {
+    let payload = {
+        let mut guard = backend.lock().ok()?;
+        if guard.is_none() {
+            *guard = NativeClipboardBackend::new().ok();
+        }
+        guard.as_mut()?.poll_change().ok().flatten()?
+    };
+    let digest = hash_clipboard_payload(&payload);
+    let changed = last_hash.lock().is_ok_and(|mut prev| {
+        if *prev == Some(digest) {
+            false
+        } else {
+            *prev = Some(digest);
+            true
+        }
+    });
+    changed.then_some(payload)
+}
+
+/// Applies a received clipboard payload on the blocking pool, never
+/// on a tokio worker: hashing + writing a multi-MiB image is
+/// blocking OS work, and the data tasks that receive clipboard
+/// share workers with the motion/injection tasks — applying inline
+/// stalled cursor injection for the duration. The echo-suppression
+/// hash is recorded only after a successful apply; recording it
+/// first (as before) suppressed a later legitimate copy of the
+/// same content when the apply had actually failed or no backend
+/// existed yet.
+async fn apply_remote_clipboard(
+    backend: Arc<Mutex<Option<NativeClipboardBackend>>>,
+    last_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    payload: ClipboardPayload,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let applied = backend.lock().is_ok_and(|mut guard| {
+            if guard.is_none() {
+                *guard = NativeClipboardBackend::new().ok();
+            }
+            guard
+                .as_mut()
+                .is_some_and(|clip| clip.apply_remote(&payload).is_ok())
+        });
+        if applied && let Ok(mut prev) = last_hash.lock() {
+            *prev = Some(hash_clipboard_payload(&payload));
+        }
+    })
+    .await;
 }
 
 /// Destroys any active desktop `Identify` overlay windows immediately.
@@ -373,11 +520,53 @@ fn warp_to_saved_local_pos(capture: &mut (dyn InputCaptureBackend + Send), gate:
 
 type CursorStateMap = Arc<RwLock<BTreeMap<String, (MonitorId, i32, i32)>>>;
 
+/// Pending return-to-local requests for the capture loop.
+///
+/// Targeted requests (one client disconnected / said goodbye / its
+/// reconnect window expired) accumulate as a *set*: disconnecting
+/// client C and then client B before the capture loop's next tick
+/// must still return control if the cursor is on C. The previous
+/// single-slot `Option<Option<String>>` let the second targeted
+/// request overwrite the first, leaving the cursor suppressed on a
+/// dead peer until the silence fail-safe (or a mouse move) rescued
+/// it — and `disconnect_all_peers` only ever targeted the last peer.
+/// A panic request (any remote) dominates and clears the set.
+#[derive(Debug, Default)]
+struct ForceLocalRequests {
+    panic: bool,
+    peers: std::collections::BTreeSet<String>,
+}
+
+impl ForceLocalRequests {
+    fn request_panic(&mut self) {
+        self.panic = true;
+        self.peers.clear();
+    }
+
+    fn request_from(&mut self, peer_id_hex: &str) {
+        if !self.panic {
+            self.peers.insert(peer_id_hex.to_owned());
+        }
+    }
+
+    /// Consumes all pending requests; `true` when control must
+    /// return local now (panic, or the cursor is on a targeted peer).
+    fn take_applies(&mut self, active_peer: Option<&str>) -> bool {
+        let applies = self.panic || active_peer.is_some_and(|active| self.peers.contains(active));
+        self.panic = false;
+        self.peers.clear();
+        applies
+    }
+}
+
 /// Server Hub coordinating one OS input capture hook, desk graph routing,
-/// auto-reconnect supervisor, silence watchdog, mesh clipboard sync, Identify, and RTT-paced file transfers.
-/// Sessions are one-to-one: at most one connected peer in either
-/// direction (enforced via the pairing gate session slot); additional
-/// connection attempts are refused as busy without disturbing it.
+/// auto-reconnect supervisors, silence watchdog, mesh clipboard sync, Identify, and RTT-paced file transfers.
+/// Multi-client: this machine either controls up to
+/// `driftpad_net::MAX_OUTBOUND_CLIENTS` clients at once (A -> B, C, D;
+/// cursor crosses between all of them across the arranged desk), or is
+/// controlled by exactly one peer. A controlled machine refuses other
+/// controllers as busy, and a controller refuses inbound control
+/// (enforced via the pairing gate session slots).
 #[derive(Debug, Clone)]
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
@@ -389,7 +578,11 @@ pub(crate) struct ServerHub {
     last_clipboard_hash: Arc<Mutex<Option<[u8; 32]>>>,
     edge_hit_tx: mpsc::UnboundedSender<EdgeHitEvent>,
     edge_hit_rx: EdgeHitRxSlot,
-    force_local: Arc<AtomicBool>,
+    /// Pending return-to-local requests (panic, or targeted at the
+    /// peers that ended), so disconnecting client C never yanks
+    /// control back while the cursor is on B. See
+    /// [`ForceLocalRequests`].
+    force_local: Arc<Mutex<ForceLocalRequests>>,
     pacer: Arc<TransferPacer>,
     /// Network file sharing state (share into the network, download on demand).
     shares: Arc<ShareHub>,
@@ -414,7 +607,7 @@ impl ServerHub {
             last_clipboard_hash: Arc::new(Mutex::new(None)),
             edge_hit_tx,
             edge_hit_rx: Arc::new(Mutex::new(Some(edge_hit_rx))),
-            force_local: Arc::new(AtomicBool::new(false)),
+            force_local: Arc::new(Mutex::new(ForceLocalRequests::default())),
             pacer: Arc::new(TransferPacer::new()),
             shares: Arc::new(ShareHub::new()),
             pairing_gate: Arc::new(RwLock::new(None)),
@@ -423,7 +616,7 @@ impl ServerHub {
     }
 
     /// Wires the listener's pairing gate so hub session lifecycle
-    /// (attach/disconnect/inbound end) keeps its one-to-one slot in sync.
+    /// (attach/disconnect/inbound end) keeps its session slots in sync.
     pub(crate) fn set_pairing_gate(&self, gate: PairingGate) {
         if let Ok(mut guard) = self.pairing_gate.write() {
             *guard = Some(gate);
@@ -431,6 +624,10 @@ impl ServerHub {
     }
 
     fn gate_claim_outbound(&self, peer_id_hex: &str) -> bool {
+        // Fail closed: without the pairing gate there is no busy /
+        // role / cap enforcement, so attaching anyway could mix
+        // controlling and controlled roles or exceed the client cap.
+        // The desktop wires the gate before any attach can happen.
         let claimed = self
             .pairing_gate
             .read()
@@ -440,7 +637,7 @@ impl ServerHub {
                     .as_ref()
                     .map(|gate| gate.claim_outbound_session(peer_id_hex))
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if claimed {
             // This machine explicitly initiated a fresh session:
             // any earlier intentional-disconnect tombstone for the
@@ -495,32 +692,86 @@ impl ServerHub {
         );
     }
 
-    /// Peer id hex of the currently connected session (either
-    /// direction), if any. Used for the busy pre-check before dialing.
+    /// Peer id hex of any currently connected session (either
+    /// direction), if any. Used for the busy/discovery-advertisement
+    /// state: any live session means this machine cannot accept a
+    /// controller right now.
     #[must_use]
     pub(crate) fn active_session_peer(&self) -> Option<String> {
-        if let Ok(guard) = self.peers.read()
-            && let Some(peer_id) = guard.keys().next()
-        {
-            return Some(peer_id.clone());
+        self.connected_peer_ids().into_iter().next()
+    }
+
+    /// Peer ids of every connected session: outbound clients this
+    /// machine controls, plus the inbound controller if controlled.
+    #[must_use]
+    pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .peers
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(guard) = self.inbound_clients.read() {
+            for peer_id in guard.keys() {
+                if !ids.contains(peer_id) {
+                    ids.push(peer_id.clone());
+                }
+            }
         }
-        if let Ok(guard) = self.inbound_clients.read()
-            && let Some(peer_id) = guard.keys().next()
-        {
-            return Some(peer_id.clone());
-        }
-        None
+        ids
+    }
+
+    /// Peer id of the inbound controller while this machine is
+    /// controlled, if any. A controlled machine must not dial out.
+    #[must_use]
+    pub(crate) fn inbound_peer(&self) -> Option<String> {
+        self.inbound_clients
+            .read()
+            .ok()
+            .and_then(|guard| guard.keys().next().cloned())
+    }
+
+    /// Number of outbound clients currently attached (connected or
+    /// reconnecting): the multi-client cap counts attached clients.
+    #[must_use]
+    pub(crate) fn outbound_client_count(&self) -> usize {
+        self.peers.read().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Whether `peer_id_hex` is already an attached outbound client.
+    #[must_use]
+    pub(crate) fn is_outbound_client(&self, peer_id_hex: &str) -> bool {
+        self.peers
+            .read()
+            .is_ok_and(|guard| guard.contains_key(peer_id_hex))
     }
 
     /// Forces local control immediately (Panic button / Revoke / Delete).
     pub(crate) fn force_return_local(&self) {
-        self.force_local.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.force_local.lock() {
+            guard.request_panic();
+        }
         if let Ok(guard) = self.peers.read() {
             for peer in guard.values() {
                 let _ = peer
                     .tx
                     .send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
             }
+        }
+    }
+
+    /// Returns control locally only if the cursor is currently on
+    /// `peer_id_hex` (that client disconnected / said goodbye / its
+    /// reconnect window expired). Other clients keep working.
+    pub(crate) fn force_return_local_from(&self, peer_id_hex: &str) {
+        if let Ok(mut guard) = self.force_local.lock() {
+            guard.request_from(peer_id_hex);
+        }
+        if let Ok(guard) = self.peers.read()
+            && let Some(peer) = guard.get(peer_id_hex)
+        {
+            let _ = peer
+                .tx
+                .send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
         }
     }
 
@@ -649,8 +900,20 @@ impl ServerHub {
         let (tx, rx) = mpsc::unbounded_channel();
         let (desk_tx, desk_rx) = mpsc::unbounded_channel();
         let generation = self.inbound_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut guard) = self.inbound_clients.write()
-            && let Some(old) = guard.insert(
+        if let Ok(mut guard) = self.inbound_clients.write() {
+            // Exactly one inbound controller may exist. The pairing
+            // gate already busy-rejects a second controller, but this
+            // registry is the last line of defence: a different peer
+            // registering here (gate bypass, stale session) must
+            // supersede — never coexist with — the previous one, or
+            // two systems would inject input into this machine.
+            let superseded: Vec<InboundClientEntry> =
+                std::mem::take(&mut *guard).into_values().collect();
+            for old in superseded {
+                // Stop silently, no Goodbye on the old link.
+                let _ = old.stop_tx.send(None);
+            }
+            guard.insert(
                 peer_id_hex.to_owned(),
                 InboundClientEntry {
                     stop_tx: tx,
@@ -658,11 +921,7 @@ impl ServerHub {
                     generation,
                     display_name: String::new(),
                 },
-            )
-        {
-            // Superseded by this newer session: stop silently, no
-            // Goodbye on the old link (the session continues).
-            let _ = old.stop_tx.send(None);
+            );
         }
         (rx, generation, desk_rx)
     }
@@ -683,26 +942,38 @@ impl ServerHub {
         false
     }
 
-    /// Sends the current desk arrangement to every connected peer
-    /// (one-to-one sessions: at most one). Called after a local
-    /// arrangement edit was saved; the frame carries the bumped
-    /// stamp, so the peer applies it as the newest layout. Applying
-    /// a remote layout never calls this (no echo loop).
+    /// Whole-desk layout frame for the currently connected desk
+    /// (this machine plus every connected client/controller), so
+    /// each client receives the arrangement of all systems.
+    pub(crate) fn desk_layout_frame(&self, state: &DaemonIpcState) -> Option<ControlFrame> {
+        state.desk_layout_update_for_peers(&self.connected_peer_ids())
+    }
+
+    /// Sends the current desk arrangement to every connected peer.
+    /// Called after a local arrangement edit was saved; the frame
+    /// carries the bumped stamp, so peers apply it as the newest
+    /// layout. Applying a remote layout never calls this (no echo
+    /// loop) except the controller relay below.
     pub(crate) fn broadcast_desk_layout(&self, state: &DaemonIpcState) -> usize {
-        let mut peer_ids: Vec<String> = self
-            .peers
-            .read()
-            .map(|guard| guard.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Ok(guard) = self.inbound_clients.read() {
-            for peer_id in guard.keys() {
-                if !peer_ids.contains(peer_id) {
-                    peer_ids.push(peer_id.clone());
-                }
-            }
-        }
+        self.broadcast_desk_layout_except(state, None)
+    }
+
+    /// Like [`Self::broadcast_desk_layout`] but skips one peer: the
+    /// controller relaying an arrangement edit it just applied from
+    /// client B to the other clients (C, D) without echoing it back.
+    pub(crate) fn broadcast_desk_layout_except(
+        &self,
+        state: &DaemonIpcState,
+        exclude_peer_id: Option<&str>,
+    ) -> usize {
+        let Some(frame) = self.desk_layout_frame(state) else {
+            return 0;
+        };
         let mut sent = 0;
-        for peer_id in peer_ids {
+        for peer_id in self.connected_peer_ids() {
+            if exclude_peer_id == Some(peer_id.as_str()) {
+                continue;
+            }
             // While an outbound link is down, queueing every drag
             // save would burst stale layouts on reconnect; the
             // initial sync on reconnect sends the final arrangement.
@@ -719,9 +990,7 @@ impl ServerHub {
             if link_down {
                 continue;
             }
-            if let Some(frame) = state.desk_layout_update_for(&peer_id)
-                && self.queue_desk_layout(&peer_id, frame)
-            {
+            if self.queue_desk_layout(&peer_id, frame.clone()) {
                 sent += 1;
             }
         }
@@ -741,7 +1010,7 @@ impl ServerHub {
     /// Removes a finished inbound client session handle, but only
     /// if it is still the registered generation: a superseded
     /// session ending late must not unregister its replacement or
-    /// free the replacement's one-to-one slot.
+    /// free the replacement's session slot.
     pub(crate) fn unregister_inbound_client(&self, peer_id_hex: &str, generation: u64) {
         let removed = if let Ok(mut guard) = self.inbound_clients.write() {
             if guard
@@ -757,7 +1026,7 @@ impl ServerHub {
             false
         };
         if removed {
-            // Free the one-to-one slot: the next connection may prompt.
+            // Free the inbound slot: the next connection may prompt.
             self.gate_clear_session(peer_id_hex);
         }
     }
@@ -774,7 +1043,9 @@ impl ServerHub {
     }
 
     fn disconnect_peer_with_reason(&self, peer_id_hex: &str, reason: GoodbyeReason) {
-        self.force_return_local();
+        // Only yank control back if the cursor is on this peer;
+        // disconnecting one client must not disturb another.
+        self.force_return_local_from(peer_id_hex);
         // Its shares (and any relayed through it) disappear immediately.
         self.shares.clear_peer(peer_id_hex);
         self.gate_record_intentional_disconnect(peer_id_hex);
@@ -861,47 +1132,52 @@ impl ServerHub {
     }
 
     /// Ensures the persistent local clipboard watcher is running (reusing a single clipboard handle).
+    ///
+    /// The watcher is a dedicated OS thread, not a tokio task: the
+    /// clipboard read is blocking, and running it on an async
+    /// worker could stall the motion/injection tasks sharing that
+    /// worker for the duration of a large image copy + hash.
     fn ensure_clipboard_watcher(&self, state: DaemonIpcState) {
         if self.clipboard_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let hub = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(300));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let settings = state.effective_settings();
-                if !clipboard_allows_send(&settings.clipboard_direction) {
-                    continue;
-                }
-                let maybe_payload = if let Ok(mut guard) = hub.clipboard_backend.lock() {
-                    if guard.is_none() {
-                        *guard = NativeClipboardBackend::new().ok();
-                    }
-                    guard
-                        .as_mut()
-                        .and_then(|clip| clip.poll_change().ok().flatten())
-                } else {
-                    None
-                };
-
-                if let Some(payload) = maybe_payload {
-                    let digest = hash_clipboard_payload(&payload);
-                    let changed = hub.last_clipboard_hash.lock().is_ok_and(|mut prev| {
-                        if *prev == Some(digest) {
-                            false
-                        } else {
-                            *prev = Some(digest);
-                            true
-                        }
+        let spawned = std::thread::Builder::new()
+            .name("driftpad-clipboard".to_owned())
+            .spawn(move || {
+                loop {
+                    // Only poll while a peer link is actually up:
+                    // polling consumes the change (hash/sequence
+                    // recorded), so copying while disconnected —
+                    // or while a link is down reconnecting, when
+                    // the broadcast would queue stale in the
+                    // supervisor channel — used to lose that copy
+                    // for sync purposes forever. Skipping the poll
+                    // leaves it for the first tick after connect,
+                    // matching the client-side watcher.
+                    let has_connected_peer = hub.peers.read().is_ok_and(|guard| {
+                        guard.values().any(|p| p.connected.load(Ordering::Acquire))
                     });
-                    if changed {
+                    if has_connected_peer
+                        && clipboard_allows_send(&state.effective_settings().clipboard_direction)
+                        && let Some(payload) =
+                            poll_local_clipboard(&hub.clipboard_backend, &hub.last_clipboard_hash)
+                    {
                         hub.broadcast_clipboard(&payload, None);
                     }
+                    std::thread::sleep(CLIPBOARD_POLL_INTERVAL);
                 }
-            }
-        });
+            });
+        if spawned.is_err() {
+            // Let the next attach retry instead of wedging clipboard
+            // sync off for the life of the process.
+            self.clipboard_started.store(false, Ordering::Release);
+            log_line(
+                LogLevel::Warn,
+                "session",
+                "clipboard watcher thread failed to start; will retry on next connect",
+            );
+        }
     }
 
     /// Ensures the single shared OS input capture + adaptive coalescing + 1<->2<->3<->4 graph router is running.
@@ -1007,10 +1283,14 @@ impl ServerHub {
                 }
                 had_connected_peer = has_connected_peer;
 
-                // Fail-safe #1: Explicit panic/force-local trigger
-                if hub.force_local.swap(false, Ordering::AcqRel)
-                    && let Some(left) = gate.leave_to_local(now_unix_ms(), None)
-                {
+                // Fail-safe #1: Explicit panic/force-local trigger.
+                // Targeted requests (one client ended) only return
+                // control if the cursor is on that client.
+                let force_applies = hub
+                    .force_local
+                    .lock()
+                    .is_ok_and(|mut guard| guard.take_applies(gate.active_peer()));
+                if force_applies && let Some(left) = gate.leave_to_local(monotonic_ms(), None) {
                     pending_enter = None;
                     let _ = capture.set_suppression(false);
                     warp_to_saved_local_pos(&mut *capture, &gate);
@@ -1024,6 +1304,9 @@ impl ServerHub {
                 }
 
                 // Fail-safe #2: silence watchdog while controlling a remote screen.
+                // Gate/heartbeat timestamps are monotonic: a wall-clock
+                // step (NTP, manual change) must neither wedge the
+                // cursor on a dead peer nor dump it back local.
                 // Heartbeat age only (not the connected flag): a link drop that
                 // reconnects within the window keeps the remote session and is
                 // repaired by the EnterScreen resync below, instead of dumping
@@ -1042,7 +1325,8 @@ impl ServerHub {
                     // heartbeat already stale before crossing must not
                     // flip control back local a millisecond after a
                     // successful crossing.
-                    if gate.silence_expired(now_unix_ms(), last_heartbeat_ms, SILENCE_FAILSAFE_MS) {
+                    if gate.silence_expired(monotonic_ms(), last_heartbeat_ms, SILENCE_FAILSAFE_MS)
+                    {
                         log_line(
                             LogLevel::Warn,
                             "session",
@@ -1050,7 +1334,7 @@ impl ServerHub {
                                 "silence fail-safe: no heartbeat from {pid} for >{SILENCE_FAILSAFE_MS}ms, returning control locally"
                             ),
                         );
-                        gate.leave_to_local(now_unix_ms(), None);
+                        gate.leave_to_local(monotonic_ms(), None);
                         pending_enter = None;
                         let _ = capture.set_suppression(false);
                         warp_to_saved_local_pos(&mut *capture, &gate);
@@ -1159,7 +1443,7 @@ impl ServerHub {
                         // window, may move the cursor. Previously any
                         // queued hit from this peer flipped state, so a
                         // fast re-crossing bounced straight back local.
-                        match gate.accept_edge_hit(&from_pid, hit_entry_seq, hit_edge, now_unix_ms()) {
+                        match gate.accept_edge_hit(&from_pid, hit_entry_seq, hit_edge, monotonic_ms()) {
                             EdgeHitDecision::Accept => {
                                 let current_entry_seq = gate.entry_seq();
                                 match resolve_graph_crossing(&state, &hub, &from_pid, from_mon_id, hit_edge, norm_pos_q16) {
@@ -1182,7 +1466,7 @@ impl ServerHub {
                                             next_pid.clone(),
                                             next_entry_seq,
                                             hit_edge,
-                                            now_unix_ms(),
+                                            monotonic_ms(),
                                             None,
                                         );
                                         active_remote_mon = monitor_id;
@@ -1219,7 +1503,7 @@ impl ServerHub {
                                         }
                                         // Local re-entry edge is the mating
                                         // edge of the peer edge just hit.
-                                        gate.leave_to_local(now_unix_ms(), Some(hit_edge.opposite()));
+                                        gate.leave_to_local(monotonic_ms(), Some(hit_edge.opposite()));
                                         pending_enter = None;
                                         if let Ok(mut cs) = hub.last_cursor_state.write() {
                                             cs.insert("local".to_owned(), (monitor_id, entry_x, entry_y));
@@ -1249,19 +1533,12 @@ impl ServerHub {
                 }
 
                 if process_inputs {
-                    let mut batch_dx: i32 = 0;
-                    let mut batch_dy: i32 = 0;
-                    // Unaccelerated device counts, gain-scaled separately from
-                    // already-accelerated pixel deltas (touchpad fallback).
-                    let mut batch_raw_dx: i32 = 0;
-                    let mut batch_raw_dy: i32 = 0;
-                    let mut batch_sx: i32 = 0;
-                    let mut batch_sy: i32 = 0;
+                    let mut batch = MotionBatch::default();
 
                     while let Ok(Some(ev)) = capture.poll_event() {
                         match ev {
                             RawInputEvent::SessionDeactivated => {
-                                if let Some(left) = gate.leave_to_local(now_unix_ms(), None) {
+                                if let Some(left) = gate.leave_to_local(monotonic_ms(), None) {
                                     pending_enter = None;
                                     let _ = capture.set_suppression(false);
                                     warp_to_saved_local_pos(&mut *capture, &gate);
@@ -1293,7 +1570,7 @@ impl ServerHub {
                                 // regardless of which local app/text
                                 // field is focused, and repair
                                 // suppression for the next key.
-                                let decision = gate.stamp_decision(suppressed, now_unix_ms());
+                                let decision = gate.stamp_decision(suppressed, monotonic_ms());
                                 if matches!(
                                     decision,
                                     StampDecision::Forward | StampDecision::ForwardUnsuppressed
@@ -1312,7 +1589,8 @@ impl ServerHub {
                                     HID_LALT | HID_RALT => alt_down = pressed,
                                     HID_LSHIFT | HID_RSHIFT => shift_down = pressed,
                                     HID_ESC if pressed && ctrl_down && alt_down && shift_down => {
-                                        if let Some(left) = gate.leave_to_local(now_unix_ms(), None)
+                                        if let Some(left) =
+                                            gate.leave_to_local(monotonic_ms(), None)
                                         {
                                             pending_enter = None;
                                             let _ = capture.set_suppression(false);
@@ -1369,7 +1647,7 @@ impl ServerHub {
                                     // hide + hook probe), throttled so
                                     // fast typing cannot flood the hook
                                     // thread with probes.
-                                    let now_ms = now_unix_ms();
+                                    let now_ms = monotonic_ms();
                                     if now_ms.saturating_sub(last_unsuppressed_repair_ms) >= 500 {
                                         last_unsuppressed_repair_ms = now_ms;
                                         let _ = capture.set_suppression(true);
@@ -1426,11 +1704,11 @@ impl ServerHub {
                                 suppressed,
                             } => {
                                 // Same stamp rule as keys.
-                                let decision = gate.stamp_decision(suppressed, now_unix_ms());
+                                let decision = gate.stamp_decision(suppressed, monotonic_ms());
                                 if decision == StampDecision::ForwardUnsuppressed {
                                     unsuppressed_forwarded =
                                         unsuppressed_forwarded.saturating_add(1);
-                                    let now_ms = now_unix_ms();
+                                    let now_ms = monotonic_ms();
                                     if now_ms.saturating_sub(last_unsuppressed_repair_ms) >= 500 {
                                         last_unsuppressed_repair_ms = now_ms;
                                         let _ = capture.set_suppression(true);
@@ -1440,6 +1718,27 @@ impl ServerHub {
                                     decision,
                                     StampDecision::Forward | StampDecision::ForwardUnsuppressed
                                 ) {
+                                    // Publish motion accumulated earlier
+                                    // in this drain BEFORE the button:
+                                    // the click must land where the
+                                    // hand moved to, not where it was
+                                    // when the drain started.
+                                    if !batch.is_empty()
+                                        && let Some(pid) = gate.active_peer().map(str::to_owned)
+                                        && flush_motion_batch(
+                                            &hub,
+                                            &pid,
+                                            &mut pointer_gain,
+                                            &mut motion_seq,
+                                            &mut acc_x,
+                                            &mut acc_y,
+                                            &mut acc_sx,
+                                            &mut acc_sy,
+                                            &mut batch,
+                                        )
+                                    {
+                                        counters.record_motion();
+                                    }
                                     let sent = gate.active_peer().is_some_and(|pid| {
                                         hub.peers.read().ok().is_some_and(|guard| {
                                             guard.get(pid).is_some_and(|p| {
@@ -1483,7 +1782,7 @@ impl ServerHub {
                                 // the key/button repair path fixes
                                 // suppression).
                                 if matches!(
-                                    gate.stamp_decision(suppressed, now_unix_ms()),
+                                    gate.stamp_decision(suppressed, monotonic_ms()),
                                     StampDecision::Forward | StampDecision::ForwardUnsuppressed
                                 ) {
                                     let effective_dy = if invert_scroll {
@@ -1491,43 +1790,39 @@ impl ServerHub {
                                     } else {
                                         dy
                                     };
-                                    batch_sx = batch_sx.saturating_add(dx);
-                                    batch_sy = batch_sy.saturating_add(effective_dy);
+                                    batch.sx = batch.sx.saturating_add(dx);
+                                    batch.sy = batch.sy.saturating_add(effective_dy);
                                 }
                             }
                             RawInputEvent::MouseMoveDelta { dx, dy, raw_counts } => {
-                                batch_dx = batch_dx.saturating_add(dx);
-                                batch_dy = batch_dy.saturating_add(dy);
+                                batch.dx = batch.dx.saturating_add(dx);
+                                batch.dy = batch.dy.saturating_add(dy);
                                 if raw_counts {
-                                    batch_raw_dx = batch_raw_dx.saturating_add(dx);
-                                    batch_raw_dy = batch_raw_dy.saturating_add(dy);
+                                    batch.raw_dx = batch.raw_dx.saturating_add(dx);
+                                    batch.raw_dy = batch.raw_dy.saturating_add(dy);
                                 }
                             }
                         }
                     }
 
-                    if (batch_dx != 0 || batch_dy != 0 || batch_sx != 0 || batch_sy != 0)
+                    // Direction of the final batch segment, kept for
+                    // local edge-crossing detection below (flushing
+                    // clears the batch).
+                    let (batch_dx, batch_dy) = (batch.dx, batch.dy);
+                    if !batch.is_empty()
                         && let Some(pid) = gate.active_peer().map(str::to_owned)
                     {
-                        // Raw counts are unaccelerated; scale to pixels with the
-                        // configured pointer gain (fractional remainder carried
-                        // inside PointerGain so slow movement is not lost).
-                        // Cumulative counters then travel via the peer's
-                        // latest-only slot: an unsent datagram is replaced by
-                        // this newer one, never queued and replayed stale.
-                        let (gained_raw_dx, gained_raw_dy) =
-                            pointer_gain.apply(batch_raw_dx, batch_raw_dy);
-                        let gained_dx =
-                            gained_raw_dx.saturating_add(batch_dx.saturating_sub(batch_raw_dx));
-                        let gained_dy =
-                            gained_raw_dy.saturating_add(batch_dy.saturating_sub(batch_raw_dy));
-                        motion_seq = motion_seq.wrapping_add(1);
-                        acc_x = acc_x.saturating_add(i64::from(gained_dx));
-                        acc_y = acc_y.saturating_add(i64::from(gained_dy));
-                        acc_sx = acc_sx.wrapping_add(batch_sx);
-                        acc_sy = acc_sy.wrapping_add(batch_sy);
-                        let datagram = cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
-                        if publish_motion(&hub, &pid, datagram) {
+                        if flush_motion_batch(
+                            &hub,
+                            &pid,
+                            &mut pointer_gain,
+                            &mut motion_seq,
+                            &mut acc_x,
+                            &mut acc_y,
+                            &mut acc_sx,
+                            &mut acc_sy,
+                            &mut batch,
+                        ) {
                             counters.record_motion();
                         } else {
                             // Peer unregistered (disconnected): return
@@ -1540,7 +1835,7 @@ impl ServerHub {
                                     "active remote {pid} no longer registered; returning control locally"
                                 ),
                             );
-                            gate.leave_to_local(now_unix_ms(), None);
+                            gate.leave_to_local(monotonic_ms(), None);
                             pending_enter = None;
                             let _ = capture.set_suppression(false);
                             warp_to_saved_local_pos(&mut *capture, &gate);
@@ -1610,7 +1905,7 @@ impl ServerHub {
                         };
 
                         if let Some((edge, norm_q16)) = pushed_edge
-                            && gate.accept_local_crossing(edge, now_unix_ms())
+                            && gate.accept_local_crossing(edge, monotonic_ms())
                             && let Some(CrossingTarget::Remote {
                                 peer_id,
                                 monitor_id,
@@ -1643,7 +1938,7 @@ impl ServerHub {
                                 peer_id.clone(),
                                 next_entry_seq,
                                 edge,
-                                now_unix_ms(),
+                                monotonic_ms(),
                                 Some((cur_mon.id, cx, cy)),
                             );
                             // Crossing diagnostics: suppression,
@@ -1703,7 +1998,7 @@ impl ServerHub {
                     // (e.g. secure-input refusal) must not spin the
                     // loop or flood the log; 250 ms repair latency
                     // is covered by unsuppressed forwarding meanwhile.
-                    let now_ms = now_unix_ms();
+                    let now_ms = monotonic_ms();
                     if now_ms.saturating_sub(last_reconcile_ms) >= 250 {
                         last_reconcile_ms = now_ms;
                         reconcile_repairs = reconcile_repairs.saturating_add(1);
@@ -1725,7 +2020,7 @@ impl ServerHub {
                 // app), throttled; the check itself is two syscalls
                 // and the repair only runs on drift.
                 if gate.is_remote() {
-                    let now_ms = now_unix_ms();
+                    let now_ms = monotonic_ms();
                     if now_ms.saturating_sub(last_reassert_ms) >= 50 {
                         last_reassert_ms = now_ms;
                         let _ = capture.reassert_suppression();
@@ -1751,6 +2046,18 @@ impl ServerHub {
         state: DaemonIpcState,
         app: AppHandle,
     ) -> Result<(String, Vec<MonitorSpec>), String> {
+        // The connection must belong to the peer the user connected
+        // to (the one whose approval was just granted): if the LAN
+        // address changed hands between pairing and this dial, the
+        // pinned link could otherwise attach a different paired
+        // system under this peer's name, desk slot and screen number.
+        if !peer_id_hex.eq_ignore_ascii_case(&conn.peer_fingerprint().to_hex()[..32]) {
+            conn.close();
+            return Err(
+                "The computer at that address is not the system that approved the connection; try connecting again."
+                    .to_owned(),
+            );
+        }
         // Warm capture/hooks before the Hello exchange so the
         // keyboard is ready at first crossing, not after attach.
         self.ensure_capture_loop(state.clone());
@@ -1799,22 +2106,30 @@ impl ServerHub {
             remote_monitors
         };
 
-        // One-to-one: refuse to attach while another session (either
-        // direction) is connected. The dialing side pre-checks and
-        // the transport busy-rejects inbound, so this is the last
-        // line of defence against simultaneous-connect races.
-        if let Some(active) = self.active_session_peer()
-            && active != peer_id_hex
+        // Multi-client: attaching another client is normal. Refuse
+        // only while this machine is controlled by someone else, or
+        // at the client cap. The dialing side pre-checks and the
+        // pairing gate claim below is the last line of defence
+        // against simultaneous-connect races.
+        if let Some(controller) = self.inbound_peer() {
+            conn.close();
+            return Err(format!(
+                "This computer is already connected as a client (controlled by {controller}); disconnect that session first, then connect to other systems."
+            ));
+        }
+        if !self.is_outbound_client(&peer_id_hex)
+            && self.outbound_client_count() >= driftpad_net::MAX_OUTBOUND_CLIENTS
         {
             conn.close();
             return Err(format!(
-                "Already connected to another computer ({active}); disconnect that session first, then try again."
+                "Already controlling {} systems (the maximum); disconnect one client first, then connect again.",
+                driftpad_net::MAX_OUTBOUND_CLIENTS
             ));
         }
         if !self.gate_claim_outbound(&peer_id_hex) {
             conn.close();
             return Err(
-                "Already connected to another computer; disconnect that session first, then try again."
+                "Busy: this computer is controlled by another system, or already controlling the maximum number of systems; disconnect a session first, then try again."
                     .to_owned(),
             );
         }
@@ -1824,7 +2139,7 @@ impl ServerHub {
         let (tx, mut rx) = mpsc::unbounded_channel::<PeerOutbound>();
         let motion_slot = Arc::new(MotionSlot::default());
         let connected_flag = Arc::new(AtomicBool::new(true));
-        let last_hb_ms = Arc::new(AtomicU64::new(now_unix_ms()));
+        let last_hb_ms = Arc::new(AtomicU64::new(monotonic_ms()));
         let rtt_us = Arc::new(AtomicU64::new(0));
         let stop_reconnect = Arc::new(AtomicBool::new(false));
         let session_gen = Arc::new(AtomicU64::new(0));
@@ -1841,7 +2156,11 @@ impl ServerHub {
                 old.stop_reconnect.store(true, Ordering::Release);
                 let _ = old.tx.send(PeerOutbound::Shutdown { reason: None });
             }
-            let num = (guard.len() as u8).saturating_add(2);
+            // Smallest free screen number >= 2 (1 is this machine):
+            // len+2 collided after a middle client disconnected.
+            let num = (2u8..=u8::MAX)
+                .find(|n| guard.values().all(|p| p.screen_number != *n))
+                .unwrap_or(u8::MAX);
             guard.insert(
                 peer_id_hex.clone(),
                 ConnectedPeerEntry {
@@ -1873,7 +2192,7 @@ impl ServerHub {
         // answered with the winner. Queueing (rather than sending on
         // `conn` here) keeps it ordered before any local-edit
         // broadcast that lands during attach.
-        if let Some(frame) = state.desk_layout_update_for(&peer_id_hex) {
+        if let Some(frame) = self.desk_layout_frame(&state) {
             let _ = self.queue_desk_layout(&peer_id_hex, frame);
         }
 
@@ -1922,7 +2241,7 @@ impl ServerHub {
                             ),
                         );
                         if !stop_reconnect.load(Ordering::Acquire) {
-                            hub_bg.force_return_local();
+                            hub_bg.force_return_local_from(&pid_bg);
                         }
                         break;
                     }
@@ -1948,7 +2267,7 @@ impl ServerHub {
                                 "auto-reconnect window expired for {pid_bg} ({link_end_kind:?}, {elapsed:?}); session intent cleared"
                             ),
                         );
-                        hub_bg.force_return_local();
+                        hub_bg.force_return_local_from(&pid_bg);
                         break;
                     }
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
@@ -1974,7 +2293,12 @@ impl ServerHub {
                     ) else {
                         continue;
                     };
-                    if let Ok(mut new_conn) = new_ep.connect_pinned(current_addr).await {
+                    // Expected-peer dial: a remembered address that
+                    // now belongs to a different paired system must
+                    // neither prompt it nor be driven as this client.
+                    if let Ok(mut new_conn) =
+                        new_ep.connect_pinned_to(current_addr, Some(&pid_bg)).await
+                    {
                         let hello_retry = ControlFrame::Hello {
                             version: ProtocolVersion::current(),
                             peer_id: identity.fingerprint().peer_id(),
@@ -2016,15 +2340,33 @@ impl ServerHub {
                                     &reconnect_monitors,
                                 );
                             }
-                            if let Some(frame) = state_bg.desk_layout_update_for(&pid_bg) {
+                            if let Some(frame) = hub_bg.desk_layout_frame(&state_bg) {
                                 let _ = new_conn.send_control(&frame).await;
                             }
+                        }
+                        if hello_ok && stop_reconnect.load(Ordering::Acquire) {
+                            // Disconnected/superseded while this
+                            // reconnect was dialling or awaiting host
+                            // approval: do not resurrect a zombie
+                            // session the hub no longer registers
+                            // (its clipboard/desk/edge traffic would
+                            // still be honoured under this peer id).
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                new_conn.send_fast_control(FastControlMsg::Goodbye {
+                                    reason: GoodbyeReason::IntentionalDisconnect,
+                                }),
+                            )
+                            .await;
+                            new_conn.close_intentional_disconnect();
+                            new_ep.close();
+                            break;
                         }
                         if hello_ok {
                             active_ep = Some(new_ep);
                             active_conn = Some(new_conn);
                             connected_flag.store(true, Ordering::Release);
-                            last_hb_ms.store(now_unix_ms(), Ordering::Release);
+                            last_hb_ms.store(monotonic_ms(), Ordering::Release);
                             backoff_ms = 500;
                             link_end_kind = LinkEndKind::TransientLoss;
                             link_lost_at = None;
@@ -2042,7 +2384,7 @@ impl ServerHub {
                                     ),
                                 );
                                 if !stop_reconnect.load(Ordering::Acquire) {
-                                    hub_bg.force_return_local();
+                                    hub_bg.force_return_local_from(&pid_bg);
                                 }
                                 break;
                             }
@@ -2062,7 +2404,7 @@ impl ServerHub {
                 // remote, and restart the silence-watchdog window.
                 session_gen.fetch_add(1, Ordering::AcqRel);
                 connected_flag.store(true, Ordering::Release);
-                last_hb_ms.store(now_unix_ms(), Ordering::Release);
+                last_hb_ms.store(monotonic_ms(), Ordering::Release);
 
                 let data_chan = c.data_channel();
                 // Network sharing: announce our list to this client (and
@@ -2087,20 +2429,16 @@ impl ServerHub {
                             match ev {
                                 PeerDataEvent::Clipboard(payload) => {
                                     let dir = state_data.effective_settings().clipboard_direction;
-                                    if clipboard_allows_receive(&dir) {
-                                        let digest = hash_clipboard_payload(&payload);
-                                        if let Ok(mut prev) = hub_data.last_clipboard_hash.lock() {
-                                            *prev = Some(digest);
-                                        }
-                                        if let Ok(mut clip_guard) =
-                                            hub_data.clipboard_backend.lock()
-                                            && let Some(clip) = clip_guard.as_mut()
-                                        {
-                                            let _ = clip.apply_remote(&payload);
-                                        }
-                                    }
                                     if clipboard_allows_send(&dir) {
                                         hub_data.broadcast_clipboard(&payload, Some(&pid_data));
+                                    }
+                                    if clipboard_allows_receive(&dir) {
+                                        apply_remote_clipboard(
+                                            Arc::clone(&hub_data.clipboard_backend),
+                                            Arc::clone(&hub_data.last_clipboard_hash),
+                                            payload,
+                                        )
+                                        .await;
                                     }
                                 }
                                 PeerDataEvent::ShareStream(stream) => {
@@ -2178,11 +2516,13 @@ impl ServerHub {
 
                 loop {
                     let flush_wait = motion_coalescer.next_flush_ms().map(|deadline| {
-                        Duration::from_millis(deadline.saturating_sub(now_unix_ms()))
+                        Duration::from_millis(deadline.saturating_sub(monotonic_ms()))
                     });
                     // Biased: ordered control and inbound acks are never stuck
                     // behind motion; motion itself is latest-only, so serving
-                    // it last loses nothing.
+                    // it last loses nothing — except before a mouse button,
+                    // where the pending motion is flushed first (below) so
+                    // the click cannot overtake its own positioning motion.
                     tokio::select! {
                         biased;
                         _ = heartbeat.tick() => {
@@ -2194,6 +2534,47 @@ impl ServerHub {
                         Some(cmd) = rx.recv() => {
                             match cmd {
                                 PeerOutbound::Control(msg) => {
+                                    if matches!(
+                                        msg,
+                                        FastControlMsg::MouseButtonEvent { .. }
+                                    ) {
+                                        // Flush the latest motion ahead of
+                                        // the button, bypassing the 2 ms
+                                        // coalescing window: datagrams are
+                                        // not ordered against the control
+                                        // stream, and a click that arrives
+                                        // before its positioning motion
+                                        // lands at the stale cursor spot.
+                                        let now_ms = monotonic_ms();
+                                        let mut to_send = motion_slot
+                                            .take()
+                                            .and_then(|d| {
+                                                motion_coalescer.offer(now_ms, d)
+                                            });
+                                        if to_send.is_none() {
+                                            to_send =
+                                                motion_coalescer.flush_now(now_ms);
+                                        }
+                                        if let Some(datagram) = to_send
+                                            && c.send_motion_datagram(&datagram).is_err()
+                                        {
+                                            motion_send_failures =
+                                                motion_send_failures.saturating_add(1);
+                                            if is_log_worthy_count(motion_send_failures) {
+                                                log_line(
+                                                    LogLevel::Warn,
+                                                    "session",
+                                                    &format!(
+                                                        "motion datagram send to {pid_bg} failed (total={motion_send_failures})"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        motion_coalesced.store(
+                                            motion_coalescer.coalesced_count(),
+                                            Ordering::Release,
+                                        );
+                                    }
                                     if c.send_fast_control(msg).await.is_err() {
                                         break;
                                     }
@@ -2323,7 +2704,7 @@ impl ServerHub {
                             // fail-safe must not fire while EdgeHits /
                             // EnterAcks are flowing.
                             if matches!(inbound, Ok(PeerHotEvent::Control(_))) {
-                                last_hb_ms.store(now_unix_ms(), Ordering::Release);
+                                last_hb_ms.store(monotonic_ms(), Ordering::Release);
                             }
                             match inbound {
                                 Ok(PeerHotEvent::Control(ControlFrame::EdgeHit { entry_seq, monitor_id, edge, norm_pos_q16 })) => {
@@ -2331,7 +2712,10 @@ impl ServerHub {
                                 }
                                 Ok(PeerHotEvent::Control(ControlFrame::Heartbeat { echo_ms, .. })) => {
                                     let now = now_unix_ms();
-                                    last_hb_ms.store(now, Ordering::Release);
+                                    // Liveness stamp is monotonic (see
+                                    // the silence fail-safe); `now` is
+                                    // only for the wire echo/RTT math.
+                                    last_hb_ms.store(monotonic_ms(), Ordering::Release);
                                     if echo_ms > 0 && now >= echo_ms {
                                         let rtt_micros = now.saturating_sub(echo_ms).saturating_mul(1000);
                                         rtt_us.store(rtt_micros, Ordering::Release);
@@ -2349,31 +2733,56 @@ impl ServerHub {
                                     break;
                                 }
                                 Ok(PeerHotEvent::Control(ControlFrame::DeskLayoutUpdate { stamp, placements })) => {
-                                    // Peer rearranged the desk (or this
-                                    // is its initial sync): apply if
-                                    // newer, answer with ours if stale
-                                    // so both sides converge. Applying
-                                    // never re-broadcasts (no echo).
+                                    // Client rearranged the desk (or
+                                    // this is its initial sync): apply
+                                    // if newer and relay to the other
+                                    // clients so the whole desk
+                                    // converges; answer with ours if
+                                    // stale. The relay excludes the
+                                    // sender, so it cannot echo.
                                     let outcome = state_bg.apply_remote_desk_layout(&pid_bg, stamp, &placements);
                                     log_line(
                                         LogLevel::Info,
                                         "session",
                                         &format!("desk layout update from {pid_bg}: {outcome:?}"),
                                     );
-                                    if outcome == DeskLayoutApplyOutcome::Stale
-                                        && let Some(frame) = state_bg.desk_layout_update_for(&pid_bg)
-                                    {
-                                        let _ = hub_bg.queue_desk_layout(&pid_bg, frame);
+                                    match outcome {
+                                        DeskLayoutApplyOutcome::Applied => {
+                                            hub_bg.broadcast_desk_layout_except(
+                                                &state_bg,
+                                                Some(&pid_bg),
+                                            );
+                                        }
+                                        DeskLayoutApplyOutcome::Stale => {
+                                            if let Some(frame) =
+                                                hub_bg.desk_layout_frame(&state_bg)
+                                            {
+                                                let _ = hub_bg
+                                                    .queue_desk_layout(&pid_bg, frame);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 Ok(_) => {}
                                 Err(_) => break,
                             }
                         }
-                        () = motion_slot.notify.notified() => {
+                        // State-checked wakeup: a bare `notified()`
+                        // wakeup is lost if this biased select picks
+                        // another ready branch first and drops the
+                        // notified future, stranding the final motion
+                        // datagram in the slot until the next publish.
+                        // Checking the slot first makes the branch
+                        // ready whenever motion is actually waiting.
+                        () = async {
+                            if !motion_slot.has_pending() {
+                                motion_slot.notify.notified().await;
+                            }
+                        } => {
                             if let Some(datagram) = motion_slot.take()
                                 && let Some(to_send) =
-                                    motion_coalescer.offer(now_unix_ms(), datagram)
+                                    motion_coalescer.offer(monotonic_ms(), datagram)
                                 && c.send_motion_datagram(&to_send).is_err()
                             {
                                 motion_send_failures =
@@ -2399,7 +2808,7 @@ impl ServerHub {
                                 None => std::future::pending().await,
                             }
                         } => {
-                            if let Some(to_send) = motion_coalescer.flush_due(now_unix_ms())
+                            if let Some(to_send) = motion_coalescer.flush_due(monotonic_ms())
                                 && c.send_motion_datagram(&to_send).is_err()
                             {
                                 motion_send_failures =
@@ -2441,7 +2850,7 @@ impl ServerHub {
                     );
                     if !stop_reconnect.load(Ordering::Acquire) {
                         hub_bg.gate_record_intentional_disconnect(&pid_bg);
-                        hub_bg.force_return_local();
+                        hub_bg.force_return_local_from(&pid_bg);
                     }
                 }
                 // Intentional local end: tell the peer explicitly
@@ -2485,7 +2894,7 @@ impl ServerHub {
                 // jump the remote cursor by stale cumulative distance.
                 motion_slot.clear();
                 motion_coalescer.clear_pending();
-                // Deliberately NOT force_return_local() here: if the link
+                // Deliberately NOT force-returning local here: if the link
                 // reconnects within the silence window, the capture loop
                 // resyncs EnterScreen and the session continues seamlessly.
                 // The silence watchdog returns control locally if it does not.
@@ -2517,7 +2926,7 @@ impl ServerHub {
             };
             if removed_own {
                 // Supervisor ended (disconnect / goodbye / refusal /
-                // reconnect window expired): free the one-to-one slot
+                // reconnect window expired): free its session slot
                 // so a new connection can prompt instead of being
                 // busy-rejected forever.
                 hub_bg.gate_clear_session(&pid_bg);
@@ -2651,6 +3060,105 @@ fn local_monitors_or_fallback() -> Vec<MonitorSpec> {
     }]
 }
 
+/// Injects one (smoothed) cursor step and reports an outer edge hit if
+/// the step pushed the cursor against a screen edge. Shared by the
+/// motion-datagram path, the smoothing tick, and the pre-click flush so
+/// edge behaviour is identical however the step was produced.
+/// `report_edge` is `false` for the pre-click flush: the click must be
+/// injected at the flushed position before any crossing is signalled;
+/// the next motion/tick step reports the edge if still pushing.
+#[allow(clippy::too_many_arguments)]
+async fn inject_cursor_step(
+    injector: &mut (dyn InputInjectionBackend + Send),
+    conn: &mut PeerConnection,
+    local_monitors: &[MonitorSpec],
+    primary: MonitorSpec,
+    active_entry_seq: u64,
+    last_edge_hit: &mut Option<(ScreenEdge, u64, u64)>,
+    inject_failures: &mut u64,
+    dx: i32,
+    dy: i32,
+    report_edge: bool,
+) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let move_result = injector.move_cursor_delta(dx, dy);
+    if let Err(err) = &move_result {
+        *inject_failures = inject_failures.saturating_add(1);
+        if is_log_worthy_count(*inject_failures) {
+            log_line(
+                LogLevel::Warn,
+                "session",
+                &format!(
+                    "cursor move injection failed: {err} (total={})",
+                    *inject_failures
+                ),
+            );
+        }
+    }
+    if !report_edge {
+        return;
+    }
+    if let Ok((mon_id, nx, ny)) = move_result {
+        let cur_mon = local_monitors
+            .iter()
+            .find(|m| m.id == mon_id)
+            .copied()
+            .unwrap_or(primary);
+        let w = (cur_mon.phys_width as i32).max(1);
+        let h = (cur_mon.phys_height as i32).max(1);
+        let edge_hit = if nx <= 0
+            && dx < 0
+            && ny > CORNER_DEAD_ZONE_PX
+            && ny < h - CORNER_DEAD_ZONE_PX
+        {
+            Some((
+                ScreenEdge::Left,
+                ((ny.clamp(0, h) as u64) * 65535 / (h as u64)) as u16,
+            ))
+        } else if nx >= w - 2 && dx > 0 && ny > CORNER_DEAD_ZONE_PX && ny < h - CORNER_DEAD_ZONE_PX
+        {
+            Some((
+                ScreenEdge::Right,
+                ((ny.clamp(0, h) as u64) * 65535 / (h as u64)) as u16,
+            ))
+        } else if ny <= 0 && dy < 0 && nx > CORNER_DEAD_ZONE_PX && nx < w - CORNER_DEAD_ZONE_PX {
+            Some((
+                ScreenEdge::Top,
+                ((nx.clamp(0, w) as u64) * 65535 / (w as u64)) as u16,
+            ))
+        } else if ny >= h - 2 && dy > 0 && nx > CORNER_DEAD_ZONE_PX && nx < w - CORNER_DEAD_ZONE_PX
+        {
+            Some((
+                ScreenEdge::Bottom,
+                ((nx.clamp(0, w) as u64) * 65535 / (w as u64)) as u16,
+            ))
+        } else {
+            None
+        };
+        if let Some((edge, norm)) = edge_hit {
+            let now_ms = now_unix_ms();
+            let due = last_edge_hit.is_none_or(|(last_edge, last_seq, last_ms)| {
+                last_edge != edge
+                    || last_seq != active_entry_seq
+                    || now_ms.saturating_sub(last_ms) >= 50
+            });
+            if due {
+                *last_edge_hit = Some((edge, active_entry_seq, now_ms));
+                let _ = conn
+                    .send_fast_control(FastControlMsg::EdgeHit {
+                        entry_seq: active_entry_seq,
+                        monitor_id: mon_id,
+                        edge,
+                        norm_pos_q16: norm,
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
 /// Runs the live Client session: injects mouse/scroll/clicks/keys, reports ALL 4 outer edge hits
 /// for `1 <-> 2 <-> 3` chaining, syncs clipboard bidirectionally, receives verified files,
 /// and pops the desktop-wide always-on-top `Identify` overlay window when requested.
@@ -2662,6 +3170,23 @@ pub(crate) async fn run_client_session(
     state: DaemonIpcState,
     app: AppHandle,
 ) {
+    // Defence in depth: the session must belong to the fingerprint
+    // that was approved and claimed the inbound slot. A mismatch
+    // would attribute injected input, desk edits and shares to the
+    // wrong system; free the claimed slot and refuse.
+    let actual_peer_id = conn.peer_fingerprint().to_hex()[..32].to_owned();
+    if !peer_id_hex.eq_ignore_ascii_case(&actual_peer_id) {
+        log_line(
+            LogLevel::Warn,
+            "session",
+            &format!(
+                "inbound session identity mismatch: expected {peer_id_hex}, certificate is {actual_peer_id}; refusing"
+            ),
+        );
+        hub.gate_clear_session(&actual_peer_id);
+        conn.close();
+        return;
+    }
     let (mut stop_rx, inbound_generation, mut desk_rx) = hub.register_inbound_client(&peer_id_hex);
     let local_monitors = local_monitors_or_fallback();
     let local_name = identity.display_name().to_owned();
@@ -2678,7 +3203,7 @@ pub(crate) async fn run_client_session(
         return;
     };
     if conn.send_control(&hello).await.is_err() {
-        // Free the one-to-one slot + inbound registry on every exit
+        // Free the inbound slot + registry on every exit
         // path, or all future connections busy-reject forever.
         hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
         return;
@@ -2780,15 +3305,12 @@ pub(crate) async fn run_client_session(
                         if clipboard_allows_receive(
                             &state_rx.effective_settings().clipboard_direction,
                         ) {
-                            let digest = hash_clipboard_payload(&payload);
-                            if let Ok(mut prev) = hash_rx.lock() {
-                                *prev = Some(digest);
-                            }
-                            if let Ok(mut guard) = clip_rx.lock()
-                                && let Some(clip) = guard.as_mut()
-                            {
-                                let _ = clip.apply_remote(&payload);
-                            }
+                            apply_remote_clipboard(
+                                Arc::clone(&clip_rx),
+                                Arc::clone(&hash_rx),
+                                payload,
+                            )
+                            .await;
                         }
                     }
                     PeerDataEvent::ShareStream(stream) => {
@@ -2859,17 +3381,58 @@ pub(crate) async fn run_client_session(
         })
     };
 
-    let mut clip_tick = tokio::time::interval(Duration::from_millis(300));
-    clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Local clipboard watcher on its own OS thread: polling used
+    // to be a tick branch of the injection `select!` below, so a
+    // blocking clipboard read (full image copy + hash every 300 ms)
+    // directly delayed mouse/keyboard injection. The sequence
+    // gate makes unchanged ticks cheap, but a changed image is
+    // still megabytes of blocking work that must not share the
+    // hot loop. Stopped via `clip_stop` when the session ends.
+    let clip_stop = Arc::new(AtomicBool::new(false));
+    {
+        let clip_stop = Arc::clone(&clip_stop);
+        let clip_backend = Arc::clone(&clip_backend);
+        let last_clip_hash = Arc::clone(&last_clip_hash);
+        let data_chan = data_chan.clone();
+        let state = state.clone();
+        let spawned = std::thread::Builder::new()
+            .name("driftpad-clipboard".to_owned())
+            .spawn(move || {
+                while !clip_stop.load(Ordering::Acquire) {
+                    if clipboard_allows_send(&state.effective_settings().clipboard_direction)
+                        && let Some(payload) = poll_local_clipboard(&clip_backend, &last_clip_hash)
+                        && !clip_stop.load(Ordering::Acquire)
+                    {
+                        let dc = data_chan.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = dc.send_clipboard(&payload).await;
+                        });
+                    }
+                    std::thread::sleep(CLIPBOARD_POLL_INTERVAL);
+                }
+            });
+        if spawned.is_err() {
+            log_line(
+                LogLevel::Warn,
+                "session",
+                "clipboard watcher thread failed to start; clipboard send disabled for this session",
+            );
+        }
+    }
 
     let mut active_remote = false;
     let mut active_entry_seq: u64 = 0;
     let mut has_prev_motion = false;
     let mut last_seq: u32 = 0;
-    let mut prev_x: i64 = 0;
-    let mut prev_y: i64 = 0;
     let mut prev_sx: i32 = 0;
     let mut prev_sy: i32 = 0;
+    // Receiver smoothing: interpolate toward the latest cumulative
+    // target only (no overshoot, no prediction). `smoothing_deadline`
+    // arms a tick while interpolation is unfinished and no new
+    // datagram is arriving to drive it.
+    let mut smoother = MotionSmoother::new();
+    let mut smoothing_deadline: Option<tokio::time::Instant> = None;
+    let mut motion_drained: u64 = 0;
     // Diagnostics: input that arrived while this client did not believe it
     // was the active remote, self-heals, and injection failures. Counted
     // and log-rate-limited instead of silently discarded.
@@ -2879,7 +3442,7 @@ pub(crate) async fn run_client_session(
     let mut stale_enters: u64 = 0;
     let mut stale_leaves: u64 = 0;
     // EdgeHit rate limit: pushing against an edge generates a hit per
-    // motion datagram (up to 250/s); the server only needs a repeat
+    // motion datagram (up to 500/s); the server only needs a repeat
     // every ~50 ms to honour a deliberate push after its grace window.
     // Flooding the control stream with hits also queued stale hits
     // that could bounce a later entry.
@@ -2926,28 +3489,85 @@ pub(crate) async fn run_client_session(
                     break;
                 }
             }
+            () = tokio::time::sleep_until(
+                smoothing_deadline.unwrap_or_else(tokio::time::Instant::now),
+            ), if smoothing_deadline.is_some() => {
+                smoothing_deadline = None;
+                if active_remote {
+                    let (dx, dy) = smoother.tick(monotonic_ms());
+                    inject_cursor_step(
+                        &mut *injector,
+                        &mut conn,
+                        &local_monitors,
+                        primary,
+                        active_entry_seq,
+                        &mut last_edge_hit,
+                        &mut inject_failures,
+                        dx,
+                        dy,
+                        true,
+                    )
+                    .await;
+                    if !smoother.is_settled() {
+                        smoothing_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(MOTION_SMOOTHING_TICK_MS),
+                        );
+                    }
+                }
+            }
             inbound = conn.recv_next_hot_input() => {
                 match inbound {
-                    Ok(PeerHotEvent::Motion(d)) => {
+                    Ok(PeerHotEvent::Motion(first)) => {
+                        // Drain-to-latest: any datagrams already queued
+                        // behind this one (network burst, or this loop
+                        // was busy injecting/sending) are superseded
+                        // cumulative counters — keep only the newest and
+                        // drop the rest instead of replaying stale
+                        // positions. Bounded so a flood cannot starve
+                        // ordered control; scroll totals are preserved
+                        // because the newest datagram carries them.
+                        let mut d = first;
+                        let mut drained_now: u64 = 0;
+                        for _ in 0..MAX_MOTION_DRAIN_PER_RECV {
+                            match conn.try_recv_motion_datagram() {
+                                Some(Ok(candidate)) => {
+                                    drained_now = drained_now.saturating_add(1);
+                                    d = newer_motion_datagram(d, candidate);
+                                }
+                                // Malformed datagram or closed link:
+                                // process the latest good one; the next
+                                // blocking receive surfaces a fatal error.
+                                Some(Err(_)) | None => break,
+                            }
+                        }
+                        if drained_now > 0 {
+                            motion_drained = motion_drained.saturating_add(drained_now);
+                            if is_log_worthy_count(motion_drained) {
+                                log_line(
+                                    LogLevel::Info,
+                                    "session",
+                                    &format!(
+                                        "drained {drained_now} superseded motion datagram(s) to latest (total drained={motion_drained})"
+                                    ),
+                                );
+                            }
+                        }
                         if !has_prev_motion {
                             has_prev_motion = true;
                             last_seq = d.seq;
-                            prev_x = d.acc_x;
-                            prev_y = d.acc_y;
                             prev_sx = d.acc_scroll_x;
                             prev_sy = d.acc_scroll_y;
+                            smoother.reset_to(d.acc_x, d.acc_y, monotonic_ms());
+                            smoothing_deadline = None;
                             continue;
                         }
                         if !MotionDatagram::is_newer_seq(d.seq, last_seq) {
                             continue;
                         }
-                        let dx = (d.acc_x - prev_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                        let dy = (d.acc_y - prev_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                         let sdx = d.acc_scroll_x.wrapping_sub(prev_sx);
                         let sdy = d.acc_scroll_y.wrapping_sub(prev_sy);
                         last_seq = d.seq;
-                        prev_x = d.acc_x;
-                        prev_y = d.acc_y;
                         prev_sx = d.acc_scroll_x;
                         prev_sy = d.acc_scroll_y;
 
@@ -2956,6 +3576,8 @@ pub(crate) async fn run_client_session(
                             // was lost or this session restarted. The server's
                             // EnterAck retry/resync repairs this; count it so
                             // the failure is visible instead of silent.
+                            smoother.reset_to(d.acc_x, d.acc_y, monotonic_ms());
+                            smoothing_deadline = None;
                             inactive_motion_drops = inactive_motion_drops.saturating_add(1);
                             if is_log_worthy_count(inactive_motion_drops) {
                                 log_line(
@@ -2968,60 +3590,31 @@ pub(crate) async fn run_client_session(
                             }
                             continue;
                         }
-                        let move_result =
-                            (dx != 0 || dy != 0).then(|| injector.move_cursor_delta(dx, dy));
-                        if let Some(Err(err)) = &move_result {
-                            inject_failures = inject_failures.saturating_add(1);
-                            if is_log_worthy_count(inject_failures) {
-                                log_line(
-                                    LogLevel::Warn,
-                                    "session",
-                                    &format!(
-                                        "cursor move injection failed: {err} (total={inject_failures})"
-                                    ),
-                                );
-                            }
-                        }
-                        if let Some(Ok((mon_id, nx, ny))) = move_result
-                        {
-                            let cur_mon = local_monitors
-                                .iter()
-                                .find(|m| m.id == mon_id)
-                                .copied()
-                                .unwrap_or(primary);
-                            let w = (cur_mon.phys_width as i32).max(1);
-                            let h = (cur_mon.phys_height as i32).max(1);
-                            let edge_hit = if nx <= 0 && dx < 0 && ny > CORNER_DEAD_ZONE_PX && ny < h - CORNER_DEAD_ZONE_PX {
-                                Some((ScreenEdge::Left, ((ny.clamp(0, h) as u64) * 65535 / (h as u64)) as u16))
-                            } else if nx >= w - 2 && dx > 0 && ny > CORNER_DEAD_ZONE_PX && ny < h - CORNER_DEAD_ZONE_PX {
-                                Some((ScreenEdge::Right, ((ny.clamp(0, h) as u64) * 65535 / (h as u64)) as u16))
-                            } else if ny <= 0 && dy < 0 && nx > CORNER_DEAD_ZONE_PX && nx < w - CORNER_DEAD_ZONE_PX {
-                                Some((ScreenEdge::Top, ((nx.clamp(0, w) as u64) * 65535 / (w as u64)) as u16))
-                            } else if ny >= h - 2 && dy > 0 && nx > CORNER_DEAD_ZONE_PX && nx < w - CORNER_DEAD_ZONE_PX {
-                                Some((ScreenEdge::Bottom, ((nx.clamp(0, w) as u64) * 65535 / (w as u64)) as u16))
-                            } else {
-                                None
-                            };
-                            if let Some((edge, norm)) = edge_hit {
-                                let now_ms = now_unix_ms();
-                                let due = last_edge_hit.is_none_or(|(last_edge, last_seq, last_ms)| {
-                                    last_edge != edge
-                                        || last_seq != active_entry_seq
-                                        || now_ms.saturating_sub(last_ms) >= 50
-                                });
-                                if due {
-                                    last_edge_hit = Some((edge, active_entry_seq, now_ms));
-                                    let _ = conn
-                                        .send_fast_control(FastControlMsg::EdgeHit {
-                                            entry_seq: active_entry_seq,
-                                            monitor_id: mon_id,
-                                            edge,
-                                            norm_pos_q16: norm,
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
+                        // Smooth toward the latest cumulative target
+                        // only: step is a fraction of the remaining
+                        // distance, never past it (no overshoot, no
+                        // prediction). The tick branch finishes the
+                        // interpolation if no newer datagram arrives.
+                        // Scroll below stays immediate/discrete.
+                        let (dx, dy) =
+                            smoother.on_target(d.acc_x, d.acc_y, monotonic_ms());
+                        inject_cursor_step(
+                            &mut *injector,
+                            &mut conn,
+                            &local_monitors,
+                            primary,
+                            active_entry_seq,
+                            &mut last_edge_hit,
+                            &mut inject_failures,
+                            dx,
+                            dy,
+                            true,
+                        )
+                        .await;
+                        smoothing_deadline = (!smoother.is_settled()).then(|| {
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(MOTION_SMOOTHING_TICK_MS)
+                        });
                         if (sdx != 0 || sdy != 0)
                             && let Err(err) = injector.inject_scroll(sdx, sdy)
                         {
@@ -3050,6 +3643,8 @@ pub(crate) async fn run_client_session(
                                     active_remote = true;
                                     active_entry_seq = entry_seq;
                                     has_prev_motion = false;
+                                    smoother.reset();
+                                    smoothing_deadline = None;
                                     let target_mon =
                                         if local_monitors.iter().any(|m| m.id == monitor_id) {
                                             monitor_id
@@ -3128,6 +3723,8 @@ pub(crate) async fn run_client_session(
                                 active_remote = false;
                                 has_prev_motion = false;
                                 last_edge_hit = None;
+                                smoother.reset();
+                                smoothing_deadline = None;
                                 let _ = injector.release_all();
                             }
                         }
@@ -3135,6 +3732,8 @@ pub(crate) async fn run_client_session(
                             active_remote = false;
                             has_prev_motion = false;
                             last_edge_hit = None;
+                            smoother.reset();
+                            smoothing_deadline = None;
                             let _ = injector.release_all();
                         }
                         ControlFrame::KeyEvent { usage, pressed } => {
@@ -3188,6 +3787,72 @@ pub(crate) async fn run_client_session(
                                     ),
                                 );
                             }
+                            // Drain any motion datagrams already
+                            // buffered behind this button (the hot
+                            // select may have picked the control
+                            // frame first; datagrams are not ordered
+                            // against the control stream). Without
+                            // this, the flush below only reaches the
+                            // last *processed* target and the click
+                            // lands behind the hand, with the real
+                            // motion arriving after the click.
+                            let mut step = (0, 0);
+                            let mut latest: Option<MotionDatagram> = None;
+                            for _ in 0..MAX_MOTION_DRAIN_PER_RECV {
+                                match conn.try_recv_motion_datagram() {
+                                    Some(Ok(candidate)) => {
+                                        latest = Some(match latest {
+                                            Some(current) => {
+                                                newer_motion_datagram(current, candidate)
+                                            }
+                                            None => candidate,
+                                        });
+                                    }
+                                    Some(Err(_)) | None => break,
+                                }
+                            }
+                            if let Some(d) = latest {
+                                if !has_prev_motion {
+                                    has_prev_motion = true;
+                                    last_seq = d.seq;
+                                    prev_sx = d.acc_scroll_x;
+                                    prev_sy = d.acc_scroll_y;
+                                    smoother.reset_to(d.acc_x, d.acc_y, monotonic_ms());
+                                } else if MotionDatagram::is_newer_seq(d.seq, last_seq) {
+                                    let sdx = d.acc_scroll_x.wrapping_sub(prev_sx);
+                                    let sdy = d.acc_scroll_y.wrapping_sub(prev_sy);
+                                    last_seq = d.seq;
+                                    prev_sx = d.acc_scroll_x;
+                                    prev_sy = d.acc_scroll_y;
+                                    step =
+                                        smoother.on_target(d.acc_x, d.acc_y, monotonic_ms());
+                                    if (sdx != 0 || sdy != 0)
+                                        && injector.inject_scroll(sdx, sdy).is_err()
+                                    {
+                                        inject_failures =
+                                            inject_failures.saturating_add(1);
+                                    }
+                                }
+                            }
+                            // Land exactly on the latest motion target
+                            // before clicking: interpolation must never
+                            // make a click land behind the hand.
+                            let (flush_dx, flush_dy) = smoother.flush();
+                            let (fdx, fdy) = (step.0 + flush_dx, step.1 + flush_dy);
+                            smoothing_deadline = None;
+                            inject_cursor_step(
+                                &mut *injector,
+                                &mut conn,
+                                &local_monitors,
+                                primary,
+                                active_entry_seq,
+                                &mut last_edge_hit,
+                                &mut inject_failures,
+                                fdx,
+                                fdy,
+                                false,
+                            )
+                            .await;
                             if let Err(err) = injector.inject_button(button, pressed) {
                                 inject_failures = inject_failures.saturating_add(1);
                                 if is_log_worthy_count(inject_failures) {
@@ -3251,39 +3916,52 @@ pub(crate) async fn run_client_session(
                     Err(_) => break,
                 }
             }
-            _ = clip_tick.tick() => {
-                if !clipboard_allows_send(&state.effective_settings().clipboard_direction) {
-                    continue;
-                }
-                let maybe_payload = clip_backend
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().and_then(|c| c.poll_change().ok().flatten()));
-                if let Some(payload) = maybe_payload {
-                    let digest = hash_clipboard_payload(&payload);
-                    let changed = last_clip_hash.lock().is_ok_and(|mut prev| {
-                        if *prev == Some(digest) {
-                            false
-                        } else {
-                            *prev = Some(digest);
-                            true
-                        }
-                    });
-                    if changed {
-                        let dc = data_chan.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = dc.send_clipboard(&payload).await;
-                        });
-                    }
-                }
-            }
         }
     }
 
+    clip_stop.store(true, Ordering::Release);
     client_data_task.abort();
     share_connected.store(false, Ordering::Release);
     hub.shares().unregister_link(&peer_id_hex, share_link_gen);
 
     let _ = injector.release_all();
     hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
+}
+
+#[cfg(test)]
+mod force_local_tests {
+    use super::ForceLocalRequests;
+
+    #[test]
+    fn targeted_requests_accumulate_across_clients() {
+        // Disconnect C, then B, before the capture loop ticks: the
+        // cursor on C must still return local (the old single slot
+        // kept only B's request and stranded it on the dead peer).
+        let mut req = ForceLocalRequests::default();
+        req.request_from("client-c");
+        req.request_from("client-b");
+        assert!(req.take_applies(Some("client-c")));
+        // Consumed: a later tick does not re-fire.
+        assert!(!req.take_applies(Some("client-c")));
+    }
+
+    #[test]
+    fn targeted_request_ignores_other_clients() {
+        let mut req = ForceLocalRequests::default();
+        req.request_from("client-c");
+        assert!(!req.take_applies(Some("client-b")));
+        assert!(!req.take_applies(None));
+    }
+
+    #[test]
+    fn panic_dominates_targeted_requests() {
+        let mut req = ForceLocalRequests::default();
+        req.request_from("client-c");
+        req.request_panic();
+        req.request_from("client-b");
+        assert!(req.take_applies(Some("client-b")));
+        let mut req = ForceLocalRequests::default();
+        req.request_panic();
+        assert!(req.take_applies(None));
+    }
 }

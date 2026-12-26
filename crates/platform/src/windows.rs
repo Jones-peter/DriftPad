@@ -18,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, FillRect, FrameRect, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
@@ -1068,12 +1069,64 @@ unsafe extern "system" fn raw_input_wnd_proc(
     }
 }
 
+/// Requested Windows timer resolution while capture or injection is
+/// active. The default ~15.6 ms scheduler tick would make the
+/// session's 2 ms motion-coalescer flush sleep (controlling side)
+/// and 4 ms smoothing tick sleep (controlled side) overshoot by up
+/// to a full tick, turning both into visible cursor lag.
+const TIMER_RESOLUTION_MS: u32 = 1;
+
+/// RAII guard for `timeBeginPeriod`/`timeEndPeriod`: raises this
+/// process's timer resolution to [`TIMER_RESOLUTION_MS`] for the
+/// capture/session lifetime and restores it on drop, so the finer
+/// tick (and its power cost) never outlives capture. Windows
+/// refcounts period requests per process, and the begin/end pair is
+/// always matched: `timeEndPeriod` runs only if the begin succeeded
+/// (`TIMERR_NOERROR` == 0).
+#[derive(Debug)]
+struct TimerResolutionGuard {
+    active: bool,
+}
+
+impl TimerResolutionGuard {
+    fn begin() -> Self {
+        #[allow(unsafe_code)]
+        // SAFETY: `timeBeginPeriod` takes a plain period value and is
+        // documented as callable from any thread; failure is reported
+        // via the return code, which gates the matching end call.
+        let active = unsafe { timeBeginPeriod(TIMER_RESOLUTION_MS) } == 0;
+        if !active {
+            eprintln!(
+                "driftpad: timeBeginPeriod({TIMER_RESOLUTION_MS}) failed; motion flush timing may overshoot"
+            );
+        }
+        Self { active }
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[allow(unsafe_code)]
+            // SAFETY: Pairs the successful `timeBeginPeriod` in
+            // `begin` with the identical period value, exactly once.
+            unsafe {
+                let _ = timeEndPeriod(TIMER_RESOLUTION_MS);
+            }
+        }
+    }
+}
+
 /// Windows low-level hook + Raw Input capture backend running on a high-priority message pump thread.
 #[derive(Debug)]
 pub struct WindowsCaptureBackend {
     thread_id: AtomicU32,
     worker: Option<JoinHandle<()>>,
     monitors: WindowsMonitorBackend,
+    // Dropped after `Drop::drop` joins the hook thread (fields drop
+    // after the explicit impl), so the 1 ms tick covers the whole
+    // capture lifetime and is restored only once capture is gone.
+    _timer_resolution: TimerResolutionGuard,
 }
 
 impl WindowsCaptureBackend {
@@ -1086,6 +1139,9 @@ impl WindowsCaptureBackend {
         if CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(PlatformError::HookFailure);
         }
+        // Held for the backend's lifetime; dropped (restoring the
+        // default timer resolution) on every failure path below.
+        let timer_resolution = TimerResolutionGuard::begin();
         HOOK_RING.clear();
         SUPPRESS_LOCAL.store(false, Ordering::Release);
         // Clear any stale clip/hide a previous capture instance in
@@ -1109,6 +1165,7 @@ impl WindowsCaptureBackend {
                 thread_id: AtomicU32::new(tid),
                 worker: Some(handle),
                 monitors: WindowsMonitorBackend::new(),
+                _timer_resolution: timer_resolution,
             }),
             _ => {
                 let _ = handle.join();
@@ -1371,6 +1428,13 @@ pub struct WindowsInjectionBackend {
     cached_monitors: Vec<MonitorSpec>,
     virtual_bounds: (i32, i32, i32, i32),
     last_monitor_refresh: Instant,
+    // The controlled machine may never start capture (no outbound
+    // session), so the capture backend's timer guard cannot cover
+    // it: without this, the receiver's 4 ms smoothing tick sleep
+    // overshoots by up to the default ~15.6 ms scheduler tick and
+    // interpolation steps arrive in visible bursts. Held for the
+    // injection/session lifetime, restored on drop.
+    _timer_resolution: TimerResolutionGuard,
 }
 
 impl Default for WindowsInjectionBackend {
@@ -1392,6 +1456,7 @@ impl WindowsInjectionBackend {
             cached_monitors: initial,
             virtual_bounds: bounds,
             last_monitor_refresh: Instant::now(),
+            _timer_resolution: TimerResolutionGuard::begin(),
         }
     }
 

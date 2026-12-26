@@ -52,6 +52,9 @@ interface HomePageProps {
 
 type DeviceFilter = "all" | "online" | "offline";
 
+/** Mirrors the backend cap (driftpad_net::MAX_OUTBOUND_CLIENTS). */
+const MAX_CONTROLLED_SYSTEMS = 8;
+
 function formatPlatform(os: string): string {
   const known: Record<string, string> = {
     windows: "Windows",
@@ -81,7 +84,10 @@ export function HomePage({
   const [manualIpInput, setManualIpInput] = useState("");
   const [showManualIp, setShowManualIp] = useState(false);
   const [showManualConnect, setShowManualConnect] = useState(false);
-  const [connectingKey, setConnectingKey] = useState<string | null>(null);
+  // Multi-client: connects to different systems may run in parallel
+  // (each waits on its own approval), so track them per source key.
+  const [connectingKeys, setConnectingKeys] = useState<ReadonlySet<string>>(new Set());
+  const [disconnectingKeys, setDisconnectingKeys] = useState<ReadonlySet<string>>(new Set());
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const [deviceQuery, setDeviceQuery] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>("all");
@@ -97,9 +103,11 @@ export function HomePage({
       }),
     [discoveredPeers, snapshot.peers, liveMetrics],
   );
-  const connectingPeerKey = connectingKey?.startsWith("device:")
-    ? connectingKey.slice("device:".length)
-    : null;
+  const connectingPeerKeys = new Set(
+    [...connectingKeys]
+      .filter((key) => key.startsWith("device:"))
+      .map((key) => key.slice("device:".length)),
+  );
   const onlineCount = radarPeers.filter(isOnlineRadarPeer).length;
 
   const visiblePeers = useMemo(() => {
@@ -154,13 +162,16 @@ export function HomePage({
       : (radarPeers.find((peer) => peer.key === confirmPeerKey) ?? null);
 
   // The confirmation only stands while that system is still online and
-  // connectable and we are free to connect; discovery polls may change both.
+  // connectable; discovery polls may change both. Already controlling
+  // other systems does not block adding another client (multi-client),
+  // only the client cap does.
+  const atClientCap = controlling.length >= MAX_CONTROLLED_SYSTEMS;
   useEffect(() => {
     if (confirmPeerKey === null) return;
-    if (!confirmPeer || !isRadarReadyPeer(confirmPeer) || isControlling) {
+    if (!confirmPeer || !isRadarReadyPeer(confirmPeer) || atClientCap) {
       setConfirmPeerKey(null);
     }
-  }, [confirmPeerKey, confirmPeer, isControlling]);
+  }, [confirmPeerKey, confirmPeer, atClientCap]);
 
   useEffect(() => {
     if (confirmPeerKey === null) return;
@@ -201,7 +212,8 @@ export function HomePage({
       onToast("warn", "Invalid connection number", t("error.invalidNumber"));
       return;
     }
-    setConnectingKey(sourceKey);
+    if (connectingKeys.has(sourceKey)) return;
+    setConnectingKeys((prev) => new Set(prev).add(sourceKey));
     try {
       // Only the manual form may use the typed fallback IP; a tapped list
       // peer must resolve through discovery or the trusted-peer address
@@ -219,12 +231,34 @@ export function HomePage({
         err instanceof Error ? err.message : "Could not reach remote computer.",
       );
     } finally {
-      setConnectingKey(null);
+      setConnectingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(sourceKey);
+        return next;
+      });
     }
   };
 
-  const deviceStatusText = (peer: RadarPeer, sessionBusy = false): string => {
-    if (connectingKey === `device:${peer.key}`) return t("home.radarConnecting");
+  // Per-system disconnect with its own pending state; other clients
+  // stay connected and their buttons stay usable.
+  const disconnectPeer = async (peerIdHex: string) => {
+    if (disconnectingKeys.has(peerIdHex)) return;
+    setDisconnectingKeys((prev) => new Set(prev).add(peerIdHex));
+    try {
+      await onDisconnectPeer(peerIdHex);
+    } catch {
+      // App.tsx surfaces the failure as a toast; keep the row usable.
+    } finally {
+      setDisconnectingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(peerIdHex);
+        return next;
+      });
+    }
+  };
+
+  const deviceStatusText = (peer: RadarPeer): string => {
+    if (connectingKeys.has(`device:${peer.key}`)) return t("home.radarConnecting");
     switch (peer.status) {
       case "connected":
         return t("home.radarConnected");
@@ -235,15 +269,17 @@ export function HomePage({
         if (peer.supportsConsentPairing === false) {
           return t("home.radarUpdateRequired");
         }
-        // Online whatever mode it advertises. Busy (in a session with
-        // another computer, or we already control one) says why it
+        // Online whatever mode it advertises. Busy (already controlled
+        // by another system, or controlling others itself) says why it
         // cannot be connected to right now, not just "Online".
-        if (peer.busy || sessionBusy) {
+        if (peer.busy) {
           return `${t("home.radarOnline")} · ${t("home.busy")}`;
         }
         return t("home.radarReady");
       case "revoked":
-        return t("home.radarRevoked");
+        return peer.busy
+          ? `${t("home.radarOnline")} · ${t("home.busy")}`
+          : t("home.radarRevoked");
       default:
         return t("home.radarOffline");
     }
@@ -260,17 +296,23 @@ export function HomePage({
   // ---- Client-connected: no radar, no connect options, disconnect only.
   if (isControlled) {
     const server = controlledBy[0] as (typeof controlledBy)[number];
+    const reconnecting = !server.connected;
     return (
       <main className="dp-home dp-home--client">
         <section className="dp-client-card" role="status">
           <span className="dp-client-art" aria-hidden="true">
-            <Mascot pose="connected" size={MASCOT_SIZE.hero} />
-            <span className="dp-status-dot dp-status-dot--on dp-client-dot" />
+            <Mascot pose={reconnecting ? "searching" : "connected"} size={MASCOT_SIZE.hero} />
+            <span
+              className={`dp-status-dot ${reconnecting ? "dp-status-dot--busy" : "dp-status-dot--on"} dp-client-dot`}
+            />
           </span>
           <h2 className="dp-client-title">
-            {t("home.connectedTo")} {server.name} {t("home.clientConnectedAs")}
+            {reconnecting ? t("home.reconnectingTo") : t("home.connectedTo")} {server.name}{" "}
+            {t("home.clientConnectedAs")}
           </h2>
-          <p className="dp-client-body">{t("home.clientConnectedBody")}</p>
+          <p className="dp-client-body">
+            {reconnecting ? t("home.clientReconnectingBody") : t("home.clientConnectedBody")}
+          </p>
           <dl className="dp-client-meta">
             <div>
               <dt>{t("home.thisComputer")}</dt>
@@ -283,7 +325,7 @@ export function HomePage({
               <dt>{t("home.connectionNumber")}</dt>
               <dd className="dp-mono">{snapshot.connection_number}</dd>
             </div>
-            {server.rttMs > 0 && (
+            {server.connected && server.rttMs > 0 && (
               <div>
                 <dt>Link</dt>
                 <dd className="dp-mono">{server.rttMs} ms</dd>
@@ -292,10 +334,44 @@ export function HomePage({
           </dl>
           <ActionButton
             variant="danger"
-            onClick={() => void onDisconnectPeer(server.peerIdHex)}
+            disabled={disconnectingKeys.has(server.peerIdHex)}
+            onClick={() => void disconnectPeer(server.peerIdHex)}
           >
-            {t("action.disconnect")}
+            {disconnectingKeys.has(server.peerIdHex)
+              ? t("home.disconnecting")
+              : t("action.disconnect")}
           </ActionButton>
+          {controlling.length > 0 && (
+            <>
+              {/* Backend forbids controlling + controlled at once, but
+                  if stale metrics ever report both, never strand the
+                  outbound clients without a disconnect. */}
+              <p className="dp-client-body">{t("home.alsoControlling")}</p>
+              <ul className="dp-device-list">
+                {controlling.map((peer) => (
+                  <li key={peer.peerIdHex} className="dp-device-row dp-device-row--connected">
+                    <span className="dp-device-text">
+                      <strong className="dp-device-name">{peer.name}</strong>
+                      <span className="dp-device-status">
+                        {peer.connected
+                          ? `${t("home.controlling")} · Screen ${peer.screenNumber}`
+                          : t("home.radarReconnecting")}
+                      </span>
+                    </span>
+                    <ActionButton
+                      size="sm"
+                      disabled={disconnectingKeys.has(peer.peerIdHex)}
+                      onClick={() => void disconnectPeer(peer.peerIdHex)}
+                    >
+                      {disconnectingKeys.has(peer.peerIdHex)
+                        ? t("home.disconnecting")
+                        : t("home.radarDisconnect")}
+                    </ActionButton>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </section>
       </main>
     );
@@ -408,8 +484,8 @@ export function HomePage({
           listening={snapshot.quic_listening}
           discoveryEnabled={snapshot.config.settings.lan_discovery_enabled}
           peers={radarPeers}
-          connectingPeerKey={connectingPeerKey}
-          connectBlocked={isControlling}
+          connectingPeerKeys={connectingPeerKeys}
+          connectBlocked={atClientCap}
           onSelectPeer={(peer) => setConfirmPeerKey(peer.key)}
         />
 
@@ -434,6 +510,49 @@ export function HomePage({
             {onlineCount} {t("home.devicesOnline")}
           </span>
         </div>
+
+        {controlling.length > 0 && (
+          <section aria-label={t("home.connectedSystems")}>
+            <div className="dp-devices-head">
+              <h3 className="dp-devices-title">
+                {t("home.connectedSystems")} ({controlling.length})
+              </h3>
+              <span className="dp-devices-online-pill">
+                {atClientCap ? t("home.maxClients") : t("home.addAnotherHint")}
+              </span>
+            </div>
+            <ul className="dp-device-list">
+              {controlling.map((peer) => (
+                <li key={peer.peerIdHex} className="dp-device-row dp-device-row--connected">
+                  <span className="dp-device-text">
+                    <strong className="dp-device-name">{peer.name}</strong>
+                    <span className="dp-device-status">
+                      <span
+                        className={`dp-status-dot ${peer.connected ? "dp-status-dot--on" : "dp-status-dot--busy"}`}
+                        aria-hidden="true"
+                      />
+                      {peer.connected
+                        ? `${t("home.controlling")} · Screen ${peer.screenNumber}`
+                        : t("home.radarReconnecting")}
+                      {peer.connected && peer.rttMs > 0 && (
+                        <span className="dp-mono dp-device-rtt">{peer.rttMs} ms</span>
+                      )}
+                    </span>
+                  </span>
+                  <ActionButton
+                    size="sm"
+                    disabled={disconnectingKeys.has(peer.peerIdHex)}
+                    onClick={() => void disconnectPeer(peer.peerIdHex)}
+                  >
+                    {disconnectingKeys.has(peer.peerIdHex)
+                      ? t("home.disconnecting")
+                      : t("home.radarDisconnect")}
+                  </ActionButton>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <div className="dp-devices-search">
           <SearchIcon size={14} />
@@ -474,17 +593,16 @@ export function HomePage({
           <ul className="dp-device-list">
             {visiblePeers.map((peer) => {
               const live = peer.status === "connected" || peer.status === "reconnecting";
-              const busy = connectingKey === `device:${peer.key}`;
-              // One-to-one: while controlling one system, every other
-              // connect is busy until disconnect.
-              const sessionBusy = isControlling && !live;
-              // Offline systems cannot be connected to: their Connect
-              // button stays visible but disabled until discovery (or a
-              // live session) sees them online again. Same for a peer
-              // busy in a session with another computer.
+              const busy = connectingKeys.has(`device:${peer.key}`);
+              // Multi-client: controlling other systems never blocks
+              // adding another client; only the cap does. Offline
+              // systems cannot be connected to: their Connect button
+              // stays visible but disabled until discovery (or a live
+              // session) sees them online again. Same for a peer busy
+              // (already controlled by another system).
               const canConnect =
                 !live &&
-                !sessionBusy &&
+                !atClientCap &&
                 isOnlineRadarPeer(peer) &&
                 peer.busy !== true &&
                 peer.supportsConsentPairing !== false &&
@@ -523,7 +641,7 @@ export function HomePage({
                       />
                       {peer.status === "connected"
                         ? `${t("home.controlling")} · ${deviceStatusText(peer)}`
-                        : deviceStatusText(peer, sessionBusy)}
+                        : deviceStatusText(peer)}
                       {peer.status === "connected" && peer.rttMs !== undefined && (
                         <span className="dp-mono dp-device-rtt">{peer.rttMs} ms</span>
                       )}
@@ -533,15 +651,18 @@ export function HomePage({
                   {live && peer.peerIdHex ? (
                     <ActionButton
                       size="sm"
-                      onClick={() => void onDisconnectPeer(peer.peerIdHex as string)}
+                      disabled={disconnectingKeys.has(peer.peerIdHex)}
+                      onClick={() => void disconnectPeer(peer.peerIdHex as string)}
                     >
-                      {t("home.radarDisconnect")}
+                      {disconnectingKeys.has(peer.peerIdHex)
+                        ? t("home.disconnecting")
+                        : t("home.radarDisconnect")}
                     </ActionButton>
                   ) : canConnect ? (
                     <ActionButton
                       variant="primary"
                       size="sm"
-                      disabled={connectingKey !== null}
+                      disabled={busy}
                       onClick={() =>
                         void submitConnect(
                           peer.connectionNumber,
@@ -562,8 +683,11 @@ export function HomePage({
                       size="sm"
                       disabled
                       title={
-                        peer.busy || (sessionBusy && isOnlineRadarPeer(peer))
+                        peer.busy
                           ? t("home.busyHint")
+                          : atClientCap && isOnlineRadarPeer(peer)
+                            ? t("home.maxClients")
+
                           : !isOnlineRadarPeer(peer)
                             ? t("home.radarOffline")
                             : peer.supportsConsentPairing === false
@@ -571,11 +695,13 @@ export function HomePage({
                               : undefined
                       }
                     >
-                      {peer.busy || (sessionBusy && isOnlineRadarPeer(peer))
+                      {peer.busy
                         ? t("home.busy")
-                        : peer.status === "revoked"
-                          ? t("home.radarRepair")
-                          : t("action.connect")}
+                        : atClientCap && isOnlineRadarPeer(peer)
+                          ? t("home.atMax")
+                          : peer.status === "revoked"
+                            ? t("home.radarRepair")
+                            : t("action.connect")}
                     </ActionButton>
                   )}
 
@@ -657,13 +783,13 @@ export function HomePage({
             type="button"
             className="dp-manual-toggle"
             aria-expanded={showManualConnect}
-            disabled={isControlling}
-            title={isControlling ? t("home.busyHint") : undefined}
+            disabled={atClientCap}
+            title={atClientCap ? t("home.maxClients") : undefined}
             onClick={() => setShowManualConnect((open) => !open)}
           >
             <span>
               {t("home.connectByNumberToggle")}
-              {isControlling ? ` · ${t("home.busy")}` : ""}
+              {atClientCap ? ` · ${t("home.atMax")}` : ""}
             </span>
             <span
               className={`dp-manual-chevron ${showManualConnect ? "dp-manual-chevron--open" : ""}`}
@@ -671,7 +797,7 @@ export function HomePage({
               <ChevronRightIcon size={14} />
             </span>
           </button>
-          {showManualConnect && !isControlling && (
+          {showManualConnect && !atClientCap && (
             <form
               className="dp-manual-form"
               onSubmit={(e) => {
@@ -695,11 +821,11 @@ export function HomePage({
                   variant="primary"
                   type="submit"
                   disabled={
-                    connectingKey !== null ||
+                    connectingKeys.has("manual") ||
                     remoteNumberInput.replace(/\D/g, "").length !== 9
                   }
                 >
-                  {connectingKey === "manual"
+                  {connectingKeys.has("manual")
                     ? t("home.radarConnecting")
                     : t("action.connect")}
                 </ActionButton>
@@ -769,7 +895,7 @@ export function HomePage({
               <ActionButton
                 variant="primary"
                 autoFocus
-                disabled={connectingKey !== null}
+                disabled={connectingKeys.has(`device:${confirmPeer.key}`)}
                 onClick={() => {
                   const peer = confirmPeer;
                   setConfirmPeerKey(null);

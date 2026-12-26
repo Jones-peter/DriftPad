@@ -28,9 +28,13 @@ pub const MIN_SCALE_PERCENT: u16 = 25;
 pub const MAX_SCALE_PERCENT: u16 = 1_000;
 /// Maximum valid mouse button index (exclusive; buttons `0..8`).
 pub const MAX_MOUSE_BUTTONS: u8 = 8;
+/// Maximum number of systems on one desk: one controller plus up to
+/// eight controlled clients (mirrors the net crate's client cap).
+pub const MAX_DESK_PEERS: usize = 9;
 /// Maximum number of monitor placements in one [`ControlFrame::DeskLayoutUpdate`]
-/// (two peers in a one-to-one session, each capped at [`MAX_MONITORS_PER_PEER`]).
-pub const MAX_DESK_PLACEMENTS: usize = 2 * MAX_MONITORS_PER_PEER;
+/// (every system on the desk, each capped at [`MAX_MONITORS_PER_PEER`]).
+/// The placement count travels in one byte, so this must stay <= 255.
+pub const MAX_DESK_PLACEMENTS: usize = MAX_DESK_PEERS * MAX_MONITORS_PER_PEER;
 /// Maximum absolute desk coordinate in logical DIPs. Real desks span a
 /// few tens of thousands of DIPs; this bound keeps untrusted layout
 /// updates from parking monitors at i32 extremes where seam math and
@@ -498,7 +502,8 @@ pub enum ControlFrame {
         reason: GoodbyeReason,
     },
     /// Desk arrangement sync: the sender's full arranged layout for
-    /// this pair of computers (both machines' monitors), sent on
+    /// the whole desk (controller + every connected client's
+    /// monitors), sent on
     /// connect and whenever the user rearranges the desk locally.
     /// The receiver applies it only if `stamp` beats its own stored
     /// stamp (last-writer-wins); a receiver holding a newer layout
@@ -509,7 +514,9 @@ pub enum ControlFrame {
         /// Version stamp of this arrangement; see [`DeskLayoutStamp`].
         stamp: DeskLayoutStamp,
         /// Arranged positions in the sender's desk frame (bounded to
-        /// [`MAX_DESK_PLACEMENTS`], owners are the two session peers).
+        /// [`MAX_DESK_PLACEMENTS`]; owners are systems on the desk —
+        /// the sender, the receiver, and fellow clients of the same
+        /// controller).
         placements: Vec<DeskMonitorPlacement>,
     },
 }

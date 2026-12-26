@@ -24,7 +24,7 @@ use crate::config::{
 };
 use crate::desk_sync::{
     DeskLayoutApplyOutcome, apply_desk_layout_update, build_desk_layout_update,
-    desk_positions_moved,
+    build_desk_layout_update_for_peers, desk_positions_moved,
 };
 use crate::snapshot;
 use driftpad_core::{InputCounters, InputCountersSnapshot};
@@ -583,6 +583,23 @@ impl DaemonIpcState {
             &guard.desk_layout_stamp,
             &self.local_peer_id_hex,
             remote_peer_id_hex,
+        )
+    }
+
+    /// Builds the whole-desk layout update (this machine plus every
+    /// included connected peer) a controller sends each client, so
+    /// the arrangement of B, C and D reaches all of them.
+    #[must_use]
+    pub fn desk_layout_update_for_peers(
+        &self,
+        included_peer_id_hexes: &[String],
+    ) -> Option<driftpad_protocol::ControlFrame> {
+        let guard = self.config.read().ok()?;
+        build_desk_layout_update_for_peers(
+            &guard.desk_monitors,
+            &guard.desk_layout_stamp,
+            &self.local_peer_id_hex,
+            included_peer_id_hexes,
         )
     }
 

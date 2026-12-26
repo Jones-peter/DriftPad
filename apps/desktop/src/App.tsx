@@ -462,11 +462,17 @@ function MainApp() {
   }, [pushToast, mergeSnapshot, devMock]);
 
   const copyText = (key: string, value: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(value);
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      pushToast("warn", "Copy unavailable", value);
+      return;
     }
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    void navigator.clipboard
+      .writeText(value)
+      .then(() => {
+        setCopiedKey(key);
+        window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+      })
+      .catch(() => pushToast("warn", "Copy failed", value));
   };
 
   const triggerIdentify = () => {
@@ -585,6 +591,18 @@ function MainApp() {
     metrics: liveMetrics,
     discovered: discoveredPeers,
   });
+  const peerNames = (peers: typeof session.controlling) =>
+    peers
+      .map((peer) => (peer.connected ? peer.name : `${peer.name} (reconnecting)`))
+      .join(", ");
+  const sessionParts = [
+    ...(session.controlledBy.length > 0
+      ? [`${t("home.connectedTo")} ${peerNames(session.controlledBy)}`]
+      : []),
+    ...(session.controlling.length > 0
+      ? [`${t("home.controlling")} ${peerNames(session.controlling)}`]
+      : []),
+  ];
   const pairingSecondsLeft = pendingPairing
     ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
     : 0;
@@ -619,13 +637,11 @@ function MainApp() {
             className={`dp-status-dot ${snapshot.quic_listening ? "dp-status-dot--on" : "dp-status-dot--off"}`}
             aria-hidden="true"
           />
-          {session.controlledBy.length > 0
-            ? `${t("home.connectedTo")} ${session.controlledBy.map((peer) => peer.name).join(", ")}`
-            : session.controlling.length > 0
-              ? `${t("home.controlling")} ${session.controlling.map((peer) => peer.name).join(", ")}`
-              : snapshot.quic_listening
-                ? t("home.ready")
-                : t("status.offline")}
+          {sessionParts.length > 0
+            ? sessionParts.join(" · ")
+            : snapshot.quic_listening
+              ? t("home.ready")
+              : t("status.offline")}
         </span>
         <div className="dp-topbar-actions">
           <button
@@ -642,8 +658,21 @@ function MainApp() {
             className="dp-toolbar-btn"
             title={`Return cursor and keyboard to this computer (${snapshot.config.settings.panic_hotkey})`}
             onClick={() => {
-              void panicRelease();
-              pushToast("info", "Control returned locally", "All remote keys and buttons were released.");
+              void panicRelease()
+                .then(() =>
+                  pushToast(
+                    "info",
+                    "Control returned locally",
+                    "All remote keys and buttons were released.",
+                  ),
+                )
+                .catch((err: unknown) =>
+                  pushToast(
+                    "error",
+                    "Return local failed",
+                    err instanceof Error ? err.message : "Could not release remote control.",
+                  ),
+                );
             }}
           >
             <ReturnHomeIcon size={14} />
@@ -686,6 +715,13 @@ function MainApp() {
                 </>
               )}
             </p>
+            {session.controlling.length > 0 && (
+              <p className="dp-modal-sub">
+                Busy: this computer is controlling{" "}
+                {session.controlling.map((peer) => peer.name).join(", ")} and cannot be
+                controlled at the same time. Disconnect those systems first.
+              </p>
+            )}
             {isSessionRequest(pendingPairing) ? (
               <p className="dp-modal-sub">
                 Accept only if you expect this connection. Auto-rejects in{" "}
@@ -698,8 +734,8 @@ function MainApp() {
                   {pendingPairing.confirmation_code}
                 </span>
                 <span className="dp-modal-code-hint">
-                  Accept only if this matches the other computer. Auto-rejects in{" "}
-                  {pairingSecondsLeft}s.
+                  Accept only if you expect this computer to connect now.
+                  Auto-rejects in {pairingSecondsLeft}s.
                 </span>
               </div>
             )}
@@ -712,7 +748,7 @@ function MainApp() {
               </ActionButton>
               <ActionButton
                 variant="primary"
-                disabled={pairingResponding}
+                disabled={pairingResponding || session.controlling.length > 0}
                 onClick={() => void respondToPendingPairing(true)}
               >
                 Accept
@@ -738,22 +774,49 @@ function MainApp() {
             }}
             onArrange={() => setActiveTab("arrange")}
             onDisconnectPeer={async (peerIdHex) => {
-              await disconnectPeer(peerIdHex);
-              await refreshSnapshot();
-              setLiveMetrics(await fetchLivePeerMetrics());
-              pushToast("info", "Disconnected");
+              try {
+                await disconnectPeer(peerIdHex);
+                await refreshSnapshot();
+                setLiveMetrics(await fetchLivePeerMetrics());
+                pushToast("info", "Disconnected");
+              } catch (err) {
+                pushToast(
+                  "error",
+                  "Disconnect failed",
+                  err instanceof Error ? err.message : "The action did not complete.",
+                );
+                throw err;
+              }
             }}
             onRevokePeer={async (peerIdHex) => {
-              await revokePeer(peerIdHex);
-              await refreshSnapshot();
-              setLiveMetrics(await fetchLivePeerMetrics());
-              pushToast("warn", "Device revoked");
+              try {
+                await revokePeer(peerIdHex);
+                await refreshSnapshot();
+                setLiveMetrics(await fetchLivePeerMetrics());
+                pushToast("warn", "Device revoked");
+              } catch (err) {
+                pushToast(
+                  "error",
+                  "Revoke failed",
+                  err instanceof Error ? err.message : "The action did not complete.",
+                );
+                throw err;
+              }
             }}
             onDeletePeer={async (peerIdHex) => {
-              await deletePeer(peerIdHex);
-              await refreshSnapshot();
-              setLiveMetrics(await fetchLivePeerMetrics());
-              pushToast("info", "Device removed");
+              try {
+                await deletePeer(peerIdHex);
+                await refreshSnapshot();
+                setLiveMetrics(await fetchLivePeerMetrics());
+                pushToast("info", "Device removed");
+              } catch (err) {
+                pushToast(
+                  "error",
+                  "Remove failed",
+                  err instanceof Error ? err.message : "The action did not complete.",
+                );
+                throw err;
+              }
             }}
             onToast={pushToast}
             mode={discoverMode}
@@ -821,11 +884,12 @@ function MainApp() {
         connectionNumber={snapshot.connection_number}
         activePeerCount={liveConnectedCount}
         sessionLabel={
-          session.controlledBy.length > 0
-            ? `Connected to ${session.controlledBy.map((peer) => peer.name).join(", ")} (controlled)`
-            : session.controlling.length > 0
-              ? `Controlling ${session.controlling.map((peer) => peer.name).join(", ")}`
-              : undefined
+          sessionParts.length > 0
+            ? sessionParts.join(" · ") +
+              (session.controlledBy.length > 0 && session.controlling.length === 0
+                ? " (controlled)"
+                : "")
+            : undefined
         }
         panicHotkey={snapshot.config.settings.panic_hotkey}
         version={snapshot.version}

@@ -49,9 +49,11 @@ impl DesktopBridgeState {
         // only after the user accepts a prompt on this machine.
         embedded_state.pairing_gate().set_consent_enabled(true);
         let hub = ServerHub::new();
-        // Mirror hub session lifecycle into the gate's one-to-one
-        // slot so inbound attempts busy-reject while outbound (and
-        // vice versa) at the transport, before any prompt.
+        // Mirror hub session lifecycle into the gate's session
+        // slots so inbound attempts busy-reject while this machine
+        // is controlled by another system or controlling clients
+        // (and outbound dials refuse while controlled), at the
+        // transport, before any prompt.
         hub.set_pairing_gate(embedded_state.pairing_gate().clone());
         Self {
             ipc_config,
@@ -351,13 +353,21 @@ async fn connect_by_connection_number(
         });
     }
 
-    // One client <-> one server: while a session is connected in
-    // either direction, refuse new connection attempts as busy
-    // without disturbing the existing session.
-    if bridge.hub.active_session_peer().is_some() {
+    // Multi-client: a controller may add more clients. Refuse only
+    // while this machine is controlled by another system, or at the
+    // client cap — without disturbing existing sessions.
+    if bridge.hub.inbound_peer().is_some() {
         return Ok(IpcResponse::Error {
-            message: "Already connected to a computer. Disconnect the current session first, then connect again."
+            message: "This computer is already connected as a client (another system is controlling it). Disconnect that session first, then connect to other systems."
                 .to_owned(),
+        });
+    }
+    if bridge.hub.outbound_client_count() >= driftpad_net::MAX_OUTBOUND_CLIENTS {
+        return Ok(IpcResponse::Error {
+            message: format!(
+                "Already controlling {} systems (the maximum). Disconnect one client first, then connect again.",
+                driftpad_net::MAX_OUTBOUND_CLIENTS
+            ),
         });
     }
 
@@ -441,7 +451,7 @@ async fn attach_and_report(
     bridge.embedded_state.set_role_server();
     Ok(IpcResponse::Ok {
         message: format!(
-            "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are synced with auto-reconnect.",
+            "Live link active with {remote_name} ({} display(s) at {resolved_addr_str}). Mouse, keyboard, and clipboard are synced with auto-reconnect. Connect more systems to control them all from this desk.",
             mons.len()
         ),
     })
@@ -473,9 +483,9 @@ async fn pair_then_attach(
         Err(err) => {
             ep.close();
             let msg = err.to_string();
-            let friendly = if msg.contains("already connected") {
+            let friendly = if msg.contains("already connected") || msg.contains("busy") {
                 format!(
-                    "The other computer is already connected to a computer. Disconnect that session first, then try again. ({msg})"
+                    "The other computer is busy — it is already controlled by another system, or controlling others itself. Disconnect that session first, then try again. ({msg})"
                 )
             } else if msg.contains("declined") || msg.contains("approval") {
                 format!(
@@ -535,9 +545,9 @@ async fn pair_with_peer(
     address: String,
     code: String,
 ) -> Result<IpcResponse, String> {
-    if bridge.hub.active_session_peer().is_some() {
+    if bridge.hub.inbound_peer().is_some() {
         return Ok(IpcResponse::Error {
-            message: "Already connected to a computer. Disconnect the current session first, then pair again."
+            message: "This computer is already connected as a client (another system is controlling it). Disconnect that session first, then pair again."
                 .to_owned(),
         });
     }
@@ -993,18 +1003,28 @@ pub fn run() -> Result<(), tauri::Error> {
                 if let Ok(ref disc) = discovery {
                     let src_map = disc.peers_handle();
                     let busy_handle = disc.busy_handle();
+                    let broadcast_paused_handle = disc.broadcast_paused_handle();
                     let dst_map = Arc::clone(&discovered_handle);
                     let busy_hub = inbound_hub.clone();
                     tauri::async_runtime::spawn(async move {
                         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                         loop {
                             interval.tick().await;
-                            // Advertise busy while in a one-to-one
-                            // session so nearby radars show it.
-                            busy_handle.store(
-                                busy_hub.active_session_peer().is_some(),
-                                std::sync::atomic::Ordering::Release,
-                            );
+                            // While in a session (controlling
+                            // clients or controlled) this machine
+                            // cannot accept a controller, so pause
+                            // discovery advertisement entirely (UDP
+                            // beacon + mDNS) instead of waking every
+                            // LAN peer every beacon interval; it
+                            // resumes within this sync tick of the
+                            // session ending, whichever direction it
+                            // was and however it ended. `busy` is kept
+                            // in step for the beacon payload/old peers.
+                            let in_session = busy_hub.active_session_peer().is_some();
+                            busy_handle
+                                .store(in_session, std::sync::atomic::Ordering::Release);
+                            broadcast_paused_handle
+                                .store(in_session, std::sync::atomic::Ordering::Release);
                             if let Ok(src) = src_map.read()
                                 && let Ok(mut dst) = dst_map.write()
                             {

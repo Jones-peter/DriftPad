@@ -12,9 +12,9 @@ description: Honest platform status — Windows reference, Linux X11 backend, Wa
 
 ## Session model (all platforms)
 
-- One-to-one only: one computer in **Connect to systems** mode, one in **Get connected** mode. A computer already in a session is busy and refuses another connection.
+- Multi-client: one computer in **Connect to systems** mode controls up to eight systems in **Get connected** mode, cursor crossing between all of them. A computer already controlled by another system is busy and refuses other controllers.
 - Approval on the Get connected side for **every** connection.
 - Local network only: UDP 24800 (QUIC link), UDP 24801 (discovery beacon), mDNS. No account, no relay.
-- Mouse, keyboard and clipboard cross the seam; files are shared to a network shelf and downloaded on demand (resumable, BLAKE3-verified, never auto-opened). No cross-edge file drag.
+- Mouse, keyboard and clipboard cross every seam on the desk; files are shared to a local network shelf and downloaded on demand by any connected system (resumable, BLAKE3-verified, never auto-opened). No cross-edge file drag.
 
 Run `driftpad doctor` on each computer for its live capability and permission report.

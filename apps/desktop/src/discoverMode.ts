@@ -2,8 +2,9 @@
  * Discover page mode model (SHAREit-style Send / Receive):
  *
  * - "connect"        — this computer is the controller: radar of online
- *                      systems, tap a row in the side list to request a
- *                      connection (the other side approves every time).
+ *                      systems, tap rows to add clients one by one
+ *                      (each approves every connection); the cursor
+ *                      crosses between all of them across the desk.
  * - "get-connected"  — this computer is the client: it shows its own
  *                      connection number and waits for requests, which
  *                      always pop up as an approval modal (App.tsx).
@@ -17,7 +18,8 @@
  * wins over the stored mode:
  * while another system controls this one the client-connected view is
  * forced, and while this system controls another the connect view is
- * forced (one-to-one: no receiving while controlling, and vice versa).
+ * forced (a controller may drive many clients but cannot also be
+ * controlled, and a controlled system cannot dial out).
  */
 
 export type DiscoverMode = "connect" | "get-connected";

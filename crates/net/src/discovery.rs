@@ -139,8 +139,9 @@ struct LanBeaconPacket {
     /// clients. Advisory display info only — never a trust signal.
     #[serde(default)]
     mode: String,
-    /// `true` while this computer is in a one-to-one session with
-    /// someone else, so the radar can show it as busy instead of
+    /// `true` while this computer cannot accept a controller
+    /// (already controlled by another system, or controlling
+    /// others itself), so the radar can show it as busy instead of
     /// letting a connect attempt bounce off the busy rejection.
     /// Advisory display info only; absent on old clients.
     #[serde(default)]
@@ -218,7 +219,8 @@ pub struct DiscoveredLanPeer {
     #[serde(default)]
     pub discover_mode: Option<String>,
     /// Advertised busy state from the UDP beacon: `true` while the
-    /// peer is in a one-to-one session with another computer.
+    /// peer cannot accept a controller (already controlled by
+    /// another system, or controlling other systems itself).
     /// Advisory only — the transport busy-rejection is authoritative.
     #[serde(default)]
     pub busy: bool,
@@ -263,6 +265,14 @@ pub struct LanDiscovery {
     /// Live Discover mode advertised in the UDP beacon; shared with
     /// the owner (daemon IPC state) so UI mode changes propagate.
     discover_mode: Arc<RwLock<String>>,
+    /// Pauses all discovery advertisement (UDP beacon broadcast +
+    /// mDNS registration) while this computer is in an active
+    /// session (controlling clients or controlled): it cannot
+    /// accept a controller then, so beaconing only wakes every LAN peer
+    /// (and this machine's own receiver) for nothing. Receiving /
+    /// browsing keeps running so the radar stays fresh and
+    /// advertisement resumes immediately on disconnect.
+    broadcast_paused: Arc<AtomicBool>,
 }
 
 impl core::fmt::Debug for LanDiscovery {
@@ -321,6 +331,7 @@ impl LanDiscovery {
         let sightings: Sightings = Arc::new(RwLock::new(BTreeMap::new()));
         let beacon_stop = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(false));
+        let broadcast_paused = Arc::new(AtomicBool::new(false));
         if !enabled {
             return Ok(Self {
                 daemon: None,
@@ -330,6 +341,7 @@ impl LanDiscovery {
                 beacon_stop,
                 busy,
                 discover_mode,
+                broadcast_paused,
             });
         }
 
@@ -350,6 +362,7 @@ impl LanDiscovery {
                 port,
                 Arc::clone(&discover_mode),
                 Arc::clone(&busy),
+                Arc::clone(&broadcast_paused),
             );
         }
 
@@ -388,9 +401,17 @@ impl LanDiscovery {
         };
 
         let fullname = info.get_fullname().to_owned();
+        let info_for_pause_watcher = info.clone();
         daemon
             .register(info)
             .map_err(|e| NetError::Discovery(format!("mdns register failed: {e}")))?;
+        start_mdns_advertisement_watcher(
+            daemon.clone(),
+            info_for_pause_watcher,
+            fullname.clone(),
+            Arc::clone(&broadcast_paused),
+            Arc::clone(&beacon_stop),
+        );
 
         if let Ok(receiver) = daemon.browse(MDNS_SERVICE_TYPE) {
             let peers_bg = Arc::clone(&peers);
@@ -473,6 +494,7 @@ impl LanDiscovery {
             beacon_stop,
             busy,
             discover_mode,
+            broadcast_paused,
         })
     }
 
@@ -487,7 +509,7 @@ impl LanDiscovery {
     }
 
     /// Updates the busy state advertised in the UDP beacon (this
-    /// computer is in a one-to-one session). Propagates within one
+    /// computer cannot accept a controller). Propagates within one
     /// beacon interval. Advisory only.
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::Release);
@@ -498,6 +520,30 @@ impl LanDiscovery {
     #[must_use]
     pub fn busy_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.busy)
+    }
+
+    /// Pauses or resumes discovery advertisement (UDP beacon
+    /// broadcast and mDNS registration). The owner pauses it while
+    /// a session is active and resumes on disconnect;
+    /// browsing/receiving is unaffected either way. Resuming
+    /// re-registers mDNS and the next beacon goes out immediately
+    /// (the send deadline is left in the past while paused).
+    pub fn set_broadcast_paused(&self, paused: bool) {
+        self.broadcast_paused.store(paused, Ordering::Release);
+    }
+
+    /// Whether discovery advertisement is currently paused.
+    #[must_use]
+    pub fn is_broadcast_paused(&self) -> bool {
+        self.broadcast_paused.load(Ordering::Acquire)
+    }
+
+    /// Shared broadcast-paused flag the owner can update from
+    /// another task (e.g. a 1 s session-state sync) without owning
+    /// discovery.
+    #[must_use]
+    pub fn broadcast_paused_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.broadcast_paused)
     }
 
     /// Returns `true` if LAN discovery is actively advertising.
@@ -551,6 +597,7 @@ fn start_udp_lan_beacon(
     quic_port: u16,
     discover_mode: Arc<RwLock<String>>,
     busy: Arc<AtomicBool>,
+    broadcast_paused: Arc<AtomicBool>,
 ) {
     // ONE broadcast target only. Sending to both global and subnet broadcast
     // doubled every packet and, coupled with receive-driven timing below,
@@ -583,7 +630,16 @@ fn start_udp_lan_beacon(
             // crashed / left the LAN) leave the radar within
             // BEACON_PEER_EXPIRY instead of lingering forever.
             prune_expired_peers(&peers, &sightings, Instant::now());
-            if Instant::now() >= next_send {
+            // While a session is active the beacon broadcast is
+            // paused (receiving/pruning above keep running). The
+            // deadline stays in the past, so the first beacon after
+            // resume goes out immediately instead of up to one
+            // interval late.
+            if should_send_beacon(
+                Instant::now(),
+                next_send,
+                broadcast_paused.load(Ordering::Acquire),
+            ) {
                 // Rebuild per send so a UI mode change is advertised
                 // within one beacon interval.
                 let mode = discover_mode
@@ -629,6 +685,60 @@ fn start_udp_lan_beacon(
                     );
                 }
             }
+        }
+    });
+}
+
+/// Whether the UDP beacon is due and allowed to send. Paused
+/// (active session) never sends, however overdue the deadline is.
+fn should_send_beacon(now: Instant, next_send: Instant, paused: bool) -> bool {
+    !paused && now >= next_send
+}
+
+/// Keeps the mDNS advertisement in sync with `broadcast_paused`:
+/// unregisters (graceful goodbye, peers drop us from their radar
+/// at once) while a session is active, re-registers on resume.
+/// Browsing is untouched, so our own radar stays live throughout.
+fn start_mdns_advertisement_watcher(
+    daemon: ServiceDaemon,
+    info: ServiceInfo,
+    fullname: String,
+    broadcast_paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        // The caller registered the service before spawning us.
+        let mut registered = true;
+        while !stop.load(Ordering::Acquire) {
+            let want_registered = !broadcast_paused.load(Ordering::Acquire);
+            if want_registered != registered {
+                if want_registered {
+                    match daemon.register(info.clone()) {
+                        Ok(()) => registered = true,
+                        // Daemon queue full / shutting down: back
+                        // off and retry while still unpaused; the
+                        // stop check above ends us on drop.
+                        Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                    }
+                } else {
+                    match daemon.unregister(&fullname) {
+                        Ok(status_rx) => {
+                            // Wait for the goodbye to flush so a fast
+                            // resume cannot re-register over an
+                            // in-flight unregister.
+                            let _ = status_rx.recv_timeout(Duration::from_secs(2));
+                            registered = false;
+                        }
+                        // Daemon queue full / shutting down: stay
+                        // `registered` and retry while still paused
+                        // instead of silently advertising through
+                        // the whole session; the stop check above
+                        // ends us on drop.
+                        Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     });
 }
@@ -733,6 +843,42 @@ mod tests {
         let props = mdns_txt_props("1", "482194703", "Desk-PC");
         let keys: Vec<&str> = props.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["ver", "cid", "name", "caps"]);
+    }
+
+    #[test]
+    fn beacon_send_is_gated_on_pause_and_deadline() {
+        let t0 = Instant::now();
+        let due = t0 + Duration::from_millis(LAN_BEACON_INTERVAL_MS);
+        // Not yet due: no send, paused or not.
+        assert!(!should_send_beacon(t0, due, false));
+        assert!(!should_send_beacon(t0, due, true));
+        // Due and unpaused: send.
+        assert!(should_send_beacon(due, due, false));
+        // Due but paused (active session): never send, however
+        // overdue; resume then sends immediately.
+        assert!(!should_send_beacon(
+            due + Duration::from_secs(60),
+            due,
+            true
+        ));
+        assert!(should_send_beacon(
+            due + Duration::from_secs(60),
+            due,
+            false
+        ));
+    }
+
+    #[test]
+    fn broadcast_paused_flag_toggles_via_handle() {
+        // Disabled discovery: no sockets/threads, but the pause
+        // flag contract (default off, handle shares state) holds.
+        let discovery = LanDiscovery::start(false, "Desk-PC", 24800).unwrap();
+        assert!(!discovery.is_broadcast_paused());
+        let handle = discovery.broadcast_paused_handle();
+        handle.store(true, Ordering::Release);
+        assert!(discovery.is_broadcast_paused());
+        discovery.set_broadcast_paused(false);
+        assert!(!handle.load(Ordering::Acquire));
     }
 
     #[test]

@@ -1,22 +1,22 @@
 ---
 title: Pairing & Trust Model
-description: Approval on every connection, one-to-one sessions, and why the 9-digit number is only an identifier.
+description: Approval on every connection, multi-client control with busy refusal, and why the 9-digit number is only an identifier.
 ---
 
-DriftPad encrypts the link between the two connected computers with QUIC and TLS 1.3 (mutual, pinned peer keys). There are no user accounts, no cloud relay, and no unencrypted fallback.
+DriftPad encrypts every link between the controller and its clients with QUIC and TLS 1.3 (mutual, pinned peer keys). There are no user accounts, no cloud relay, and no unencrypted fallback.
 
 ## Modes: Connect to systems and Get connected
 
-- **Connect to systems**: the controlling computer, with the physical mouse and keyboard. It initiates.
-- **Get connected**: the controlled computer. It waits, shows the request, and decides.
+- **Connect to systems**: the controlling computer, with the physical mouse and keyboard. It initiates, and may control **multiple systems at once** (up to eight).
+- **Get connected**: a controlled computer. It waits, shows the request, and decides.
 
-Sessions are **one-to-one**. A computer already connected is **busy** and refuses another connection until it disconnects.
+A computer **already controlled by another system is busy** and refuses other controllers until it disconnects — approval popup or not, nobody can take over a controlled system. A controller also refuses inbound control while it drives other systems.
 
 ## Approval every time
 
 Every connection requires explicit approval on the Get connected computer — **including connections from a computer that has connected before**. Being known from an earlier session never skips the prompt.
 
-The prompt shows who is asking. For a **new** computer it also shows a confirmation code that must match on both screens; for a computer that has connected before, the prompt says so and there is no code to compare — approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
+The prompt shows who is asking, and from which local address. For a **new** computer it also shows a confirmation code; for a computer that has connected before, the prompt says so — either way, approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
 
 ![Get connected screen showing the 9-digit connection number and waiting for connection requests](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/get-connected.svg)
 

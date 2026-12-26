@@ -47,8 +47,9 @@ export interface RadarPeer {
    */
   discoverMode?: string;
   /**
-   * Advertised busy state: the peer is in a one-to-one session with
-   * another computer. Still online (shown on the radar), but not
+   * Advertised busy state: the peer cannot accept a controller
+   * (already controlled by another system, or controlling others
+   * itself). Still online (shown on the radar), but not
    * connectable until that session ends.
    */
   busy?: boolean;
@@ -174,6 +175,9 @@ export function buildRadarPeers(input: {
       if (digits) byDigits.set(digits, entry);
       byPeerId.set(metric.peer_id_hex, entry);
     }
+    // Duplicate metrics for one session: a stale reconnecting report
+    // must not flip a connected tile back to reconnecting.
+    if (entry.status === "connected" && !metric.connected) continue;
     entry.rttMs = metric.rtt_ms;
     entry.screenNumber = metric.screen_number;
     entry.status = metric.connected ? "connected" : "reconnecting";

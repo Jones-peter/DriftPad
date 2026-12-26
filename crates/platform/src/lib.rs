@@ -31,9 +31,12 @@ pub use ipc::{
 pub use motion::{
     CursorHideBalance, DEFAULT_MOTION_MIN_INTERVAL_MS, DEFAULT_POINTER_GAIN_PERCENT, EnterDecision,
     EnterTracker, HOOK_PROBE_MISS_LIMIT, HookWatchdog, KEY_SOURCE_DEDUP_MS, KeySourceArbiter,
-    MAX_CURSOR_HIDE_DEPTH, MAX_POINTER_GAIN_PERCENT, MIN_POINTER_GAIN_PERCENT, MotionCoalescer,
-    MotionSource, MotionSourceArbiter, PARK_CLIP_HALF_PX, PARK_INSET_PX, PointerGain,
-    clamp_pointer_gain_percent, classify_enter, is_log_worthy_count, park_clip_rect, park_point,
+    MAX_CURSOR_HIDE_DEPTH, MAX_MOTION_DRAIN_PER_RECV, MAX_POINTER_GAIN_PERCENT,
+    MIN_POINTER_GAIN_PERCENT, MOTION_SMOOTHING_MAX_LAG_PX, MOTION_SMOOTHING_TICK_MS,
+    MotionCoalescer, MotionSmoother, MotionSource, MotionSourceArbiter, PARK_CLIP_HALF_PX,
+    PARK_INSET_PX, POINTER_ACCEL_MAX_FACTOR_MILLI, POINTER_ACCEL_MIN_FACTOR_MILLI, PointerGain,
+    clamp_pointer_gain_percent, classify_enter, is_log_worthy_count, newer_motion_datagram,
+    park_clip_rect, park_point, pointer_accel_factor_milli,
 };
 pub use policy::{
     ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,

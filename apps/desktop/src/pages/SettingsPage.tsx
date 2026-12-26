@@ -104,7 +104,7 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     id: "natural_scroll",
     category: "switching",
     title: "Invert remote scroll direction",
-    description: "Flip vertical scroll wheel direction when controlling a remote machine.",
+    description: "Flip vertical scroll wheel direction on controlled systems.",
   },
   {
     id: "clipboard_direction",
@@ -128,13 +128,13 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     id: "lan_discovery_enabled",
     category: "network",
     title: "LAN mDNS discovery",
-    description: "Advertise this computer's connection number on your local network.",
+    description: "Advertise this computer (name, connection number, mode and busy state) on your local network so other systems can find it.",
   },
   {
     id: "auto_reconnect",
     category: "network",
     title: "Auto-reconnect paired peers",
-    description: "Resume encrypted QUIC sessions automatically after sleep or Wi-Fi drops.",
+    description: "Retry encrypted QUIC sessions after sleep or Wi-Fi drops. The other computer still approves before control resumes.",
   },
   {
     id: "blocked_extensions",
@@ -170,7 +170,7 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     id: "check_updates",
     category: "updates",
     title: "Check for updates",
-    description: "Opt-in check against GitHub Releases for the selected channel (never runs automatically).",
+    description: "Check GitHub Releases for the selected channel now. The app also checks once at startup and shows a banner only when a newer build exists.",
   },
 ];
 

@@ -15,7 +15,9 @@ pub use config::{
     AppSettings, DaemonPersistentConfig, DeskLayoutStamp, DeskMonitorEntry, RedactedDiagnostics,
     apply_managed_policy, check_config_file,
 };
-pub use desk_sync::{DeskLayoutApplyOutcome, build_desk_layout_update};
+pub use desk_sync::{
+    DeskLayoutApplyOutcome, build_desk_layout_update, build_desk_layout_update_for_peers,
+};
 pub use ipc::{
     DaemonCommand, DaemonIpcState, HealthStatus, IpcEnvelope, IpcResponse, MonitorSummary,
     send_ipc_command, serve_one_ipc_request,

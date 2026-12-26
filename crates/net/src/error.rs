@@ -21,8 +21,8 @@ pub enum NetError {
     PairingClosed,
     /// Pairing code or TLS channel-bound SPAKE2 confirmation failed.
     PairingFailed(&'static str),
-    /// Already connected to a computer (one client <-> one server):
-    /// the existing session was left untouched.
+    /// Busy: already controlled by another system, or controlling
+    /// other systems itself. Existing sessions were left untouched.
     SessionBusy,
     /// Serialization error for local identity or trust store persistence.
     Storage(String),
@@ -42,7 +42,7 @@ impl fmt::Display for NetError {
             Self::PairingFailed(reason) => write!(f, "pairing failed: {reason}"),
             Self::SessionBusy => write!(
                 f,
-                "already connected to a computer; disconnect that session first, then try again"
+                "that computer is busy (already controlled by another system, or controlling others); disconnect that session first, then try again"
             ),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
             Self::Discovery(msg) => write!(f, "mDNS discovery error: {msg}"),

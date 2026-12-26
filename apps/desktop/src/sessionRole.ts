@@ -7,23 +7,11 @@ import {
 
 /**
  * Who is controlling whom, derived from the data the UI already polls.
- *
- * Backend reality (checked 2026-12-23):
- * - `list_live_peer_metrics` only contains OUTBOUND peers (the hub's
- *   `peers` map, filled by `attach_peer` after we dial out), so a connected
- *   metric normally means "we are controlling that computer".
- * - Inbound sessions (a peer connected to us, we are the controlled
- *   client) live in the hub's `inbound_clients` map and are NOT exposed
- *   to the UI yet, and `config.role` is only ever promoted to "server"
- *   on outbound connect — it is never set to "client" on inbound.
- *
- * So this derivation is forward-compatible: as soon as the backend adds
- * either a `direction`/`role` field on live metrics, includes inbound
- * sessions in the metrics list, or sets `config.role = "client"` while a
- * controller is attached, the controlled state lights up with no UI
- * change. Until then a controlled machine still shows its controller in
- * the trusted-peer list, but the live "Connected to …" state cannot be
- * known on this side — that is the backend gap to close.
+ * `list_live_peer_metrics` carries every live session with a
+ * `direction`: outbound clients this machine controls (multi-client:
+ * possibly several) and the single inbound controller while this
+ * machine is controlled. The persisted config role is only a fallback
+ * for metrics without a direction.
  */
 
 export interface SessionPeer {
@@ -64,6 +52,10 @@ export function deriveSessionRole(input: {
 }): SessionRole {
   const controlling: SessionPeer[] = [];
   const controlledBy: SessionPeer[] = [];
+  // One row per peer per direction: duplicate metrics for the same
+  // session (poll overlap, reconnect flap) must not render duplicate
+  // connected-list rows or inflate the client count towards the cap.
+  const seen = new Map<string, SessionPeer>();
 
   for (const metric of input.metrics) {
     const inbound = metricIsInbound(metric, input.configRole);
@@ -84,9 +76,24 @@ export function deriveSessionRole(input: {
       screenNumber: metric.screen_number,
       connected: metric.connected,
     };
+    const key = `${inbound ? "in" : "out"}:${peer.peerIdHex}`;
+    const existing = seen.get(key);
+    if (existing) {
+      // A connected report wins over a stale reconnecting duplicate.
+      if (peer.connected && !existing.connected) Object.assign(existing, peer);
+      continue;
+    }
+    seen.set(key, peer);
     if (inbound) controlledBy.push(peer);
     else controlling.push(peer);
   }
+
+  // Stable order across polls so connected-list rows do not jump:
+  // controlled systems by screen number, then name.
+  controlling.sort(
+    (a, b) => a.screenNumber - b.screenNumber || a.name.localeCompare(b.name),
+  );
+  controlledBy.sort((a, b) => a.name.localeCompare(b.name));
 
   const kind =
     controlling.length > 0 && controlledBy.length > 0
