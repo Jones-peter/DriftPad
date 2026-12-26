@@ -1885,10 +1885,10 @@ impl ServerHub {
                     if !gate.is_remote()
                         && let Some((mon_id, cx, cy)) = native_cursor_position()
                     {
-                        if prev_local_cx != Some(cx) || prev_local_cy != Some(cy) {
-                            if let Ok(mut cs) = hub.last_cursor_state.write() {
-                                cs.insert("local".to_owned(), (mon_id, cx, cy));
-                            }
+                        if (prev_local_cx != Some(cx) || prev_local_cy != Some(cy))
+                            && let Ok(mut cs) = hub.last_cursor_state.write()
+                        {
+                            cs.insert("local".to_owned(), (mon_id, cx, cy));
                         }
                         let cur_mon = local_monitors
                             .iter()
