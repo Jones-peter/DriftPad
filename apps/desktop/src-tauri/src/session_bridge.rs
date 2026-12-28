@@ -47,7 +47,7 @@ use driftpad_transfer::{
     send_file_stream_with_policy,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::share_bridge::ShareHub;
 use tokio::sync::{Notify, mpsc};
@@ -1081,6 +1081,120 @@ pub(crate) fn show_desktop_identify_overlay(
     driftpad_platform::show_native_identify_overlay(screen_number, machine_name, 3_000);
 }
 
+/// Lowercase edge label for the crossing overlay URL (`dir=` param).
+fn crossing_edge_label(edge: ScreenEdge) -> &'static str {
+    match edge {
+        ScreenEdge::Left => "left",
+        ScreenEdge::Right => "right",
+        ScreenEdge::Top => "top",
+        ScreenEdge::Bottom => "bottom",
+    }
+}
+
+/// Minimal percent-encoding for a query value (unreserved chars stay
+/// literal, everything else is `%XX` over UTF-8 bytes).
+fn percent_encode_query(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Shows (or reuses) the small transparent crossing-animation window
+/// (`index.html?crossing=1&dir=<edge>&name=<display name>`), bottom
+/// centre, frameless, always on top, never focusable so it cannot
+/// steal keystrokes mid-crossing. Auto-closes after 1 s unless a
+/// newer crossing reused it (`generation` guard). Window work runs
+/// on the main thread, like the approval window.
+fn show_crossing_window(
+    app: &AppHandle,
+    edge: ScreenEdge,
+    display_name: &str,
+    generation: Arc<AtomicU64>,
+    my_generation: u64,
+) {
+    let query = format!(
+        "crossing=1&dir={}&name={}",
+        crossing_edge_label(edge),
+        percent_encode_query(display_name)
+    );
+    let app = app.clone();
+    let close_app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        let window = if let Some(window) = app.get_webview_window("crossing") {
+            // Reuse: point the existing webview at the new crossing
+            // (same origin, new query) instead of rebuilding it.
+            if let Ok(mut url) = window.url() {
+                url.set_query(Some(&query));
+                let _ = window.navigate(url);
+            }
+            let _ = window.show();
+            window
+        } else {
+            let builder = WebviewWindowBuilder::new(
+                &app,
+                "crossing",
+                WebviewUrl::App(format!("index.html?{query}").into()),
+            )
+            .title("DriftPad")
+            .inner_size(260.0, 120.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .focused(false)
+            .focusable(false)
+            .center();
+            // `transparent` is cfg'd out on macOS without the
+            // private-API feature; the overlay still works opaque.
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.transparent(true);
+            match builder.build() {
+                Ok(window) => window,
+                Err(err) => {
+                    log_line(
+                        LogLevel::Warn,
+                        "session",
+                        &format!("could not open crossing window: {err}"),
+                    );
+                    return;
+                }
+            }
+        };
+        // Bottom-centre of the primary monitor (builder centred it
+        // as the fallback when no monitor is reported).
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = f64::from(pos.x) / scale + (f64::from(size.width) / scale - 260.0) / 2.0;
+            let y = f64::from(pos.y) / scale + f64::from(size.height) / scale - 120.0 - 48.0;
+            let _ = window.set_position(LogicalPosition::new(x, y));
+        }
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
+    });
+    // Backend auto-close: only if no newer crossing reused the
+    // window in the meantime.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1_000));
+        if generation.load(Ordering::Acquire) == my_generation {
+            let _ = close_app.clone().run_on_main_thread(move || {
+                if let Some(window) = close_app.get_webview_window("crossing") {
+                    let _ = window.close();
+                }
+            });
+        }
+    });
+}
+
 /// Warps the local cursor back to where the user crossed from, after
 /// a fail-safe return to local. Without this the cursor is left
 /// parked (hidden) at screen centre and reappears there, looking
@@ -1174,6 +1288,15 @@ pub(crate) struct ServerHub {
     /// while an outbound session is active (and vice versa).
     pairing_gate: Arc<RwLock<Option<PairingGate>>>,
     inbound_generation: Arc<AtomicU64>,
+    /// App handle for backend-opened windows (crossing animation);
+    /// wired once in Tauri `setup`, absent until then.
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+    /// Earliest monotonic ms the next crossing animation may show
+    /// (800 ms throttle so edge bounce cannot spam windows).
+    crossing_next_allowed_ms: Arc<AtomicU64>,
+    /// Bumped per crossing-animation show; the auto-close thread
+    /// only closes the window if its generation is still current.
+    crossing_generation: Arc<AtomicU64>,
 }
 
 impl ServerHub {
@@ -1199,6 +1322,9 @@ impl ServerHub {
             pending_drag_relay: Arc::new(Mutex::new(None)),
             pairing_gate: Arc::new(RwLock::new(None)),
             inbound_generation: Arc::new(AtomicU64::new(0)),
+            app_handle: Arc::new(RwLock::new(None)),
+            crossing_next_allowed_ms: Arc::new(AtomicU64::new(0)),
+            crossing_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1208,6 +1334,89 @@ impl ServerHub {
         if let Ok(mut guard) = self.pairing_gate.write() {
             *guard = Some(gate);
         }
+    }
+
+    /// Wires the Tauri app handle so crossing transitions can open
+    /// the crossing-animation window. Called once from `setup`.
+    pub(crate) fn set_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.write() {
+            *guard = Some(app);
+        }
+    }
+
+    /// Crossing-animation trigger for a completed screen-edge
+    /// crossing: `target_peer` is the peer the cursor entered, or
+    /// `None` when it returned to this system. No-op when the
+    /// setting is off, no app handle is wired yet, or the 800 ms
+    /// throttle window has not elapsed. Never blocks the crossing:
+    /// the window opens on the main thread.
+    pub(crate) fn maybe_show_crossing_animation(
+        &self,
+        enabled: bool,
+        edge: ScreenEdge,
+        target_peer: Option<&str>,
+    ) {
+        if !enabled {
+            return;
+        }
+        let now_ms = monotonic_ms();
+        let next_allowed = self.crossing_next_allowed_ms.load(Ordering::Acquire);
+        if now_ms < next_allowed
+            || self
+                .crossing_next_allowed_ms
+                .compare_exchange(
+                    next_allowed,
+                    now_ms.saturating_add(800),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let Some(app) = self.app_handle.read().ok().and_then(|guard| guard.clone()) else {
+            return;
+        };
+        let display_name = match target_peer {
+            Some(peer_id) => self
+                .peers
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .get(peer_id)
+                        .map(|peer| peer.display_name.clone())
+                        .filter(|name| !name.is_empty())
+                })
+                .or_else(|| {
+                    self.inbound_clients.read().ok().and_then(|guard| {
+                        guard
+                            .get(peer_id)
+                            .map(|client| client.display_name.clone())
+                            .filter(|name| !name.is_empty())
+                    })
+                })
+                .unwrap_or_else(|| "Connected system".to_owned()),
+            None => self
+                .local_identity
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .map(|(_, name)| name.clone())
+                        .filter(|name| !name.is_empty())
+                })
+                .unwrap_or_else(|| "This computer".to_owned()),
+        };
+        let generation = self.crossing_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        show_crossing_window(
+            &app,
+            edge,
+            &display_name,
+            Arc::clone(&self.crossing_generation),
+            generation,
+        );
     }
 
     fn gate_claim_outbound(&self, peer_id_hex: &str) -> bool {
@@ -2254,6 +2463,11 @@ impl ServerHub {
                                         );
                                         let _ = send_enter_screen(&hub, &pending, baseline);
                                         pending_enter = Some(pending);
+                                        hub.maybe_show_crossing_animation(
+                                            state.effective_settings().crossing_animation_enabled,
+                                            hit_edge,
+                                            Some(&next_pid),
+                                        );
                                         if left_button_down {
                                             queue_held_button(&hub, &next_pid, monitor_id);
                                             // Dragging client A -> B: arm
@@ -2293,6 +2507,11 @@ impl ServerHub {
                                         let _ = capture.warp_local_cursor(monitor_id, entry_x, entry_y);
                                         prev_local_cx = None;
                                         prev_local_cy = None;
+                                        hub.maybe_show_crossing_animation(
+                                            state.effective_settings().crossing_animation_enabled,
+                                            hit_edge,
+                                            None,
+                                        );
                                     }
                                     None => {}
                                 }
@@ -2795,6 +3014,11 @@ impl ServerHub {
                                 cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
                             let _ = send_enter_screen(&hub, &pending, baseline);
                             pending_enter = Some(pending);
+                            hub.maybe_show_crossing_animation(
+                                state.effective_settings().crossing_animation_enabled,
+                                edge,
+                                Some(&peer_id),
+                            );
                             if left_button_down {
                                 queue_held_button(&hub, &peer_id, monitor_id);
                                 // A real drag (moved, not a click at
@@ -5136,5 +5360,15 @@ mod force_local_tests {
         let mut req = ForceLocalRequests::default();
         req.request_panic();
         assert!(req.take_applies(None));
+    }
+    #[test]
+    fn crossing_url_parts_are_encoded() {
+        use super::{crossing_edge_label, percent_encode_query};
+        use driftpad_protocol::ScreenEdge;
+        assert_eq!(crossing_edge_label(ScreenEdge::Right), "right");
+        assert_eq!(crossing_edge_label(ScreenEdge::Top), "top");
+        assert_eq!(percent_encode_query("Studio PC"), "Studio%20PC");
+        assert_eq!(percent_encode_query("a&b=c?d"), "a%26b%3Dc%3Fd");
+        assert_eq!(percent_encode_query("plain-name_1.~"), "plain-name_1.~");
     }
 }

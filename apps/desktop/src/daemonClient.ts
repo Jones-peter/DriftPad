@@ -53,6 +53,13 @@ export interface AppSettings {
   screen_preview_source?: "wallpaper" | "screen";
   /** Seconds between preview thumbnails (default 30, min 15). */
   screen_preview_interval_secs?: number;
+  /**
+   * Mascot crossing animation when the cursor drifts to another
+   * system. Persisted natively in the daemon config
+   * (`settings.crossing_animation_enabled`); absent on old
+   * backends = true.
+   */
+  crossing_animation_enabled?: boolean;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -78,6 +85,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   screen_preview_enabled: false,
   screen_preview_source: "wallpaper",
   screen_preview_interval_secs: 30,
+  crossing_animation_enabled: true,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -1291,5 +1299,81 @@ export async function requestConnectionAttention(): Promise<void> {
     await getCurrentWindow().requestUserAttention(UserAttentionType.Critical);
   } catch {
     // Attention request is advisory; the approval modal still shows.
+  }
+}
+
+/** Human message from a Tauri invoke rejection (often a plain string). */
+function invokeErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
+}
+
+/** A live QR share: anyone on the same Wi-Fi can open `url` to download. */
+export interface QrShareInfo {
+  url: string;
+  expires_at_unix_s: number;
+  file_count: number;
+  total_bytes: number;
+}
+
+/**
+ * Normalizes a raw QR-share reply, accepting snake_case or camelCase
+ * field spellings like the other share replies. Returns null when
+ * there is no usable URL (no share running / malformed reply).
+ */
+export function normalizeQrShareInfo(raw: unknown): QrShareInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const url = obj.url;
+  if (typeof url !== "string" || !url) return null;
+  const num = (value: unknown): number =>
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return {
+    url,
+    expires_at_unix_s: num(obj.expires_at_unix_s ?? obj.expiresAtUnixS),
+    file_count: num(obj.file_count ?? obj.fileCount),
+    total_bytes: num(obj.total_bytes ?? obj.totalBytes),
+  };
+}
+
+/**
+ * Starts a temporary QR share for `paths`: the backend serves the
+ * files on the local network and returns the link to encode. Throws
+ * with a displayable message when sharing cannot start (including
+ * browser preview, where there is no backend to serve files).
+ */
+export async function startQrShare(paths: string[]): Promise<QrShareInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("QR sharing needs the DriftPad app; it is not available in browser preview.");
+  }
+  let raw: unknown;
+  try {
+    raw = await invoke<unknown>("start_qr_share", { paths });
+  } catch (err) {
+    throw new Error(invokeErrorMessage(err, "Could not start QR sharing."));
+  }
+  const info = normalizeQrShareInfo(raw);
+  if (!info) throw new Error("QR sharing started but returned no link.");
+  return info;
+}
+
+/** Stops the QR share; resolves false when none was running. */
+export async function stopQrShare(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("stop_qr_share");
+  } catch (err) {
+    throw new Error(invokeErrorMessage(err, "Could not stop QR sharing."));
+  }
+}
+
+/** The running QR share, or null when none (or on old backends). */
+export async function fetchQrShareStatus(): Promise<QrShareInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return normalizeQrShareInfo(await invoke<unknown>("qr_share_status"));
+  } catch {
+    return null;
   }
 }

@@ -7,6 +7,7 @@ import {
   EyeIcon,
   DownloadIcon,
   CloseIcon,
+  QrIcon,
   SearchIcon,
   TransferIcon,
 } from "../components/ui/Icons";
@@ -69,6 +70,8 @@ interface TransfersPageProps {
   transfersPaused: boolean;
   onSendPaths: (peerIdHex: string, paths: string[]) => Promise<string>;
   onTogglePauseAll: () => Promise<void>;
+  /** Opens the Share-by-QR modal (owned by App, also in the palette). */
+  onShareQr: () => void;
   onGoHome: () => void;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
@@ -296,6 +299,7 @@ export function TransfersPage({
   transfers,
   transfersPaused,
   onTogglePauseAll,
+  onShareQr,
   onGoHome,
   onToast,
 }: TransfersPageProps) {
@@ -1622,6 +1626,10 @@ export function TransfersPage({
           <h2 className="dp-page-heading">{t("transfers.title")}</h2>
         </div>
         <div className="dp-row-right">
+          <ActionButton size="sm" onClick={onShareQr}>
+            <QrIcon size={13} />
+            <span>Share by QR</span>
+          </ActionButton>
           <ActionButton
             size="sm"
             onClick={() =>

@@ -39,6 +39,10 @@ fn default_screen_preview_interval_secs() -> u32 {
     30
 }
 
+fn default_crossing_animation_enabled() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +131,11 @@ pub struct AppSettings {
     /// to `15..=3600` when applied so previews stay low-rate).
     #[serde(default = "default_screen_preview_interval_secs")]
     pub screen_preview_interval_secs: u32,
+    /// Brief overlay animation on this system when the cursor
+    /// crosses a screen edge to/from another system (default
+    /// `true`). Purely visual: crossing itself is unaffected.
+    #[serde(default = "default_crossing_animation_enabled")]
+    pub crossing_animation_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -153,6 +162,7 @@ impl Default for AppSettings {
             screen_preview_enabled: false,
             screen_preview_source: default_screen_preview_source(),
             screen_preview_interval_secs: default_screen_preview_interval_secs(),
+            crossing_animation_enabled: default_crossing_animation_enabled(),
         }
     }
 }
@@ -544,6 +554,7 @@ mod tests {
         assert!(!s.screen_preview_enabled);
         assert_eq!(s.screen_preview_source, "wallpaper");
         assert_eq!(s.screen_preview_interval_secs, 30);
+        assert!(s.crossing_animation_enabled);
     }
 
     #[test]
@@ -619,6 +630,7 @@ mod tests {
         settings.remove("screen_preview_enabled");
         settings.remove("screen_preview_source");
         settings.remove("screen_preview_interval_secs");
+        settings.remove("crossing_animation_enabled");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
@@ -632,6 +644,7 @@ mod tests {
         assert!(!loaded.settings.screen_preview_enabled);
         assert_eq!(loaded.settings.screen_preview_source, "wallpaper");
         assert_eq!(loaded.settings.screen_preview_interval_secs, 30);
+        assert!(loaded.settings.crossing_animation_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

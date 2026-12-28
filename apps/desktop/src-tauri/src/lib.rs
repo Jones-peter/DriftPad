@@ -1,5 +1,6 @@
 //! Driftpad Tauri v2 desktop shell (talks to `driftpadd` over IPC; never on the input hot path).
 
+mod qr_share;
 mod session_bridge;
 mod share_bridge;
 
@@ -31,6 +32,8 @@ struct DesktopBridgeState {
     embedded_state: DaemonIpcState,
     discovered_peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
     hub: ServerHub,
+    /// Single active QR-code file share (see `qr_share`).
+    qr_share: qr_share::QrShareState,
 }
 
 impl DesktopBridgeState {
@@ -65,6 +68,7 @@ impl DesktopBridgeState {
             embedded_state,
             discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
             hub,
+            qr_share: qr_share::QrShareState::default(),
         }
     }
 
@@ -1048,6 +1052,29 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
     }
 }
 
+/// Starts a QR-code file share: serves `paths` over a token-gated
+/// LAN HTTP URL for 10 minutes (replacing any active share). The
+/// frontend renders the QR code from the returned `url`.
+#[tauri::command]
+fn start_qr_share(
+    bridge: State<'_, DesktopBridgeState>,
+    paths: Vec<String>,
+) -> Result<qr_share::QrShareInfo, String> {
+    bridge.qr_share.start(&paths)
+}
+
+/// Stops the active QR-code file share. Returns whether one was live.
+#[tauri::command]
+fn stop_qr_share(bridge: State<'_, DesktopBridgeState>) -> bool {
+    bridge.qr_share.stop()
+}
+
+/// The live QR-code file share, or `null` when none is running.
+#[tauri::command]
+fn qr_share_status(bridge: State<'_, DesktopBridgeState>) -> Option<qr_share::QrShareInfo> {
+    bridge.qr_share.status()
+}
+
 /// Shows the standalone approval window: its own always-on-top
 /// Tauri window (AnyDesk-style), so a connection request is visible
 /// even when the main window is minimised or hidden to the tray.
@@ -1160,6 +1187,9 @@ pub fn run() -> Result<(), tauri::Error> {
             // Pre-install input hooks now so the keyboard is ready
             // the moment a session connects (no hook-install /
             // watchdog-repair delay after connect).
+            // Crossing-animation window opens from the capture loop
+            // via the hub; wire the app handle before capture starts.
+            warm_hub.set_app_handle(app.handle().clone());
             warm_hub.warm_capture(warm_state);
             // Pairing-consent event emission: the UI polls
             // `get_pending_pairing_request` as a fallback, but the modal
@@ -1464,6 +1494,9 @@ pub fn run() -> Result<(), tauri::Error> {
             export_audit_log_json,
             get_autostart_enabled,
             set_autostart_enabled,
+            start_qr_share,
+            stop_qr_share,
+            qr_share_status,
         ])
         .run(tauri::generate_context!())
 }

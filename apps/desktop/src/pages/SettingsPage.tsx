@@ -111,6 +111,12 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     description: "Flip vertical scroll wheel direction on controlled systems.",
   },
   {
+    id: "crossing_animation_enabled",
+    category: "switching",
+    title: "Crossing animation",
+    description: "Show the mascot drifting across the screen edge when control moves to another system.",
+  },
+  {
     id: "clipboard_direction",
     category: "clipboard",
     title: "Clipboard sync direction",
@@ -471,6 +477,20 @@ export function SettingsPage({
               onUpdateConfig((cfg) => ({
                 ...cfg,
                 settings: { ...cfg.settings, connection_request_notifications: next },
+              }))
+            }
+          />
+        );
+      case "crossing_animation_enabled":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.crossing_animation_enabled ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, crossing_animation_enabled: next },
               }))
             }
           />
