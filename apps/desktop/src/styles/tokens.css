@@ -2183,6 +2183,23 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
   border-radius: 12px;
 }
 
+/* Standalone approval window (?approval=1): fills its own
+   always-on-top Tauri window, no backdrop. */
+.dp-approval-window {
+  min-height: 100vh;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  background: var(--dp-surface);
+}
+.dp-modal--window {
+  width: 100%;
+  border-radius: 0;
+  box-shadow: none;
+  justify-content: center;
+  animation: none;
+}
+
 /* ---------- toasts ---------- */
 .dp-toast-stack {
   position: fixed;

@@ -21,7 +21,7 @@ use driftpad_protocol::GoodbyeReason;
 use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug)]
@@ -948,10 +948,11 @@ async fn check_for_update(
 
 #[tauri::command]
 async fn download_and_install_update(
+    app: AppHandle,
     installer_url: String,
     sha256sums_url: Option<String>,
 ) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
+    let message = tokio::task::spawn_blocking(move || {
         driftpad_platform::download_verified_update_and_launch(
             &installer_url,
             sha256sums_url.as_deref(),
@@ -959,7 +960,17 @@ async fn download_and_install_update(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("update task failed: {e}"))?
+    .map_err(|e| format!("update task failed: {e}"))??;
+    // Silent NSIS update: the hidden helper is waiting to replace
+    // our files and relaunch us, so exit now (no goodbye: peers see
+    // a transient loss and can reconnect after the restart).
+    if message.contains("Silent update started") {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            app.exit(0);
+        });
+    }
+    Ok(message)
 }
 
 #[tauri::command]
@@ -1030,6 +1041,58 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
     }
 }
 
+/// Shows the standalone approval window: its own always-on-top
+/// Tauri window (AnyDesk-style), so a connection request is visible
+/// even when the main window is minimised or hidden to the tray.
+/// Created on demand, reused while open, closed by the pairing
+/// watcher once the request resolves or expires.
+fn show_approval_window(app: &AppHandle) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("approval") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_always_on_top(true);
+            let _ = window.set_focus();
+            return;
+        }
+        match WebviewWindowBuilder::new(
+            &app,
+            "approval",
+            WebviewUrl::App("index.html?approval=1".into()),
+        )
+        .title("DriftPad — Connection request")
+        .inner_size(440.0, 600.0)
+        .resizable(false)
+        .always_on_top(true)
+        .center()
+        .focused(true)
+        .build()
+        {
+            Ok(window) => {
+                let _ = window.set_focus();
+            }
+            Err(err) => {
+                driftpad_daemon::log_line(
+                    driftpad_daemon::LogLevel::Error,
+                    "desktop.pairing",
+                    &format!("could not open approval window: {err}"),
+                );
+            }
+        }
+    });
+}
+
+/// Closes the approval window if it is open (request resolved/expired).
+fn close_approval_window(app: &AppHandle) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("approval") {
+            let _ = window.close();
+        }
+    });
+}
+
 /// Runs the Driftpad Tauri desktop application with system tray menu.
 ///
 /// # Errors
@@ -1053,23 +1116,35 @@ pub fn run() -> Result<(), tauri::Error> {
         .plugin(tauri_plugin_dialog::init())
         .manage(bridge_state)
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
+            // Closing the approval window without answering rejects
+            // the pending request, like dismissing a system dialog.
+            if window.label() == "approval"
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
             {
-                session_bridge::close_all_identify_overlays(window.app_handle());
-                // Say goodbye so the peer clears session intent
-                // instead of auto-reconnecting / prompting when
-                // this app reopens; brief grace for the flush.
-                window
-                    .app_handle()
-                    .state::<DesktopBridgeState>()
-                    .hub
-                    .disconnect_all_peers(GoodbyeReason::AppShutdown);
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                window.app_handle().exit(0);
+                let bridge = window.app_handle().state::<DesktopBridgeState>();
+                if let Some(req) = bridge.embedded_state.pairing_gate().pending_request() {
+                    bridge
+                        .embedded_state
+                        .pairing_gate()
+                        .resolve_consent_with_file_access(req.id, false, None);
+                }
+            }
+            // Main window close hides to the tray (the listener and
+            // approval window keep working); tray Quit exits.
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if matches!(event, tauri::WindowEvent::Destroyed) {
+                    session_bridge::close_all_identify_overlays(window.app_handle());
+                    window
+                        .app_handle()
+                        .state::<DesktopBridgeState>()
+                        .hub
+                        .disconnect_all_peers(GoodbyeReason::AppShutdown);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    window.app_handle().exit(0);
+                }
             }
         })
         .setup(move |app| {
@@ -1104,11 +1179,13 @@ pub fn run() -> Result<(), tauri::Error> {
                                     ),
                                 );
                                 let _ = watcher_app.emit("driftpad://pairing-request", req);
+                                show_approval_window(&watcher_app);
                             }
                             None => {
                                 if let Some(id) = last_id.take() {
                                     let _ = watcher_app
                                         .emit("driftpad://pairing-request-cleared", id);
+                                    close_approval_window(&watcher_app);
                                 }
                             }
                             _ => {}
@@ -1291,13 +1368,13 @@ pub fn run() -> Result<(), tauri::Error> {
                 }
             });
 
-            let show_item = MenuItemBuilder::new("Open Driftpad Desk")
+            let show_item = MenuItemBuilder::new("Open DriftPad")
                 .id("show")
                 .build(app)?;
             let panic_item = MenuItemBuilder::new("Return Control Local (Panic)")
                 .id("panic")
                 .build(app)?;
-            let quit_item = MenuItemBuilder::new("Close Driftpad Window")
+            let quit_item = MenuItemBuilder::new("Quit DriftPad")
                 .id("quit")
                 .build(app)?;
 

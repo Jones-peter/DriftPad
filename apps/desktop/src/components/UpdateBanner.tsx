@@ -84,7 +84,7 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
             }
           }}
         >
-          {installing ? "Downloading..." : "Download & install"}
+          {installing ? "Downloading..." : "Update & restart"}
         </ActionButton>
       ) : (
         <ActionButton

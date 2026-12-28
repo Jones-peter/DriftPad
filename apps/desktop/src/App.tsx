@@ -4,10 +4,9 @@ import { MonitorBadgeIcon, ReturnHomeIcon } from "./components/ui/Icons";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
-import { ActionButton } from "./components/ui/ActionButton";
-import { Mascot, MASCOT_SIZE } from "./components/ui/Mascot";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { ApprovalWindow } from "./components/ApprovalWindow";
 import {
   connectByConnectionNumber,
   createFallbackSnapshot,
@@ -18,14 +17,11 @@ import {
   fetchPendingPairingRequest,
   estimateSpeedBps,
   fetchUiSnapshot,
-  isSessionRequest,
-  loadFileAccessByDefault,
   panicRelease,
   peerIdHexToConnectionNumber,
   persistUiConfig,
   polledJsonEqual,
   requestConnectionAttention,
-  respondToPairingRequest,
   revokePeer,
   sendPathsToPeer,
   setDiscoverMode as pushDiscoverMode,
@@ -230,6 +226,9 @@ export function App() {
   // Standalone desktop-wide Identify overlay window mode (?identify=N&name=...)
   const overlayParams =
     typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  if (overlayParams?.get("approval") === "1") {
+    return <ApprovalWindow />;
+  }
   const overlayIdentifyNum = overlayParams?.get("identify");
   if (overlayIdentifyNum) {
     const overlayName = overlayParams?.get("name") ?? "Driftpad";
@@ -281,16 +280,6 @@ function MainApp() {
         }
       : null,
   );
-  const [pairingResponding, setPairingResponding] = useState(false);
-  // Approval popup "Can access my shared files" checkbox, keyed by
-  // request id so a new request never flashes (or submits) the
-  // previous request's choice; unset = the backend's per-request
-  // default (Settings default, or the peer's current permission on
-  // a session re-approval).
-  const [pairingFileAccessChoice, setPairingFileAccessChoice] = useState<{
-    requestId: number;
-    value: boolean;
-  } | null>(null);
   // Discover mode (Connect / Get connected), persisted locally; a live
   // session overrides it in HomePage. Dev ?mode= forces it for previews.
   const [discoverMode, setDiscoverMode] = useState<DiscoverMode>(() => {
@@ -310,7 +299,6 @@ function MainApp() {
   useEffect(() => {
     void pushDiscoverMode(loadDiscoverMode());
   }, []);
-  const [pairingNowS, setPairingNowS] = useState(() => Math.floor(Date.now() / 1000));
   // Config editing/persistence bookkeeping (see updateConfig/mergeSnapshot).
   const configRef = useRef<DaemonPersistentConfig>(snapshot.config);
   const lastConfigEditRef = useRef(0);
@@ -611,17 +599,6 @@ function MainApp() {
     void triggerIdentifyBroadcast();
   };
 
-  // Live countdown on the consent modal (request auto-rejects at expiry).
-  useEffect(() => {
-    if (!pendingPairing) return;
-    setPairingNowS(Math.floor(Date.now() / 1000));
-    const id = window.setInterval(
-      () => setPairingNowS(Math.floor(Date.now() / 1000)),
-      1000,
-    );
-    return () => window.clearInterval(id);
-  }, [pendingPairing]);
-
   // Flash taskbar / bounce dock for an approval request (30s to
   // answer) unless the user turned connection notifications off.
   const notificationsEnabled =
@@ -632,72 +609,6 @@ function MainApp() {
       void requestConnectionAttention();
     }
   }, [pendingPairingId, notificationsEnabled]);
-
-  // The backend's per-request default wins: for a session
-  // re-approval it is the peer's current permission, so a peer the
-  // user previously unchecked stays unchecked. The Settings toggle
-  // is only the fallback for old backends that send no default.
-  const pairingFileAccess =
-    pendingPairing && pairingFileAccessChoice?.requestId === pendingPairing.id
-      ? pairingFileAccessChoice.value
-      : (pendingPairing?.file_access_default ??
-        loadFileAccessByDefault(snapshot.config.settings.default_file_access));
-  const setPairingFileAccess = (value: boolean) => {
-    if (pendingPairing) {
-      setPairingFileAccessChoice({ requestId: pendingPairing.id, value });
-    }
-  };
-  // Move focus into the approval dialog when it appears so keyboard
-  // users land on it instead of the page behind it.
-  const pairingDialogRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (pendingPairingId !== undefined && !isLoading) {
-      pairingDialogRef.current?.focus();
-    }
-  }, [pendingPairingId, isLoading]);
-
-  const respondToPendingPairing = async (accept: boolean) => {
-    if (!pendingPairing || pairingResponding) return;
-    const request = pendingPairing;
-    setPairingResponding(true);
-    try {
-      const resolved = await respondToPairingRequest(
-        request.id,
-        accept,
-        accept && pairingFileAccess,
-      );
-      // Only clear if this is still the request on screen; a newer
-      // request that arrived while responding must stay visible.
-      setPendingPairing((prev) => (prev?.id === request.id ? null : prev));
-      if (!resolved) {
-        // The 30s window closed (or it was already resolved) before the
-        // click landed — never claim a pairing happened when it did not.
-        pushToast(
-          "warn",
-          "Connection request expired",
-          `Ask ${request.peer_name} to connect again.`,
-        );
-      } else if (accept) {
-        pushToast("ok", "Connection accepted", `${request.peer_name} is now connected.`);
-      } else {
-        pushToast("warn", "Connection rejected");
-      }
-    } finally {
-      setPairingResponding(false);
-    }
-  };
-
-  // Escape rejects the consent prompt, like dismissing a system dialog.
-  useEffect(() => {
-    if (!pendingPairing) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void respondToPendingPairing(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-    // respondToPendingPairing reads current state; rebind per request.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingPairing, pairingResponding, pairingFileAccess]);
 
   /**
    * Applies a config edit locally and persists it via save_ui_config.
@@ -778,9 +689,6 @@ function MainApp() {
       ? [`${t("home.controlling")} ${peerNames(session.controlling)}`]
       : []),
   ];
-  const pairingSecondsLeft = pendingPairing
-    ? Math.max(0, pendingPairing.expires_at_unix_s - pairingNowS)
-    : 0;
 
 
   return (
@@ -861,86 +769,9 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      {/* Approval modal everywhere: every page, every mode — including
-          Get connected, which has no side requests panel/list. */}
-      {pendingPairing && (
-        <div className="dp-modal-backdrop">
-          <div
-            className="dp-modal"
-            role="alertdialog"
-            aria-modal="true"
-            aria-label="Connection request"
-            aria-describedby="dp-pairing-desc"
-            tabIndex={-1}
-            ref={pairingDialogRef}
-          >
-            <Mascot pose="approval" size={MASCOT_SIZE.modal} />
-            <h2 className="dp-modal-title">{pendingPairing.peer_name} wants to connect</h2>
-            <p className="dp-modal-sub" id="dp-pairing-desc">
-              {isSessionRequest(pendingPairing)
-                ? "This computer is already paired, but approval is required every time. It will control this computer's mouse and keyboard."
-                : "This is a new computer. It will control this computer's mouse and keyboard."}
-              {pendingPairing.remote_address && (
-                <>
-                  {" "}
-                  From <span className="dp-mono">{pendingPairing.remote_address}</span>.
-                </>
-              )}
-            </p>
-            {session.controlling.length > 0 && (
-              <p className="dp-modal-sub">
-                Busy: this computer is controlling{" "}
-                {session.controlling.map((peer) => peer.name).join(", ")} and cannot be
-                controlled at the same time. Disconnect those systems first.
-              </p>
-            )}
-            {isSessionRequest(pendingPairing) ? (
-              <p className="dp-modal-sub">
-                Accept only if you expect this connection. Auto-rejects in{" "}
-                {pairingSecondsLeft}s.
-              </p>
-            ) : (
-              <div className="dp-modal-code">
-                <span className="dp-modal-code-label">Confirmation code</span>
-                <span className="dp-mono dp-modal-code-value">
-                  {pendingPairing.confirmation_code}
-                </span>
-                <span className="dp-modal-code-hint">
-                  Accept only if you expect this computer to connect now.
-                  Auto-rejects in {pairingSecondsLeft}s.
-                </span>
-              </div>
-            )}
-            <label className="dp-modal-checkbox">
-              <input
-                type="checkbox"
-                checked={pairingFileAccess}
-                disabled={pairingResponding || session.controlling.length > 0}
-                onChange={(e) => setPairingFileAccess(e.target.checked)}
-              />
-              <span>
-                <strong>{t("approval.fileAccess")}</strong>
-                <small>{t("approval.fileAccessHint")}</small>
-              </span>
-            </label>
-            <div className="dp-modal-actions">
-              <ActionButton
-                disabled={pairingResponding}
-                onClick={() => void respondToPendingPairing(false)}
-              >
-                Reject
-              </ActionButton>
-              <ActionButton
-                variant="primary"
-                disabled={pairingResponding || session.controlling.length > 0}
-                onClick={() => void respondToPendingPairing(true)}
-              >
-                Accept
-              </ActionButton>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Approval requests open in their own always-on-top window
+          (backend-managed), so they show even when this window is
+          minimised or hidden to the tray. */}
 
       <div className="dp-main-scroll">
         {activeTab === "home" && (
