@@ -18,6 +18,8 @@ Every connection requires explicit approval on the Get connected computer — **
 
 The prompt shows who is asking, and from which local address. For a **new** computer it also shows a confirmation code; for a computer that has connected before, the prompt says so — either way, approve only if you expect the connection. Approve and the session starts; decline (or let it time out) and nothing connects.
 
+The prompt also carries a **Can access my shared files** checkbox, checked by default (Settings → **Allow file access by default** changes the starting state). Leave it checked and the connecting system may browse and download the folders you share in Transfers → **My shares** — where you can still limit each share to specific systems. Uncheck it and the connection is control-only: no file browsing, no downloads, and that system cannot relay file requests for others either.
+
 ![Get connected screen showing the 9-digit connection number and waiting for connection requests](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/get-connected.svg)
 
 *Get connected: this computer waits here, and every request pops up for approval before anything connects.*

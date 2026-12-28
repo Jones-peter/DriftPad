@@ -3,7 +3,7 @@ title: Getting Started
 description: Control multiple systems on your local network with one mouse and keyboard — Connect to systems on the controller, Get connected and approve on each client.
 ---
 
-**Drift across screens.** DriftPad is an open-source app where **one mouse and keyboard controls multiple systems on your network**, arranged as one desk. Clipboard sync and a local file sharing shelf travel over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
+**Drift across screens.** DriftPad is an open-source app where **one mouse and keyboard controls multiple systems on your network**, arranged as one desk. Clipboard sync and a local network file manager travel over encrypted QUIC (TLS 1.3) on your local network. No account, no relay server.
 
 Windows is the reference platform. Linux X11 has a backend; Linux Wayland input is not working yet, and macOS is untested on hardware with no installer (build from source). See the [support matrix](../support-matrix/).
 
@@ -25,7 +25,7 @@ A computer already controlled by another system is **busy** and refuses other co
 1. **Install DriftPad on every system** from the [Download & Install](../install/) page, and put them on the same local network.
 2. On the computer to be controlled, choose **Get connected**. Note its 9-digit connection number — it identifies the computer, but grants nothing by itself.
 3. On the computer with your mouse and keyboard, choose **Connect to systems**, then pick a system from the nearby list or enter its 9-digit number. Repeat to add more systems to the same desk — each one approves its own connection. Discovery uses mDNS with a UDP 24801 broadcast beacon as fallback; if your network blocks both, use the manual IP fallback (see [Firewall & Ports](../firewall/)).
-4. **Approve the request** on the Get connected computer. The popup names the computer asking; for a new computer it also shows a confirmation code. A computer that has connected before is labelled as already paired — approval is still required. Decline, and nothing connects.
+4. **Approve the request** on the Get connected computer. The popup names the computer asking; for a new computer it also shows a confirmation code. A computer that has connected before is labelled as already paired — approval is still required. The popup also has a **Can access my shared files** checkbox (checked by default; change the default in Settings → **Allow file access by default**): uncheck it and that system can control this computer but cannot browse or download its shared files. Decline, and nothing connects.
 5. **Arrange the desk**: open the Desk tab and snap every connected system against the edge it physically sits on, including outer edges of multi-monitor setups. The arrangement syncs live to all connected systems. **Identify** flashes numbered markers so you know which screen is which.
 
 Then push the cursor through the shared edge — keyboard and clipboard follow. `Ctrl+Alt+Shift+Esc` returns control to your local computer at any time and releases held keys.
@@ -33,11 +33,11 @@ Then push the cursor through the shared edge — keyboard and clipboard follow. 
 ## Clipboard and files
 
 - **Clipboard**: copy text or an image on one system, paste on any other connected system. Direction (bidirectional, send only, receive only, off) is set in Settings.
-- **Network file sharing**: share a file or folder to the network shelf instead of sending it to one machine. Every connected system sees the shared list (name and size only, never your local paths) and downloads what it needs. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. There is no dragging files across the screen edge.
+- **Network file manager**: the Transfers page has three tabs. **Systems** shows each connected system as a card — open one to browse its shared files and folders level by level (breadcrumbs, search in the current folder, image/text preview without downloading). **My shares** is where you share files or a whole folder and choose, per share, which connected systems may access it. **Downloads** shows transfer activity and history with speed and time remaining. A file downloads directly; a folder is zipped by the computer that owns it and arrives as one `.zip`. You can also drag files onto a system card to share them with that system only. Downloads are resumable and BLAKE3-verified, run at low priority so input never waits on them, and are never auto-opened. Local paths are never announced, and very large folders are shown in pages rather than all at once.
 
-![Transfers screen: files and folders shared to the network shelf, with download buttons for the connected computer](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
+![Transfers screen: the tabbed network file manager: Systems, My shares and Downloads](https://raw.githubusercontent.com/Jones-peter/DriftPad/main/docs/assets/screenshots/transfers.svg)
 
-*Transfers: the network shelf. Shared items show name and size only; any connected system downloads what it needs.*
+*Transfers: the network file manager — Systems, My shares and Downloads tabs. Shared items show name and size only; local paths are never announced.*
 
 ## If it does not connect
 

@@ -8,7 +8,7 @@
 
 <p align="center">
   One mouse and keyboard controls multiple systems on your network —
-  clipboard follows, and files are shared on a local network shelf.<br />
+  clipboard follows, and files are shared on a local network file manager.<br />
   Local network only, encrypted, no account, no cloud.
 </p>
 
@@ -64,7 +64,7 @@ warn on first install.
 3. **Drift.** Arrange all systems on the Desk tab, then move the cursor
    across screen edges — mouse and keyboard cross from system to system.
    Clipboard follows (direction is configurable in Settings), files are
-   shared on the local network shelf, and a hotkey — or Disconnect on one
+   shared on the local network file manager, and a hotkey — or Disconnect on one
    system in the Connected systems list, leaving the others connected —
    brings control back.
 
@@ -74,7 +74,7 @@ warn on first install.
 | --- | --- |
 | **Mouse & keyboard** | One controller drives multiple systems; edge crossing between all of them, multi-monitor desk arrangement that syncs live to every connected system |
 | **Clipboard** | Copy on one system, paste on any other connected system (text and images; direction configurable) |
-| **Files & folders** | Local file sharing platform: share into the network shelf for every connected system, or send directly; resumable transfers with BLAKE3 verification |
+| **Files & folders** | Local network file manager: browse connected systems' shared folders level by level, folder downloads arrive as a zip from the owner, per-connection and per-share access control; resumable transfers with BLAKE3 verification |
 | **Consent pairing** | The controlled computer approves every connection; pairing is pinned to device keys |
 | **Local & encrypted** | LAN discovery, QUIC with TLS 1.3, no account and no cloud relay |
 | **Diagnostics** | `driftpad doctor` checks session, permissions, config, trust, ports and firewall |

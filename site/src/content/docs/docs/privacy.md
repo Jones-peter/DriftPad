@@ -5,7 +5,7 @@ description: DriftPad works on your local network only — no account, no relay 
 
 _Last updated: 26 December 2026. This policy describes the DriftPad app and this website as they work today; if that changes, this page changes with it._
 
-DriftPad lets one mouse and keyboard control multiple systems on the same local network, with a local file sharing shelf between them. It is built so that your input, clipboard and files never pass through anyone else's server — because there isn't one.
+DriftPad lets one mouse and keyboard control multiple systems on the same local network, with a local network file manager between them. It is built so that your input, clipboard and files never pass through anyone else's server — because there isn't one.
 
 ## The short version
 
@@ -27,11 +27,11 @@ Anyone on the same local network can see that a DriftPad computer exists and wha
 
 ## What crosses between connected systems
 
-Only after approval, and only between the connected systems on your desk (client-to-client clipboard and shelf downloads are relayed through the controller), over the encrypted links:
+Only after approval, and only between the connected systems on your desk (client-to-client clipboard and file downloads are relayed through the controller), over the encrypted links:
 
 - mouse, keyboard and scroll input from the controlling computer,
 - clipboard text and images, in the direction you allow in Settings (bidirectional, send only, receive only, or off),
-- the shared-file list (file name and size — never your local folder paths) and the contents of a shared file or folder **when another connected system downloads it** from the network shelf. Files are only shared with currently connected, approved systems; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
+- the shared-file list and folder listings (names and sizes — never your local folder paths), previews of shared images/text, and the contents of a shared file or folder **when another connected system downloads it** (folders arrive as a `.zip` made by the owning computer). Files are only shared with currently connected, approved systems that you allowed file access — per connection in the approval popup, and per share in Transfers → **My shares**; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
 
 ## What is stored on your computer
 
