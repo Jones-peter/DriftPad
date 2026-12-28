@@ -24,6 +24,7 @@ export default defineConfig({
           items: [
             { label: "Download & Install", slug: "docs/install" },
             { label: "Getting Started", slug: "docs/getting-started" },
+            { label: "Plugins", slug: "docs/plugins" },
             { label: "Multi-Monitor Desks", slug: "docs/multi-monitor" },
             { label: "OS Permissions & Limits", slug: "docs/permissions" },
             { label: "Platform Support Matrix", slug: "docs/support-matrix" },

@@ -70,6 +70,19 @@ export interface AppSettings {
   qr_share_approval_required?: boolean;
   /** Devices on a QR share may upload files back (default on). */
   qr_share_upload_enabled?: boolean;
+  /**
+   * Closing the main window: "quit" (default — app exits fully,
+   * nothing lingers in the tray/background) or "tray" (hide to
+   * tray, keep listening). Minimising never quits either way.
+   * Absent on old backends = "quit".
+   */
+  close_behavior?: "quit" | "tray";
+  /** Drift Island mascot pill overlay (default on). */
+  drift_island_enabled?: boolean;
+  /** Plugin ids disabled in Settings → Plugins. */
+  disabled_plugins?: string[];
+  /** Remote wake/lock/shutdown base; not active yet. */
+  remote_power_enabled?: boolean;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -89,9 +102,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   update_channel: "stable",
   connection_request_notifications: true,
   default_file_access: true,
-  clipboard_files_enabled: false,
+  clipboard_files_enabled: true,
   clipboard_files_max_mb: 100,
-  edge_drag_enabled: false,
+  edge_drag_enabled: true,
   screen_preview_enabled: false,
   screen_preview_source: "wallpaper",
   screen_preview_interval_secs: 30,
@@ -101,6 +114,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   qr_share_pin_required: false,
   qr_share_approval_required: true,
   qr_share_upload_enabled: true,
+  close_behavior: "quit",
+  drift_island_enabled: true,
+  disabled_plugins: [],
+  remote_power_enabled: false,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -737,6 +754,33 @@ export interface LivePeerMetric {
   suppression_active?: boolean;
   cursor_clipped?: boolean;
   foreground_is_own_process?: boolean;
+  /** Peer-reported battery percent; absent/null = unavailable. */
+  battery_percent?: number | null;
+  charging?: boolean | null;
+  /** Peer-reported master volume percent / mute. */
+  volume_percent?: number | null;
+  muted?: boolean | null;
+}
+
+/** Battery/volume of one system; null fields are unavailable. */
+export interface SystemStatus {
+  battery_percent: number | null;
+  charging: boolean | null;
+  volume_percent: number | null;
+  muted: boolean | null;
+}
+
+export async function fetchLocalSystemStatus(): Promise<SystemStatus | null> {
+  if (!isTauriRuntime()) {
+    return import.meta.env.DEV
+      ? { battery_percent: 73, charging: true, volume_percent: 40, muted: false }
+      : null;
+  }
+  try {
+    return await invoke<SystemStatus>("get_local_system_status");
+  } catch {
+    return null;
+  }
 }
 
 export interface TransferProgressEvent {
@@ -1641,4 +1685,78 @@ export async function revokeQrSession(id: string | number): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** One plugin registry row (Settings → Plugins). */
+export interface PluginInfo {
+  manifest: {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+    capabilities: string[];
+    author?: string;
+    min_driftpad_version?: string;
+    actions?: { id: string; title: string; capability: string }[];
+    default_enabled?: boolean;
+  };
+  builtin: boolean;
+  enabled: boolean;
+}
+
+const DEV_PLUGINS: PluginInfo[] = [
+  {
+    manifest: {
+      id: "drift-island",
+      name: "Drift Island",
+      version: "1.1.0-beta.1",
+      description:
+        "Mascot pill overlay: connection status, transfer progress, approval shortcut.",
+      capabilities: ["overlay", "status-read"],
+    },
+    builtin: true,
+    enabled: true,
+  },
+  {
+    manifest: {
+      id: "system-status",
+      name: "Battery & volume",
+      version: "1.1.0-beta.1",
+      description:
+        "Shows this computer's battery/volume and shares it with connected systems.",
+      capabilities: ["status-read"],
+    },
+    builtin: true,
+    enabled: true,
+  },
+  {
+    manifest: {
+      id: "ping",
+      name: "Ping (example)",
+      version: "1.1.0-beta.1",
+      description:
+        "Example plugin: proves the registry, capability check and action dispatch.",
+      capabilities: ["notifications"],
+    },
+    builtin: true,
+    enabled: true,
+  },
+];
+
+export async function fetchPlugins(): Promise<PluginInfo[]> {
+  if (!isTauriRuntime()) return import.meta.env.DEV ? DEV_PLUGINS : [];
+  try {
+    return await invoke<PluginInfo[]>("list_plugins");
+  } catch {
+    return [];
+  }
+}
+
+/** Runs an allowlisted built-in plugin action (e.g. ping). */
+export async function runPluginAction(
+  pluginId: string,
+  action: string,
+): Promise<string> {
+  if (!isTauriRuntime()) return "Pong from the DriftPad mascot.";
+  return invoke<string>("run_plugin_action", { pluginId, action });
 }

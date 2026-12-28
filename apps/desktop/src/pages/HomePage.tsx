@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { NearbyRadar } from "../components/home/NearbyRadar";
+import { SystemStatusCard } from "../components/SystemStatusCard";
 import {
   avatarToneFor,
   buildRadarPeers,
@@ -468,6 +469,7 @@ export function HomePage({
               <NoticeBanner tone="warn">{t("home.radarDiscoveryOffHint")}</NoticeBanner>
             )}
           </section>
+          <SystemStatusCard localName={snapshot.config.machine_name} metrics={liveMetrics} />
         </div>
       </main>
     );
@@ -537,6 +539,7 @@ export function HomePage({
             {onlineCount} {t("home.devicesOnline")}
           </span>
         </div>
+        <SystemStatusCard localName={snapshot.config.machine_name} metrics={liveMetrics} />
 
         {controlling.length > 0 && (
           <section aria-label={t("home.connectedSystems")}>

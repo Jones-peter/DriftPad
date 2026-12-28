@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use bytes::Bytes;
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, ControlStreamDecoder, FAST_CONTROL_BUF_LEN, FastControlMsg,
-    MAX_CLIPBOARD_IMAGE_BYTES, MAX_PREVIEW_JPEG_BYTES, MotionDatagram, PreviewFrame,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_PREVIEW_JPEG_BYTES, MotionDatagram, PreviewFrame, SystemStatus,
     encode_control_vec, encode_fast_msg,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -49,6 +49,11 @@ pub const CLIPBOARD_FILES_STREAM_PREFACE: &[u8; 2] = b"C1";
 /// bounded [`PreviewFrame`] per stream, lowest priority. Old peers
 /// drop the unknown preface harmlessly.
 pub const PREVIEW_STREAM_PREFACE: &[u8; 2] = b"P1";
+/// Battery/volume status stream preface (`B1`): one bounded
+/// [`SystemStatus`] per stream, lowest priority, ~30 s cadence.
+/// Old peers drop the unknown preface harmlessly, so status
+/// sharing never disturbs an older peer's session.
+pub const STATUS_STREAM_PREFACE: &[u8; 2] = b"B1";
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
 const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
@@ -820,6 +825,8 @@ pub enum PeerDataEvent {
     ClipboardFilesStream(QuicBiStream),
     /// Incoming preview thumbnail (`b"P1"`, already bounded/decoded).
     Preview(PreviewFrame),
+    /// Incoming battery/volume status (`b"B1"`, already decoded).
+    SystemStatus(SystemStatus),
 }
 
 /// Cloneable handle to the QUIC connection's background data lanes (clipboard + file streams),
@@ -927,6 +934,29 @@ impl PeerDataChannel {
         Ok(())
     }
 
+    /// Sends one battery/volume status on its own lowest-priority
+    /// stream (`b"B1"` preface). Fire-and-forget, low-rate.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if QUIC stream transmission fails.
+    pub async fn send_system_status(&self, status: &SystemStatus) -> Result<(), NetError> {
+        let mut send = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open status stream failed: {e}")))?
+            .0;
+        let _ = send.set_priority(FILE_STREAM_PRIORITY - 10);
+        send.write_all(STATUS_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("status preface write failed: {e}")))?;
+        send.write_all(&status.encode())
+            .await
+            .map_err(|e| NetError::Quic(format!("status write failed: {e}")))?;
+        let _ = send.finish();
+        Ok(())
+    }
+
     /// Accepts the next inbound clipboard uni-stream or file transfer bi-stream concurrently.
     ///
     /// # Errors
@@ -958,6 +988,16 @@ impl PeerDataChannel {
                                 send,
                                 recv,
                             }));
+                        }
+                        if &preface == STATUS_STREAM_PREFACE {
+                            // Fixed-size payload; malformed drops
+                            // just this stream.
+                            if let Ok(raw) = recv.read_to_end(64).await
+                                && let Ok(status) = SystemStatus::decode(&raw)
+                            {
+                                return Ok(PeerDataEvent::SystemStatus(status));
+                            }
+                            continue;
                         }
                         if &preface == PREVIEW_STREAM_PREFACE {
                             // Bounded read: an oversized or malformed

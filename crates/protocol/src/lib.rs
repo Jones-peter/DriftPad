@@ -5,6 +5,7 @@ pub mod codec;
 pub mod messages;
 pub mod pairing;
 pub mod preview;
+pub mod system_status;
 
 pub use clipboard::{
     CLIPBOARD_MAGIC, ClipboardPayload, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
@@ -31,6 +32,7 @@ pub use preview::{
     MAX_PREVIEW_HEIGHT, MAX_PREVIEW_JPEG_BYTES, MAX_PREVIEW_NAME_BYTES, MAX_PREVIEW_WIDTH,
     PREVIEW_MAGIC, PreviewFrame, PreviewKind,
 };
+pub use system_status::{SYSTEM_STATUS_MAGIC, SystemStatus};
 
 /// Current Driftpad wire protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;

@@ -45,6 +45,13 @@ export function ApprovalWindow() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    // Dev screenshot mock (?pairingMock=1): keep the mock request.
+    if (
+      import.meta.env.DEV &&
+      new URLSearchParams(window.location.search).get("pairingMock") === "1"
+    ) {
+      return;
+    }
     let active = true;
     const poll = () => {
       void fetchPendingPairingRequest().then((req) => {

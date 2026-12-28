@@ -96,7 +96,7 @@ fn arranged_peer_position_survives_reconnect_and_stale_save() {
     let saved = state.handle(IpcEnvelope {
         token: "desk-test-token".to_owned(),
         command: DaemonCommand::SaveConfig {
-            config: *config.clone(),
+            config: config.clone(),
         },
     });
     assert!(matches!(saved, IpcResponse::Ok { .. }));
@@ -116,7 +116,9 @@ fn arranged_peer_position_survives_reconnect_and_stale_save() {
     stale.desk_monitors.retain(|m| m.peer_id_hex == "local");
     let saved = state.handle(IpcEnvelope {
         token: "desk-test-token".to_owned(),
-        command: DaemonCommand::SaveConfig { config: stale },
+        command: DaemonCommand::SaveConfig {
+            config: Box::new(stale),
+        },
     });
     assert!(matches!(saved, IpcResponse::Ok { .. }));
     let desk = state.desk_monitors();
@@ -178,7 +180,9 @@ fn snapshot_config(state: &DaemonIpcState) -> DaemonPersistentConfig {
 fn save_config(state: &DaemonIpcState, config: DaemonPersistentConfig) {
     let saved = state.handle(IpcEnvelope {
         token: "desk-test-token".to_owned(),
-        command: DaemonCommand::SaveConfig { config },
+        command: DaemonCommand::SaveConfig {
+            config: Box::new(config),
+        },
     });
     assert!(matches!(saved, IpcResponse::Ok { .. }), "{saved:?}");
 }

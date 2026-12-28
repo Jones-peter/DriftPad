@@ -5,6 +5,7 @@ pub mod config;
 pub mod desk_sync;
 pub mod ipc;
 pub mod logging;
+pub mod plugins;
 pub mod update;
 
 use driftpad_core::{DeviceRole, SwitchState};
@@ -23,6 +24,10 @@ pub use ipc::{
     send_ipc_command, serve_one_ipc_request,
 };
 pub use logging::{LogLevel, init_logging, init_logging_for_data_dir, log_line};
+pub use plugins::{
+    PluginCapability, PluginInfo, PluginManifest, builtin_plugins, discover_external_plugins,
+    plugin_enabled, plugin_registry,
+};
 
 /// Lightweight status snapshot reported by the headless daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
