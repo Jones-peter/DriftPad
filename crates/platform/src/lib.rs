@@ -1,6 +1,7 @@
 //! OS-specific capture, injection, clipboard, monitor, and local IPC backend traits.
 
 pub mod clipboard;
+pub mod drag_source;
 pub mod fake;
 pub mod ipc;
 pub mod linux_keymap;
@@ -10,6 +11,7 @@ pub mod macos;
 pub mod macos_keymap;
 pub mod motion;
 pub mod policy;
+pub mod preview;
 pub mod support_matrix;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -21,8 +23,10 @@ use core::fmt;
 use driftpad_protocol::{HidUsage, MonitorId, MonitorSpec};
 
 pub use clipboard::{
-    ClipboardBackend, FakeClipboardBackend, NativeClipboardBackend, hash_clipboard_payload,
+    ClipboardBackend, ClipboardChange, FakeClipboardBackend, NativeClipboardBackend,
+    hash_clipboard_files, hash_clipboard_payload,
 };
+pub use drag_source::{drag_source_supported, foreground_drag_files};
 pub use fake::{FakePlatform, InjectedRecord};
 pub use ipc::{
     IpcEndpointConfig, LocalIpcListener, LocalIpcStream, MAX_IPC_LINE_BYTES, connect_local_ipc,
@@ -41,6 +45,10 @@ pub use motion::{
 pub use policy::{
     ManagedPolicy, PolicySource, load_effective_policy, read_os_registry_policy,
     system_policy_file_path,
+};
+pub use preview::{
+    PREVIEW_MAX_HEIGHT, PREVIEW_MAX_JPEG_BYTES, PREVIEW_MAX_WIDTH, PreviewSource, PreviewThumbnail,
+    capture_preview_thumbnail,
 };
 pub use support_matrix::{DisplaySessionKind, PlatformSupportReport, probe_current_session};
 pub use windows_service::{ServicePrivilegeReport, probe_service_privilege};

@@ -995,6 +995,7 @@ dependencies = [
  "dirs",
  "driftpad-core",
  "driftpad-protocol",
+ "image",
  "proptest",
  "serde",
  "serde_json",
@@ -1977,6 +1978,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

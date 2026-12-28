@@ -38,6 +38,21 @@ export interface AppSettings {
    * survives snapshot polls that drop the unknown field.
    */
   default_file_access?: boolean;
+  /**
+   * Automatic clipboard file copy/paste. Opt-in on both systems
+   * (default off); absent on old backends = off.
+   */
+  clipboard_files_enabled?: boolean;
+  /** Total cap for one clipboard-files batch in MiB (default 100). */
+  clipboard_files_max_mb?: number;
+  /** Drag files across a screen edge. Opt-in on both systems. */
+  edge_drag_enabled?: boolean;
+  /** Share a low-rate preview thumbnail with connected systems. */
+  screen_preview_enabled?: boolean;
+  /** Preview source: "wallpaper" (default) or "screen". */
+  screen_preview_source?: "wallpaper" | "screen";
+  /** Seconds between preview thumbnails (default 30, min 15). */
+  screen_preview_interval_secs?: number;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -57,6 +72,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   update_channel: "stable",
   connection_request_notifications: true,
   default_file_access: true,
+  clipboard_files_enabled: false,
+  clipboard_files_max_mb: 100,
+  edge_drag_enabled: false,
+  screen_preview_enabled: false,
+  screen_preview_source: "wallpaper",
+  screen_preview_interval_secs: 30,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -702,6 +723,38 @@ export interface TransferProgressEvent {
   bytes_done: number;
   total_bytes: number;
   status: string;
+}
+
+/** One preview thumbnail (latest or history entry) for a system. */
+export interface StoredPreview {
+  peer_id_hex: string;
+  display_name: string;
+  /** "wallpaper" or "screen". */
+  kind: string;
+  width: number;
+  height: number;
+  captured_at_unix_ms: number;
+  received_at_unix_ms: number;
+  /** data:image/jpeg;base64,... ready for an <img> tag. */
+  data_url: string;
+}
+
+/** Latest preview + bounded history for one connected system. */
+export interface PeerPreviews {
+  peer_id_hex: string;
+  display_name: string;
+  is_local: boolean;
+  latest: StoredPreview;
+  history: StoredPreview[];
+}
+
+export async function fetchScreenPreviews(): Promise<PeerPreviews[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<PeerPreviews[]>("list_screen_previews");
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchLivePeerMetrics(): Promise<LivePeerMetric[]> {

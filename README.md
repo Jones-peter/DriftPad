@@ -73,7 +73,9 @@ warn on first install.
 | | |
 | --- | --- |
 | **Mouse & keyboard** | One controller drives multiple systems; edge crossing between all of them, multi-monitor desk arrangement that syncs live to every connected system |
-| **Clipboard** | Copy on one system, paste on any other connected system (text and images; direction configurable) |
+| **Clipboard** | Copy on one system, paste on any other connected system (text and images; direction configurable). Files too, when **Clipboard files** is enabled on both systems — size-capped, off by default |
+| **Edge drag** | Drag a file from Explorer through a screen edge; it lands on the system beyond it, ready to paste. Opt-in on both systems (Windows drag source) |
+| **Preview thumbnails** | Optional low-rate wallpaper (or live screen) thumbnail on each connected system's card, with a short in-memory history. Opt-in, off by default |
 | **Files & folders** | Local network file manager: browse connected systems' shared folders level by level, folder downloads arrive as a zip from the owner, per-connection and per-share access control; resumable transfers with BLAKE3 verification |
 | **Consent pairing** | The controlled computer approves every connection; pairing is pinned to device keys |
 | **Local & encrypted** | LAN discovery, QUIC with TLS 1.3, no account and no cloud relay |

@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod codec;
 pub mod messages;
 pub mod pairing;
+pub mod preview;
 
 pub use clipboard::{
     CLIPBOARD_MAGIC, ClipboardPayload, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
@@ -25,6 +26,10 @@ pub use messages::{
 pub use pairing::{
     MAX_PAIRING_MESSAGE_BYTES, PAIRING_CONSENT_TIMEOUT_SECS, PAIRING_STREAM_PREFACE,
     PairingMessage, PairingRejectReason,
+};
+pub use preview::{
+    MAX_PREVIEW_HEIGHT, MAX_PREVIEW_JPEG_BYTES, MAX_PREVIEW_NAME_BYTES, MAX_PREVIEW_WIDTH,
+    PREVIEW_MAGIC, PreviewFrame, PreviewKind,
 };
 
 /// Current Driftpad wire protocol major version.

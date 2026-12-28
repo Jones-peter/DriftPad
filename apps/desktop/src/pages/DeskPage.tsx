@@ -19,6 +19,7 @@ import {
   type DeskCanvasFit,
   type DeskMonitorEntry,
 } from "../deskLayout";
+import type { PeerPreviews } from "../daemonClient";
 import { t } from "../i18n";
 
 interface DeskPageProps {
@@ -30,6 +31,8 @@ interface DeskPageProps {
    * connected computers are kept in `monitors`, just hidden.
    */
   connectedPeerIds: string[];
+  /** Opt-in preview thumbnails per system (latest + history). */
+  screenPreviews?: PeerPreviews[];
   onMonitorsChange: (next: DeskMonitorEntry[]) => void;
   /** Flush the arrangement to disk now (drag end / keyboard nudge). */
   onMonitorsCommit?: () => void;
@@ -41,6 +44,7 @@ interface DeskPageProps {
 export function DeskPage({
   monitors,
   connectedPeerIds,
+  screenPreviews = [],
   onMonitorsChange,
   onMonitorsCommit,
   onIdentify,
@@ -170,6 +174,10 @@ export function DeskPage({
   };
 
   const peerMonitors = visibleMonitors.filter((m) => !m.is_local);
+  const previewFor = (mon: DeskMonitorEntry) =>
+    mon.is_local
+      ? screenPreviews.find((preview) => preview.is_local)
+      : screenPreviews.find((preview) => preview.peer_id_hex === mon.peer_id_hex);
 
   return (
     <main className="dp-page dp-desk-page">
@@ -226,11 +234,19 @@ export function DeskPage({
                 <span className="dp-monitor-name">{mon.machine_name}</span>
               </div>
               <span className="dp-monitor-illustration" aria-hidden="true">
-                <DeviceIllustration
-                  tone={mon.is_local ? "self" : idx}
-                  size={88}
-                  variant="monitor"
-                />
+                {previewFor(mon) ? (
+                  <img
+                    className="dp-monitor-preview"
+                    src={previewFor(mon)?.latest.data_url}
+                    alt=""
+                  />
+                ) : (
+                  <DeviceIllustration
+                    tone={mon.is_local ? "self" : idx}
+                    size={88}
+                    variant="monitor"
+                  />
+                )}
               </span>
               <div className="dp-monitor-sub dp-mono">
                 {mon.phys_width}x{mon.phys_height} · {mon.scale_percent}%
@@ -315,6 +331,37 @@ export function DeskPage({
         </span>
       </div>
       </div>
+
+      {screenPreviews.length > 0 && (
+        <section className="dp-preview-history" aria-label="Preview history">
+          <h3 className="dp-preview-history-title">Preview history</h3>
+          {screenPreviews.map((preview) => (
+            <div key={preview.peer_id_hex} className="dp-preview-history-row">
+              <span className="dp-preview-history-name">
+                {preview.display_name}
+                {preview.is_local ? " (this computer)" : ""}
+                <span className="dp-preview-history-kind">
+                  {preview.latest.kind === "screen" ? "Live screen" : "Wallpaper"} ·{" "}
+                  {new Date(preview.latest.captured_at_unix_ms).toLocaleTimeString()}
+                </span>
+              </span>
+              <span className="dp-preview-history-thumbs">
+                {[preview.latest, ...preview.history].map((frame) => (
+                  <img
+                    key={`${frame.captured_at_unix_ms}-${frame.received_at_unix_ms}`}
+                    className="dp-preview-history-thumb"
+                    src={frame.data_url}
+                    alt={`${preview.display_name} preview at ${new Date(
+                      frame.captured_at_unix_ms,
+                    ).toLocaleTimeString()}`}
+                    title={new Date(frame.captured_at_unix_ms).toLocaleString()}
+                  />
+                ))}
+              </span>
+            </div>
+          ))}
+        </section>
+      )}
     </main>
   );
 }

@@ -18,7 +18,7 @@ use driftpad_net::{
 };
 use driftpad_platform::{IpcEndpointConfig, default_data_dir};
 use driftpad_protocol::GoodbyeReason;
-use session_bridge::{LivePeerMetric, ServerHub};
+use session_bridge::{LivePeerMetric, PeerPreviews, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -882,6 +882,13 @@ fn list_live_peer_metrics(bridge: State<'_, DesktopBridgeState>) -> Vec<LivePeer
         .live_metrics(&bridge.embedded_state.input_counters())
 }
 
+/// Latest screen/wallpaper preview thumbnail + history per
+/// connected system (empty unless peers opted in to sharing).
+#[tauri::command]
+fn list_screen_previews(bridge: State<'_, DesktopBridgeState>) -> Vec<PeerPreviews> {
+    bridge.hub.list_previews()
+}
+
 #[tauri::command]
 fn set_transfers_paused(bridge: State<'_, DesktopBridgeState>, paused: bool) {
     bridge.hub.set_transfers_paused(paused);
@@ -1450,6 +1457,7 @@ pub fn run() -> Result<(), tauri::Error> {
             check_for_update,
             download_and_install_update,
             list_live_peer_metrics,
+            list_screen_previews,
             set_transfers_paused,
             trigger_panic_release,
             export_diagnostics_json,

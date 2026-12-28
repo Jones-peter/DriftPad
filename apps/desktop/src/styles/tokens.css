@@ -3490,3 +3490,32 @@ button.dp-radar-tile:focus-visible {
 .dp-settings-head .dp-btn{flex-shrink:0;margin-top:0.15rem}
 @media (max-width:900px){.dp-settings-head{top:-0.9rem;margin-top:-0.9rem;padding-top:0.9rem}}
 .dp-arrange-shortcut-art{align-items:center;justify-content:center;overflow:hidden}.dp-arrange-shortcut-art svg{display:block}
+
+/* ---- preview thumbnails (opt-in screen/wallpaper) ---- */
+.dp-device-preview {
+  width: 64px; height: 40px; object-fit: cover;
+  border-radius: 7px; border: 1px solid var(--dp-border);
+  flex: none;
+}
+.dp-device-thumb .dp-device-preview { width: 48px; height: 40px; border: none; }
+.dp-monitor-preview {
+  max-width: 100%; max-height: 88px; object-fit: cover;
+  border-radius: 6px; border: 1px solid var(--dp-border);
+}
+.dp-preview-history { margin-top: 0.9rem; }
+.dp-preview-history-title { font-size: 0.9rem; margin: 0 0 0.5rem; }
+.dp-preview-history-row {
+  display: flex; align-items: center; gap: 0.8rem;
+  padding: 0.45rem 0.5rem; border-radius: 8px;
+}
+.dp-preview-history-row + .dp-preview-history-row { border-top: 1px solid var(--dp-border); }
+.dp-preview-history-name {
+  display: flex; flex-direction: column; gap: 0.1rem;
+  font-size: 0.85rem; font-weight: 600; min-width: 150px;
+}
+.dp-preview-history-kind { font-size: 0.72rem; font-weight: 400; color: var(--dp-secondary); }
+.dp-preview-history-thumbs { display: flex; gap: 0.4rem; overflow-x: auto; padding-bottom: 0.2rem; }
+.dp-preview-history-thumb {
+  width: 96px; height: 54px; object-fit: cover; flex: none;
+  border-radius: 6px; border: 1px solid var(--dp-border);
+}

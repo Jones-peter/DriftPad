@@ -129,6 +129,42 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     description: t("settings.fileAccessByDefaultHint"),
   },
   {
+    id: "clipboard_files_enabled",
+    category: "clipboard",
+    title: "Clipboard files (copy & paste)",
+    description: "Copy files on one system and paste them on another. Files transfer automatically, so this must be on for both systems. Off by default.",
+  },
+  {
+    id: "clipboard_files_max_mb",
+    category: "clipboard",
+    title: "Clipboard files size limit (MiB)",
+    description: "Maximum total size of one clipboard-files copy or edge drag. Larger copies are refused, not partially sent.",
+  },
+  {
+    id: "edge_drag_enabled",
+    category: "clipboard",
+    title: "Drag files across the edge",
+    description: "Drag a file from Explorer through a screen edge to the system beyond it; it lands in Downloads/Driftpad there, ready to paste. Must be on for both systems. Off by default.",
+  },
+  {
+    id: "screen_preview_enabled",
+    category: "general",
+    title: "Share preview thumbnail",
+    description: "Show connected systems a small, low-rate thumbnail of this computer on their device cards, with a short history. Off by default; only connected, approved systems receive it.",
+  },
+  {
+    id: "screen_preview_source",
+    category: "general",
+    title: "Preview thumbnail shows",
+    description: "Wallpaper only (identifies this computer), or the live screen (open windows visible to connected systems).",
+  },
+  {
+    id: "screen_preview_interval_secs",
+    category: "general",
+    title: "Preview refresh (seconds)",
+    description: "How often the preview thumbnail updates while connected. Minimum 15 seconds.",
+  },
+  {
     id: "max_file_mb",
     category: "clipboard",
     title: "Max file transfer size (MiB)",
@@ -456,6 +492,80 @@ export function SettingsPage({
             }}
           />
         );
+      case "clipboard_files_max_mb":
+        return (
+          <input
+            type="number"
+            min={1}
+            max={10240}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.clipboard_files_max_mb ?? 100}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: {
+                  ...cfg.settings,
+                  clipboard_files_max_mb: Math.min(
+                    10240,
+                    Math.max(1, Number(e.target.value) || 100),
+                  ),
+                },
+              }))
+            }
+          />
+        );
+      case "screen_preview_interval_secs":
+        return (
+          <input
+            type="number"
+            min={15}
+            max={3600}
+            step={15}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.screen_preview_interval_secs ?? 30}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: {
+                  ...cfg.settings,
+                  screen_preview_interval_secs: Math.min(
+                    3600,
+                    Math.max(15, Number(e.target.value) || 30),
+                  ),
+                },
+              }))
+            }
+          />
+        );
+      case "screen_preview_source":
+        return (
+          <span className="dp-ios-select-wrap">
+            <select
+              className="dp-ios-select"
+              disabled={locked}
+              aria-label={item.title}
+              value={s.screen_preview_source ?? "wallpaper"}
+              onChange={(e) =>
+                onUpdateConfig((cfg) => ({
+                  ...cfg,
+                  settings: {
+                    ...cfg.settings,
+                    screen_preview_source:
+                      e.target.value === "screen" ? "screen" : "wallpaper",
+                  },
+                }))
+              }
+            >
+              <option value="wallpaper">Wallpaper</option>
+              <option value="screen">Live screen</option>
+            </select>
+            <ChevronRightIcon size={14} />
+          </span>
+        );
       case "max_file_mb":
         return (
           <input
@@ -545,6 +655,9 @@ export function SettingsPage({
       case "natural_scroll":
       case "lan_discovery_enabled":
       case "auto_reconnect":
+      case "clipboard_files_enabled":
+      case "edge_drag_enabled":
+      case "screen_preview_enabled":
         return (
           <ToggleSwitch
             label={item.title}

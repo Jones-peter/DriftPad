@@ -54,6 +54,14 @@ pub struct ManagedPolicy {
     pub allowed_peer_ids: Option<Vec<String>>,
     /// If `Some(true)`, locks local audit logging enabled.
     pub require_audit_log: Option<bool>,
+    /// Locked automatic clipboard-files opt-in (`Some(false)` forbids it).
+    pub clipboard_files_enabled: Option<bool>,
+    /// Locked clipboard-files batch size cap in MiB.
+    pub clipboard_files_max_mb: Option<u32>,
+    /// Locked cross-edge file drag opt-in (`Some(false)` forbids it).
+    pub edge_drag_enabled: Option<bool>,
+    /// Locked screen/wallpaper preview sharing opt-in (`Some(false)` forbids it).
+    pub screen_preview_enabled: Option<bool>,
 }
 
 impl ManagedPolicy {
@@ -131,6 +139,18 @@ impl ManagedPolicy {
         if higher.require_audit_log.is_some() {
             self.require_audit_log = higher.require_audit_log;
         }
+        if higher.clipboard_files_enabled.is_some() {
+            self.clipboard_files_enabled = higher.clipboard_files_enabled;
+        }
+        if higher.clipboard_files_max_mb.is_some() {
+            self.clipboard_files_max_mb = higher.clipboard_files_max_mb;
+        }
+        if higher.edge_drag_enabled.is_some() {
+            self.edge_drag_enabled = higher.edge_drag_enabled;
+        }
+        if higher.screen_preview_enabled.is_some() {
+            self.screen_preview_enabled = higher.screen_preview_enabled;
+        }
 
         if self_had_locks && higher_has_locks && self.source != higher.source {
             self.source = PolicySource::Merged.as_str().to_owned();
@@ -167,6 +187,18 @@ impl ManagedPolicy {
         }
         if self.require_audit_log == Some(true) {
             keys.push("audit_export".to_owned());
+        }
+        if self.clipboard_files_enabled.is_some() {
+            keys.push("clipboard_files_enabled".to_owned());
+        }
+        if self.clipboard_files_max_mb.is_some() {
+            keys.push("clipboard_files_max_mb".to_owned());
+        }
+        if self.edge_drag_enabled.is_some() {
+            keys.push("edge_drag_enabled".to_owned());
+        }
+        if self.screen_preview_enabled.is_some() {
+            keys.push("screen_preview_enabled".to_owned());
         }
         keys
     }
@@ -342,6 +374,10 @@ mod windows_registry {
             allowed_peer_ids: query_reg_string(hkey, "AllowedPeerIds")
                 .map(|s| s.split(',').map(str::to_owned).collect()),
             require_audit_log: query_reg_u32(hkey, "RequireAuditLog").map(|v| v != 0),
+            clipboard_files_enabled: query_reg_u32(hkey, "ClipboardFilesEnabled").map(|v| v != 0),
+            clipboard_files_max_mb: query_reg_u32(hkey, "ClipboardFilesMaxMb"),
+            edge_drag_enabled: query_reg_u32(hkey, "EdgeDragEnabled").map(|v| v != 0),
+            screen_preview_enabled: query_reg_u32(hkey, "ScreenPreviewEnabled").map(|v| v != 0),
         };
 
         #[allow(unsafe_code)]

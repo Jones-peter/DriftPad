@@ -31,6 +31,8 @@ Only after approval, and only between the connected systems on your desk (client
 
 - mouse, keyboard and scroll input from the controlling computer,
 - clipboard text and images, in the direction you allow in Settings (bidirectional, send only, receive only, or off),
+- **only if you opt in on both systems**: files you copy (Settings → **Clipboard files**) or drag through a screen edge (Settings → **Drag files across the edge**). Both are off by default, size-capped, and the receiving system refuses the batch before any bytes move if it has not opted in. Edge drag reads the Explorer/desktop selection only at the moment a drag starts, and only while the feature is on.
+- **only if you opt in**: a small preview thumbnail of this computer (Settings → **Share preview thumbnail**, off by default) — your wallpaper by default, or the live screen if you choose that, at most 320×180 and no faster than every 15 seconds, sent only to connected approved systems. Preview history is kept in memory only, never written to disk, and is cleared when a system disconnects.
 - the shared-file list and folder listings (names and sizes — never your local folder paths), previews of shared images/text, and the contents of a shared file or folder **when another connected system downloads it** (folders arrive as a `.zip` made by the owning computer). Files are only shared with currently connected, approved systems that you allowed file access — per connection in the approval popup, and per share in Transfers → **My shares**; nothing is uploaded anywhere else, and downloaded files are never auto-opened.
 
 ## What is stored on your computer

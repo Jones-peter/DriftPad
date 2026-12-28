@@ -13,7 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use bytes::Bytes;
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, ControlStreamDecoder, FAST_CONTROL_BUF_LEN, FastControlMsg,
-    MAX_CLIPBOARD_IMAGE_BYTES, MotionDatagram, encode_control_vec, encode_fast_msg,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_PREVIEW_JPEG_BYTES, MotionDatagram, PreviewFrame,
+    encode_control_vec, encode_fast_msg,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, IdleTimeout, TransportConfig};
@@ -39,6 +40,15 @@ const FILE_STREAM_PREFACE: &[u8; 2] = b"F1";
 /// preface and simply drop the stream in their accept loop, so announcing
 /// shares to an old peer never disturbs its input session.
 pub const SHARE_STREAM_PREFACE: &[u8; 2] = b"S1";
+/// Clipboard-files / cross-edge-drag batch stream preface (`C1`):
+/// manifest + authorization + per-file streams. Old peers drop the
+/// unknown preface harmlessly, so batches to an old peer simply fail
+/// instead of disturbing its session.
+pub const CLIPBOARD_FILES_STREAM_PREFACE: &[u8; 2] = b"C1";
+/// Screen/wallpaper preview thumbnail stream preface (`P1`): one
+/// bounded [`PreviewFrame`] per stream, lowest priority. Old peers
+/// drop the unknown preface harmlessly.
+pub const PREVIEW_STREAM_PREFACE: &[u8; 2] = b"P1";
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
 const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
@@ -782,6 +792,10 @@ pub enum PeerInboundEvent {
     FileStream(QuicBiStream),
     /// Incoming network file-sharing stream (`b"S1"`).
     ShareStream(QuicBiStream),
+    /// Incoming clipboard-files / edge-drag batch stream (`b"C1"`).
+    ClipboardFilesStream(QuicBiStream),
+    /// Incoming preview thumbnail (`b"P1"`, already bounded/decoded).
+    Preview(PreviewFrame),
 }
 
 /// Hot-path-only event yielded by [`PeerConnection::recv_next_hot_input`] (never blocked by clipboard/files).
@@ -802,6 +816,10 @@ pub enum PeerDataEvent {
     FileStream(QuicBiStream),
     /// Incoming network file-sharing stream (`b"S1"`).
     ShareStream(QuicBiStream),
+    /// Incoming clipboard-files / edge-drag batch stream (`b"C1"`).
+    ClipboardFilesStream(QuicBiStream),
+    /// Incoming preview thumbnail (`b"P1"`, already bounded/decoded).
+    Preview(PreviewFrame),
 }
 
 /// Cloneable handle to the QUIC connection's background data lanes (clipboard + file streams),
@@ -867,6 +885,48 @@ impl PeerDataChannel {
         Ok(QuicBiStream { send, recv })
     }
 
+    /// Opens a lowest-priority bidirectional stream for one
+    /// clipboard-files / edge-drag batch (`b"C1"` preface).
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if opening or writing the preface fails.
+    pub async fn open_clipboard_files_stream(&self) -> Result<QuicBiStream, NetError> {
+        let (mut send, recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open clipboard-files stream failed: {e}")))?;
+        let _ = send.set_priority(FILE_STREAM_PRIORITY);
+        send.write_all(CLIPBOARD_FILES_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("clipboard-files preface write failed: {e}")))?;
+        Ok(QuicBiStream { send, recv })
+    }
+
+    /// Sends one preview thumbnail on its own lowest-priority
+    /// stream (`b"P1"` preface). Fire-and-forget: previews are
+    /// low-rate and loss-tolerant (the next tick replaces them).
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if encoding or transmission fails.
+    pub async fn send_preview(&self, frame: &PreviewFrame) -> Result<(), NetError> {
+        let wire = frame.encode()?;
+        let (mut send, _recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open preview stream failed: {e}")))?;
+        let _ = send.set_priority(FILE_STREAM_PRIORITY - 10);
+        send.write_all(PREVIEW_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("preview preface write failed: {e}")))?;
+        send.write_all(&wire)
+            .await
+            .map_err(|e| NetError::Quic(format!("preview write failed: {e}")))?;
+        let _ = send.finish();
+        Ok(())
+    }
+
     /// Accepts the next inbound clipboard uni-stream or file transfer bi-stream concurrently.
     ///
     /// # Errors
@@ -892,6 +952,23 @@ impl PeerDataChannel {
                         }
                         if &preface == SHARE_STREAM_PREFACE {
                             return Ok(PeerDataEvent::ShareStream(QuicBiStream { send, recv }));
+                        }
+                        if &preface == CLIPBOARD_FILES_STREAM_PREFACE {
+                            return Ok(PeerDataEvent::ClipboardFilesStream(QuicBiStream {
+                                send,
+                                recv,
+                            }));
+                        }
+                        if &preface == PREVIEW_STREAM_PREFACE {
+                            // Bounded read: an oversized or malformed
+                            // preview drops just this stream.
+                            if let Ok(raw) =
+                                recv.read_to_end(MAX_PREVIEW_JPEG_BYTES + 64).await
+                                && let Ok(frame) = PreviewFrame::decode(&raw)
+                            {
+                                return Ok(PeerDataEvent::Preview(frame));
+                            }
+                            continue;
                         }
                     }
                     // Unknown preface (newer peer feature): drop just this
@@ -1126,6 +1203,21 @@ impl PeerConnection {
                         }
                         if &preface == SHARE_STREAM_PREFACE {
                             return Ok(PeerInboundEvent::ShareStream(QuicBiStream { send, recv }));
+                        }
+                        if &preface == CLIPBOARD_FILES_STREAM_PREFACE {
+                            return Ok(PeerInboundEvent::ClipboardFilesStream(QuicBiStream {
+                                send,
+                                recv,
+                            }));
+                        }
+                        if &preface == PREVIEW_STREAM_PREFACE {
+                            if let Ok(raw) =
+                                recv.read_to_end(MAX_PREVIEW_JPEG_BYTES + 64).await
+                                && let Ok(frame) = PreviewFrame::decode(&raw)
+                            {
+                                return Ok(PeerInboundEvent::Preview(frame));
+                            }
+                            continue;
                         }
                     }
                     // Unknown preface: drop the stream, keep the session.

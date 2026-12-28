@@ -58,12 +58,31 @@ pub struct TransferReceipt {
     pub error: Option<String>,
 }
 
-/// Clipboard file/folder copy manifest transmitted when the user copies files across peers.
+/// Why a file batch is being sent: automatic clipboard copy/paste
+/// or a cross-edge drag. The receiver authorizes each kind against
+/// its own opt-in setting, so a peer cannot turn one consent into
+/// the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileBatchKind {
+    /// Files copied on the sending system, to be pasted on the receiver.
+    #[default]
+    Clipboard,
+    /// Files dragged across a screen edge to the receiving system.
+    EdgeDrag,
+}
+
+/// Clipboard/drag file batch manifest, sent before the per-file
+/// streams so the receiver can authorize the whole batch (kind,
+/// file count, total size) before any file bytes touch disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardFileManifest {
-    /// Batch identifier.
+    /// Batch identifier (hex; also the receiving folder name).
     pub batch_id_hex: String,
-    /// Planned files included in the clipboard copy batch.
+    /// Why this batch is being sent. Absent on old senders = clipboard.
+    #[serde(default)]
+    pub kind: FileBatchKind,
+    /// Planned files included in the batch.
     pub files: Vec<TransferOffer>,
 }
 

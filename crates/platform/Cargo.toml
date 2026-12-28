@@ -10,6 +10,7 @@ publish.workspace = true
 arboard.workspace = true
 blake3.workspace = true
 dirs.workspace = true
+image.workspace = true
 driftpad-core.workspace = true
 driftpad-protocol.workspace = true
 serde.workspace = true

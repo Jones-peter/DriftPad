@@ -35,7 +35,9 @@ pub struct PlatformSupportReport {
     pub can_inject_input: bool,
     /// Whether clipboard sync works.
     pub can_sync_clipboard: bool,
-    /// Whether native cross-edge file drag works (otherwise Drop Shelf fallback applies).
+    /// Whether cross-edge file drag works as a drag source on this
+    /// platform (Windows Explorer/desktop selection; receiving works
+    /// wherever clipboard files do).
     pub can_native_drag: bool,
     /// Missing or required OS permissions to show in onboarding.
     pub required_permissions: Vec<String>,
@@ -81,7 +83,7 @@ pub fn probe_current_session() -> PlatformSupportReport {
             can_capture_input: true,
             can_inject_input: true,
             can_sync_clipboard: true,
-            can_native_drag: false,
+            can_native_drag: true,
             required_permissions: Vec::new(),
             notes,
         }

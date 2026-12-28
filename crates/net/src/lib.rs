@@ -19,10 +19,10 @@ pub use pairing::{
 };
 pub use rate_limit::PairingRateLimiter;
 pub use transport::{
-    IncomingQuicEvent, LatencySummary, LinkEndKind, PeerConnection, PeerDataChannel, PeerDataEvent,
-    PeerHotEvent, PeerInboundEvent, PendingIncoming, QuicBiStream, QuicEndpoint,
-    RECONNECT_WINDOW_SECS, ReconnectDecision, SHARE_STREAM_PREFACE, benchmark_loopback_quic,
-    reconnect_decision,
+    CLIPBOARD_FILES_STREAM_PREFACE, IncomingQuicEvent, LatencySummary, LinkEndKind,
+    PREVIEW_STREAM_PREFACE, PeerConnection, PeerDataChannel, PeerDataEvent, PeerHotEvent,
+    PeerInboundEvent, PendingIncoming, QuicBiStream, QuicEndpoint, RECONNECT_WINDOW_SECS,
+    ReconnectDecision, SHARE_STREAM_PREFACE, benchmark_loopback_quic, reconnect_decision,
 };
 pub use trust::{
     ConsentDecision, DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS,
