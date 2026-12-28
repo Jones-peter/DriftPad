@@ -1491,7 +1491,7 @@ fn close_approval_window(app: &AppHandle) {
 
 /// Drift Island overlay window size (logical px): room for the
 /// compact pill plus its expanded state, top-centre.
-const ISLAND_WINDOW_SIZE: (f64, f64) = (340.0, 132.0);
+const ISLAND_WINDOW_SIZE: (f64, f64) = (380.0, 210.0);
 
 /// Creates/removes the Drift Island pill to match the setting
 /// (and the built-in plugin gate, checked by the caller).

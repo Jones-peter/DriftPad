@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import {
   fetchLivePeerMetrics,
+  fetchLocalSystemStatus,
   fetchPendingPairingRequest,
   subscribeTransferProgress,
   type LivePeerMetric,
+  type SystemStatus,
   type PendingPairingRequest,
   type TransferProgressEvent,
 } from "../daemonClient";
@@ -29,19 +31,31 @@ export interface IslandState {
   detail: string;
   /** 0..100 for transfer, otherwise undefined. */
   progress?: number;
+  chips: string[];
 }
 
 export function deriveIslandState(input: {
   pending: PendingPairingRequest | null;
   transfer: TransferProgressEvent | null;
   metrics: LivePeerMetric[];
+  localStatus?: SystemStatus | null;
 }): IslandState {
+  const chips: string[] = [];
+  const ls = input.localStatus;
+  if (ls?.battery_percent != null) chips.push(`Battery ${ls.battery_percent}%${ls.charging ? " charging" : ""}`);
+  if (ls?.volume_percent != null) chips.push(ls.muted ? "Muted" : `Volume ${ls.volume_percent}%`);
+  for (const m of input.metrics.filter((x) => x.connected)) {
+    const name = m.display_name?.trim() || "System";
+    if (m.battery_percent != null) chips.push(`${name} battery ${m.battery_percent}%`);
+    if (m.volume_percent != null) chips.push(`${name} volume ${m.muted ? "muted" : `${m.volume_percent}%`}`);
+  }
   if (input.pending) {
     return {
       kind: "approval",
       pose: "approval",
       title: `${input.pending.peer_name} wants to connect`,
       detail: "Tap Open to review the request",
+      chips,
     };
   }
   const t = input.transfer;
@@ -52,6 +66,7 @@ export function deriveIslandState(input: {
       title: t.file_name,
       detail: `Transferring to ${t.target}`,
       progress: Math.min(100, Math.round((t.bytes_done * 100) / t.total_bytes)),
+      chips,
     };
   }
   const connected = input.metrics.filter((m) => m.connected);
@@ -67,6 +82,7 @@ export function deriveIslandState(input: {
           ? `Connected to ${names.join(", ")}`
           : `${connected.length} system${connected.length === 1 ? "" : "s"} connected`,
       detail: "Drift across screens",
+      chips,
     };
   }
   return {
@@ -74,6 +90,7 @@ export function deriveIslandState(input: {
     pose: "idle",
     title: "DriftPad",
     detail: "Waiting for a system",
+    chips,
   };
 }
 
@@ -92,6 +109,7 @@ function devMockState(): IslandState | null {
       },
       transfer: null,
       metrics: [],
+      localStatus: { battery_percent: 73, charging: true, volume_percent: 40, muted: false },
     });
   }
   if (mock === "transfer") {
@@ -106,6 +124,7 @@ function devMockState(): IslandState | null {
         status: "transferring",
       },
       metrics: [],
+      localStatus: { battery_percent: 73, charging: true, volume_percent: 40, muted: false },
     });
   }
   if (mock === "connected") {
@@ -122,8 +141,13 @@ function devMockState(): IslandState | null {
           motion_coalesced: 0,
           enter_acked: true,
           injection_failures: 0,
+          battery_percent: 86,
+          charging: false,
+          volume_percent: 55,
+          muted: false,
         },
       ],
+      localStatus: { battery_percent: 73, charging: true, volume_percent: 40, muted: false },
     });
   }
   return null;
@@ -134,6 +158,7 @@ export function DriftIsland() {
   const [pending, setPending] = useState<PendingPairingRequest | null>(null);
   const [transfer, setTransfer] = useState<TransferProgressEvent | null>(null);
   const [metrics, setMetrics] = useState<LivePeerMetric[]>([]);
+  const [localStatus, setLocalStatus] = useState<SystemStatus | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   // The island window must be transparent; only the pill paints.
@@ -152,6 +177,9 @@ export function DriftIsland() {
       void fetchLivePeerMetrics().then((list) => {
         if (active) setMetrics(list);
       });
+      void fetchLocalSystemStatus().then((st) => {
+        if (active) setLocalStatus(st);
+      });
     };
     poll();
     const id = window.setInterval(poll, 1000);
@@ -168,7 +196,7 @@ export function DriftIsland() {
     };
   }, [mock]);
 
-  const state = mock ?? deriveIslandState({ pending, transfer, metrics });
+  const state = mock ?? deriveIslandState({ pending, transfer, metrics, localStatus });
   // Approval and transfer expand on their own; the rest is a pill
   // until clicked.
   const open =
@@ -197,15 +225,21 @@ export function DriftIsland() {
           className="dp-island-main"
           aria-expanded={open}
           onClick={() => setExpanded((v) => !v)}
+          onMouseEnter={() => setExpanded(true)}
+          onMouseLeave={() => setExpanded(false)}
         >
-          <Mascot pose={state.pose} size={34} />
+          <span className="dp-island-mascot"><Mascot pose={state.pose} size={open ? 44 : 30} /></span>
           <span className="dp-island-text">
             <span className="dp-island-title">{state.title}</span>
             {open && <span className="dp-island-detail">{state.detail}</span>}
           </span>
+          {state.kind === "transfer" && (
+            <span className="dp-island-eq" aria-hidden="true"><i /><i /><i /><i /></span>
+          )}
           {state.progress !== undefined && (
             <span className="dp-island-pct">{state.progress}%</span>
           )}
+          {!open && state.kind === "connected" && <span className="dp-island-dot" aria-hidden="true" />}
         </button>
         {open && state.progress !== undefined && (
           <div
@@ -216,6 +250,11 @@ export function DriftIsland() {
             aria-valuemax={100}
           >
             <span style={{ width: `${state.progress}%` }} />
+          </div>
+        )}
+        {open && state.chips.length > 0 && (
+          <div className="dp-island-chips">
+            {state.chips.slice(0, 4).map((c) => <span key={c}>{c}</span>)}
           </div>
         )}
         {open && state.kind === "approval" && (

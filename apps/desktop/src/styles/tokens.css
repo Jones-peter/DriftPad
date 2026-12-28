@@ -665,7 +665,7 @@ button {
   font-size: 0.86rem;
 }
 .dp-input--medium {
-  width: 190px;
+  width: 235px;
   padding: 0.42rem 0.65rem;
   font-size: 0.86rem;
 }
@@ -1105,7 +1105,7 @@ button {
   align-items: center;
   gap: 0.16rem;
   text-align: center;
-  width: 190px;
+  width: 235px;
 }
 .dp-radar-self-badge {
   position: relative;
@@ -4256,7 +4256,7 @@ button.dp-radar-tile:hover:not(:disabled) {
 
 .dp-modal--window:focus, .dp-modal--window:focus-visible { outline: none; }
 
-/* ---------- Drift Island (mascot pill overlay) ---------- */
+/* ---------- Drift Island (dynamic island overlay) ---------- */
 html.dp-island-window,
 html.dp-island-window body,
 html.dp-island-window #root {
@@ -4265,94 +4265,51 @@ html.dp-island-window #root {
 .dp-island-wrap {
   display: flex;
   justify-content: center;
-  padding: 8px 10px;
+  padding: 6px 10px;
   pointer-events: none;
 }
 .dp-island {
   pointer-events: auto;
-  width: fit-content;
-  max-width: 320px;
-  background: var(--dp-surface);
-  border: 1px solid var(--dp-hairline);
+  width: 235px;
+  max-width: 92vw;
+  background: #0a0a0c;
+  color: #fff;
+  border: 1px solid rgba(255,255,255,.08);
   border-radius: 999px;
-  box-shadow: 0 10px 32px rgba(10, 25, 55, 0.18);
-  padding: 5px 12px 5px 6px;
-  transition: border-radius 180ms ease, padding 180ms ease;
+  box-shadow: 0 14px 40px rgba(0,0,0,.35);
+  padding: 5px 14px 5px 7px;
+  transition: width .45s cubic-bezier(.32,1.4,.36,1), border-radius .45s cubic-bezier(.32,1.4,.36,1), padding .35s ease;
+  overflow: hidden;
 }
 .dp-island--open {
-  border-radius: 18px;
-  width: 300px;
-  padding: 8px 12px 10px 8px;
+  width: 330px;
+  border-radius: 28px;
+  padding: 12px 16px 14px 12px;
 }
 .dp-island-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--dp-ink);
-  cursor: pointer;
-  padding: 0;
-  text-align: left;
-  font: inherit;
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  border: 0; background: transparent; color: #fff; cursor: pointer;
+  padding: 0; text-align: left; font: inherit;
 }
-.dp-island-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-.dp-island-title {
-  font-size: 0.82rem;
-  font-weight: 680;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dp-island-detail {
-  font-size: 0.74rem;
-  color: var(--dp-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dp-island-pct {
-  font-size: 0.78rem;
-  font-weight: 700;
-  color: var(--dp-accent);
-  font-variant-numeric: tabular-nums;
-}
-.dp-island-bar {
-  height: 5px;
-  border-radius: 999px;
-  background: var(--dp-bg-soft);
-  overflow: hidden;
-  margin: 8px 2px 2px;
-}
-.dp-island-bar span {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--dp-accent);
-  transition: width 240ms ease;
-}
-.dp-island-action {
-  margin: 8px 0 0 42px;
-  border: 0;
-  border-radius: 8px;
-  padding: 6px 12px;
-  font-size: 0.8rem;
-  font-weight: 650;
-  cursor: pointer;
-  background: var(--dp-accent);
-  color: #fff;
-}
-.dp-island-action.ghost {
-  background: var(--dp-accent-soft);
-  color: var(--dp-accent);
-}
+.dp-island-mascot { display: grid; place-items: center; transition: transform .4s cubic-bezier(.32,1.4,.36,1); }
+.dp-island--open .dp-island-mascot { transform: scale(1.05); }
+.dp-island-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.dp-island-title { font-size: .84rem; font-weight: 680; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dp-island-detail { font-size: .74rem; color: rgba(255,255,255,.62); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: dp-island-fade .3s ease both; }
+@keyframes dp-island-fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+.dp-island-pct { font-size: .8rem; font-weight: 750; color: #4da3ff; font-variant-numeric: tabular-nums; }
+.dp-island-dot { width: 8px; height: 8px; border-radius: 50%; background: #30d158; box-shadow: 0 0 0 4px rgba(48,209,88,.18); flex: none; }
+.dp-island-eq { display: flex; align-items: flex-end; gap: 2px; height: 14px; flex: none; }
+.dp-island-eq i { width: 3px; border-radius: 2px; background: #4da3ff; animation: dp-eq .7s ease-in-out infinite alternate; }
+.dp-island-eq i:nth-child(2) { animation-delay: .15s; } .dp-island-eq i:nth-child(3) { animation-delay: .3s; } .dp-island-eq i:nth-child(4) { animation-delay: .45s; }
+@keyframes dp-eq { from { height: 4px; } to { height: 14px; } }
+.dp-island-bar { height: 5px; border-radius: 999px; background: rgba(255,255,255,.14); overflow: hidden; margin: 10px 2px 2px; animation: dp-island-fade .3s ease both; }
+.dp-island-bar span { display: block; height: 100%; border-radius: 999px; background: #0066ff; transition: width 240ms ease; }
+.dp-island-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0 53px; animation: dp-island-fade .3s ease both; }
+.dp-island-chips span { font-size: .7rem; font-weight: 620; color: rgba(255,255,255,.85); background: rgba(255,255,255,.1); border-radius: 999px; padding: 3px 8px; }
+.dp-island-action { margin: 10px 0 0 53px; border: 0; border-radius: 999px; padding: 7px 14px; font-size: .8rem; font-weight: 680; cursor: pointer; background: #0066ff; color: #fff; animation: dp-island-fade .3s ease both; }
+.dp-island-action.ghost { background: rgba(255,255,255,.12); color: #fff; }
+@media (prefers-reduced-motion: reduce) { .dp-island, .dp-island-eq i { transition: none; animation: none; } }
 
 /* ---------- battery & volume card ---------- */
 .dp-status-card {
