@@ -500,6 +500,28 @@ export interface UpdateCheckResult {
   hasUpdate: boolean;
 }
 
+/**
+ * Signed Tauri updater path: verifies the release signature against
+ * the bundled public key, installs, and relaunches. Returns false
+ * when no signed update is available (e.g. beta channel ahead of
+ * stable, or releases before signing) so callers fall back to the
+ * verified silent-NSIS installer flow.
+ */
+export async function installSignedUpdate(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { check } = await import("@tauri-apps/plugin-updater");
+    const update = await check();
+    if (!update) return false;
+    await update.downloadAndInstall();
+    const { relaunch } = await import("@tauri-apps/plugin-process");
+    await relaunch();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function downloadAndInstallUpdate(
   installerUrl: string,
   sha256SumsUrl: string | null,

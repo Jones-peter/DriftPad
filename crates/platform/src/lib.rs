@@ -731,9 +731,33 @@ pub fn download_verified_update_and_launch(
             ));
         }
     }
-    // Windows NSIS/MSI (and anything else executable on Windows).
+    // Windows NSIS setup: silent update, VS Code-style. A hidden
+    // helper waits for this process to exit (the desktop shell exits
+    // right after this returns), runs the installer with /S so no
+    // uninstaller/installer UI appears, then relaunches DriftPad.
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if lower.ends_with("-setup.exe") {
+            let current_exe = std::env::current_exe()?;
+            let helper = update_dir.join("driftpad-update.cmd");
+            std::fs::write(
+                &helper,
+                format!(
+                    "@echo off\r\ntimeout /t 2 /nobreak >nul\r\n\"{}\" /S /UPDATE\r\nstart \"\" \"{}\"\r\n",
+                    installer_path.display(),
+                    current_exe.display()
+                ),
+            )?;
+            std::process::Command::new("cmd")
+                .args(["/C", &helper.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+            return Ok(format!(
+                "{verified_note}Silent update started. DriftPad will restart with the new version."
+            ));
+        }
         std::process::Command::new(&installer_path).spawn()?;
         Ok(format!("{verified_note}Launched installer {file_name}."))
     }

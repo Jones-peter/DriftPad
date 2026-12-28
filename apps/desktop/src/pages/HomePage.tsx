@@ -481,6 +481,7 @@ export function HomePage({
           </NoticeBanner>
         )}
 
+        {controlling.length > 0 && (
         <button
           type="button"
           className="dp-arrange-shortcut"
@@ -493,22 +494,21 @@ export function HomePage({
           <span className="dp-arrange-shortcut-text">
             <strong>
               {t("nav.arrange")}
-              {controlling.length > 0 && (
-                <span className="dp-arrange-shortcut-count">
-                  {controlling.length} {t("home.radarConnected").toLowerCase()}
-                </span>
-              )}
+              <span className="dp-arrange-shortcut-count">
+                {controlling.length} {t("home.radarConnected").toLowerCase()}
+              </span>
             </strong>
             <span>{t("home.arrangeDeskBody")}</span>
           </span>
           <span className="dp-arrange-shortcut-mascot" aria-hidden="true">
-            <Mascot pose={controlling.length > 0 ? "connected" : "searching"} size={MASCOT_SIZE.empty} />
+            <Mascot pose="connected" size={MASCOT_SIZE.empty} />
           </span>
           <span className="dp-arrange-shortcut-action">
             {t("home.arrangeDeskAction")}
             <ChevronRightIcon size={13} />
           </span>
         </button>
+        )}
 
         <NearbyRadar
           ownName={snapshot.config.machine_name}

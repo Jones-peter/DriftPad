@@ -1272,6 +1272,7 @@ impl ServerHub {
             let mut last_unsuppressed_repair_ms: u64 = 0;
             // Held-modifier mask (HID 0xE0..=0xE7 bits) for EnterScreen.
             let mut held_modifiers_mask: u8 = 0;
+            let mut was_remote = false;
             let counters = state.input_counters();
             let mut had_connected_peer = false;
 
@@ -1313,6 +1314,19 @@ impl ServerHub {
                     high_res_timers = want_high_res_timers;
                     capture.set_high_resolution_timers(high_res_timers);
                 }
+
+                // Stuck-modifier guard: on remote->local transition
+                // forget held modifiers. A key-up missed during
+                // crossing/disconnect/focus loss would otherwise
+                // leave e.g. Ctrl in the mask and re-inject it on
+                // the next EnterScreen, sticking it on the client.
+                if was_remote && !gate.is_remote() {
+                    held_modifiers_mask = 0;
+                    ctrl_down = false;
+                    alt_down = false;
+                    shift_down = false;
+                }
+                was_remote = gate.is_remote();
 
                 // Fail-safe #1: Explicit panic/force-local trigger.
                 // Targeted requests (one client ended) only return
@@ -3721,6 +3735,10 @@ pub(crate) async fn run_client_session(
                                         } else {
                                             primary.id
                                         };
+                                    // Clean slate first: release anything
+                                    // stuck from a previous entry (missed
+                                    // key-up), then sync modifiers below.
+                                    let _ = injector.release_all();
                                     // Sync modifiers held on the server at
                                     // crossing time (e.g. Shift held while
                                     // pushing through the edge). Released by
