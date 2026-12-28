@@ -124,10 +124,21 @@ function systemCardAt(pos: WindowDropPosition): string | null {
 }
 
 function itemMeta(item: SharedItemInfo): string {
-  const kind = item.is_dir
-    ? `${t("transfers.folder")} · ${item.file_count} file${item.file_count === 1 ? "" : "s"}`
-    : t("transfers.file");
-  return `${kind} · ${formatBytes(item.size_bytes)}`;
+  if (item.is_dir) {
+    // Folders share by path only; size/count are unknown (0) until a
+    // download computes them, so show just "Folder" then.
+    return item.file_count > 0
+      ? `${t("transfers.folder")} · ${item.file_count} file${item.file_count === 1 ? "" : "s"} · ${formatBytes(item.size_bytes)}`
+      : t("transfers.folder");
+  }
+  return `${t("transfers.file")} · ${formatBytes(item.size_bytes)}`;
+}
+
+/** Tauri command rejections arrive as plain strings, not Error. */
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
 }
 
 function entryMeta(entry: SharedBrowseEntry): string {
@@ -372,7 +383,7 @@ export function TransfersPage({
     } catch (err) {
       if (seq === refreshSeqRef.current) {
         setShareError(
-          err instanceof Error ? err.message : "Could not load shared files.",
+          errorMessage(err, "Could not load shared files."),
         );
       }
       return shareStateRef.current;
@@ -529,7 +540,7 @@ export function TransfersPage({
       } catch (err) {
         apply({
           status: "error",
-          error: err instanceof Error ? err.message : t("transfers.folderLoadFailed"),
+          error: errorMessage(err, t("transfers.folderLoadFailed")),
         });
       }
     },
@@ -559,7 +570,7 @@ export function TransfersPage({
         onToast(
           "error",
           "Sharing failed",
-          err instanceof Error ? err.message : "Could not share that item.",
+          errorMessage(err, "Could not share that item."),
         );
         return false;
       } finally {
@@ -577,7 +588,7 @@ export function TransfersPage({
       onToast(
         "error",
         "File picker unavailable",
-        err instanceof Error ? err.message : "Could not open file picker.",
+        errorMessage(err, "Could not open file picker."),
       );
     }
   };
@@ -590,7 +601,7 @@ export function TransfersPage({
       onToast(
         "error",
         "Folder picker unavailable",
-        err instanceof Error ? err.message : "Could not open folder picker.",
+        errorMessage(err, "Could not open folder picker."),
       );
     }
   };
@@ -610,7 +621,7 @@ export function TransfersPage({
       onToast(
         "error",
         "Unshare failed",
-        err instanceof Error ? err.message : "Could not unshare that item.",
+        errorMessage(err, "Could not unshare that item."),
       );
     } finally {
       setUnsharingIds((prev) => {
@@ -641,7 +652,7 @@ export function TransfersPage({
       onToast(
         "error",
         `Download failed: ${name}`,
-        err instanceof Error ? err.message : "Could not download that item.",
+        errorMessage(err, "Could not download that item."),
       );
     } finally {
       setDownloadingKeys((prev) => {
@@ -679,7 +690,7 @@ export function TransfersPage({
         onToast(
           "error",
           "Transfer failed",
-          err instanceof Error ? err.message : "Could not queue file transfer.",
+          errorMessage(err, "Could not queue file transfer."),
         );
         return false;
       } finally {
@@ -723,7 +734,7 @@ export function TransfersPage({
       onToast(
         "error",
         "File picker unavailable",
-        err instanceof Error ? err.message : "Could not open file picker.",
+        errorMessage(err, "Could not open file picker."),
       );
     }
   };
@@ -834,10 +845,7 @@ export function TransfersPage({
         setPreview({
           name,
           status: "error",
-          error:
-            err instanceof Error
-              ? err.message
-              : "Preview is not available for this file.",
+          error: errorMessage(err, "Preview is not available for this file."),
         });
       }
     }
@@ -1356,7 +1364,7 @@ export function TransfersPage({
       onToast(
         "error",
         t("transfers.accessUpdateFailed"),
-        err instanceof Error ? err.message : "Could not update access for that system.",
+        errorMessage(err, "Could not update access for that system."),
       );
     } finally {
       setAccessBusyKeys((prev) => {
@@ -1725,7 +1733,7 @@ export function TransfersPage({
                 onToast(
                   "error",
                   "Could not open Downloads",
-                  err instanceof Error ? err.message : "The folder could not be opened.",
+                  errorMessage(err, "The folder could not be opened."),
                 ),
               )
             }

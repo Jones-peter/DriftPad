@@ -22,6 +22,7 @@ use session_bridge::{LivePeerMetric, ServerHub};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug)]
 struct DesktopBridgeState {
@@ -847,15 +848,31 @@ async fn set_share_access(
         .await)
 }
 
+/// Brings the main window to the front so a native picker parented to
+/// it can never open hidden behind the app.
+fn focus_main_window(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 #[tauri::command]
-async fn pick_folder_for_share() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
-        driftpad_platform::pick_local_folder()
-            .map(|path| path.map(|p| p.to_string_lossy().into_owned()))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("folder picker task failed: {e}"))?
+async fn pick_folder_for_share(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, String> {
+    focus_main_window(&window);
+    // Modern native directory picker (Explorer-style on Windows),
+    // parented to the main window so it opens in front, modal to it.
+    let picked = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Select a folder to share via DriftPad")
+        .blocking_pick_folder();
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -871,19 +888,23 @@ fn set_transfers_paused(bridge: State<'_, DesktopBridgeState>, paused: bool) {
 }
 
 #[tauri::command]
-async fn pick_files_for_transfer() -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(|| {
-        driftpad_platform::pick_local_files()
-            .map(|paths| {
-                paths
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            })
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("file picker task failed: {e}"))?
+async fn pick_files_for_transfer(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, String> {
+    focus_main_window(&window);
+    let picked = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Select files to send via DriftPad")
+        .blocking_pick_files();
+    Ok(picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| path.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
 }
 
 #[tauri::command]
@@ -1029,6 +1050,7 @@ pub fn run() -> Result<(), tauri::Error> {
     let warm_state = bridge_state.embedded_state.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(bridge_state)
         .on_window_event(|window, event| {
             if window.label() == "main"

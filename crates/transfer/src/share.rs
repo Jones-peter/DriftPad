@@ -112,11 +112,14 @@ pub struct SharedItemInfo {
     pub id: String,
     /// Display name: the file/folder base name (single sanitized segment).
     pub name: String,
-    /// Total bytes (for a folder, the sum of all files inside).
+    /// Total bytes for a file. `0` for a folder: folders register by
+    /// path only (no recursive scan), so their size is unknown until
+    /// a download computes it.
     pub size_bytes: u64,
     /// `true` when the item is a folder downloaded as a recursive manifest.
     pub is_dir: bool,
-    /// Number of files (1 for a file, recursive count for a folder).
+    /// Number of files: 1 for a file, `0` (unknown) for a folder
+    /// until a download computes the real count.
     pub file_count: u64,
     /// Full-file BLAKE3 hex for files. `None` for folders, whose files are
     /// each BLAKE3-verified individually during download.
@@ -1014,62 +1017,18 @@ async fn scan_share_path(path: &Path) -> Result<SharedItemInfo, TransferError> {
         ));
     }
 
-    // Recursive manifest scan mirroring `plan_outgoing_path`: symlinks and
-    // unsanitizable segments are skipped, depth is capped so every planned
-    // relative path passes the receiver's sanitizer.
-    let mut size_bytes = 0u64;
-    let mut file_count = 0u64;
-    // Bound total scanned entries too: a folder of millions of
-    // empty directories/symlinks contains few files but would
-    // otherwise stall the scan (and every refresh) indefinitely.
-    let mut scanned = 0usize;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 1)];
-    while let Some((dir, depth)) = stack.pop() {
-        let mut entries = fs::read_dir(&dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            scanned = scanned.saturating_add(1);
-            if scanned > MAX_BROWSE_SCAN {
-                return Err(TransferError::Rejected(format!(
-                    "folder has more than {MAX_BROWSE_SCAN} entries"
-                )));
-            }
-            let child = entry.path();
-            let child_meta = fs::symlink_metadata(&child).await?;
-            if child_meta.file_type().is_symlink() {
-                continue;
-            }
-            let Some(segment) = child.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if sanitize_file_name(segment).is_none() {
-                continue;
-            }
-            if child_meta.is_dir() {
-                if depth + 1 < MAX_RELATIVE_PATH_DEPTH {
-                    stack.push((child, depth + 1));
-                }
-            } else if child_meta.is_file() {
-                file_count = file_count.saturating_add(1);
-                if file_count > MAX_SHARE_FILES as u64 {
-                    return Err(TransferError::Rejected(format!(
-                        "folder has more than {MAX_SHARE_FILES} files"
-                    )));
-                }
-                size_bytes = size_bytes.saturating_add(child_meta.len());
-                if size_bytes > MAX_SHARE_TOTAL_BYTES {
-                    return Err(TransferError::Rejected(
-                        "folder exceeds the shared-item size cap".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
+    // Folders are registered by path only: no recursive scan at share
+    // time, so even a huge folder shares instantly and never fails a
+    // size/file-count cap up front. Contents are listed lazily, one
+    // level per browse request, and caps are enforced when a client
+    // actually downloads (zip/manifest planning). `size_bytes` /
+    // `file_count` stay 0 = unknown until a download computes them.
     Ok(SharedItemInfo {
         id: String::new(),
         name,
-        size_bytes,
+        size_bytes: 0,
         is_dir: true,
-        file_count,
+        file_count: 0,
         blake3_hex: None,
         allowed_peer_ids: None,
     })
@@ -2452,10 +2411,12 @@ mod tests {
         assert_eq!(registry.add_path(&single).await.unwrap().id, file_info.id);
         assert_eq!(registry.len(), 1);
 
+        // Folders register by path only (no recursive pre-scan):
+        // size/count stay unknown (0) until browse/download.
         let dir_info = registry.add_path(&folder).await.unwrap();
         assert!(dir_info.is_dir);
-        assert_eq!(dir_info.file_count, 2);
-        assert_eq!(dir_info.size_bytes, 12 + 5);
+        assert_eq!(dir_info.file_count, 0);
+        assert_eq!(dir_info.size_bytes, 0);
         assert!(dir_info.blake3_hex.is_none());
 
         let announced = registry.list(&"b".repeat(32), "This PC");
