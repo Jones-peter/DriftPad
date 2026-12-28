@@ -177,6 +177,36 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
     description: "Optional single-file transfer size limit in MiB (0 = unlimited).",
   },
   {
+    id: "qr_share_enabled",
+    category: "clipboard",
+    title: "QR sharing",
+    description: "Share files by QR link so a phone or any device on the same Wi-Fi can download without DriftPad.",
+  },
+  {
+    id: "qr_share_expiry_minutes",
+    category: "clipboard",
+    title: "QR link expiry (minutes)",
+    description: "How long a QR share link stays live before it stops working (1–60 minutes).",
+  },
+  {
+    id: "qr_share_pin_required",
+    category: "clipboard",
+    title: "Require PIN for QR shares",
+    description: "Every QR share must be protected by a PIN the other device types in.",
+  },
+  {
+    id: "qr_share_approval_required",
+    category: "clipboard",
+    title: "Require approval for QR sessions",
+    description: "Approve each device here before it can open your QR share and download.",
+  },
+  {
+    id: "qr_share_upload_enabled",
+    category: "clipboard",
+    title: "Allow QR uploads",
+    description: "Devices on a QR share can upload files back to this computer from the link page.",
+  },
+  {
     id: "lan_discovery_enabled",
     category: "network",
     title: "LAN mDNS discovery",
@@ -250,7 +280,12 @@ export function SettingsPage({
   onUpdateConfig,
 }: SettingsPageProps) {
   const [selectedCategory, setSelectedCategory] = useState<SettingsSectionFilter>("all");
-  const [settingsQuery, setSettingsQuery] = useState("");
+  const [settingsQuery, setSettingsQuery] = useState(() =>
+    // Dev preview deep-link (?settingsQuery=QR) for screenshots.
+    import.meta.env.DEV
+      ? (new URLSearchParams(window.location.search).get("settingsQuery") ?? "")
+      : "",
+  );
   const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -491,6 +526,86 @@ export function SettingsPage({
               onUpdateConfig((cfg) => ({
                 ...cfg,
                 settings: { ...cfg.settings, crossing_animation_enabled: next },
+              }))
+            }
+          />
+        );
+      case "qr_share_enabled":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.qr_share_enabled ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, qr_share_enabled: next },
+              }))
+            }
+          />
+        );
+      case "qr_share_expiry_minutes":
+        return (
+          <input
+            type="number"
+            min={1}
+            max={60}
+            disabled={locked}
+            className="dp-input dp-input--compact dp-mono"
+            aria-label={item.title}
+            value={s.qr_share_expiry_minutes ?? 10}
+            onChange={(e) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: {
+                  ...cfg.settings,
+                  qr_share_expiry_minutes: Math.min(
+                    60,
+                    Math.max(1, Number(e.target.value) || 10),
+                  ),
+                },
+              }))
+            }
+          />
+        );
+      case "qr_share_pin_required":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.qr_share_pin_required ?? false}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, qr_share_pin_required: next },
+              }))
+            }
+          />
+        );
+      case "qr_share_approval_required":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.qr_share_approval_required ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, qr_share_approval_required: next },
+              }))
+            }
+          />
+        );
+      case "qr_share_upload_enabled":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.qr_share_upload_enabled ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, qr_share_upload_enabled: next },
               }))
             }
           />

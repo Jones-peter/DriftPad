@@ -12,6 +12,7 @@ import {
   TransferIcon,
 } from "../components/ui/Icons";
 import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
+import { ShareChoiceModal } from "../components/ShareChoiceModal";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
 import { StatusBadge } from "../components/ui/StatusBadge";
@@ -70,8 +71,13 @@ interface TransfersPageProps {
   transfersPaused: boolean;
   onSendPaths: (peerIdHex: string, paths: string[]) => Promise<string>;
   onTogglePauseAll: () => Promise<void>;
-  /** Opens the Share-by-QR modal (owned by App, also in the palette). */
-  onShareQr: () => void;
+  /**
+   * Opens the Share-by-QR modal (owned by App, also in the palette),
+   * prefilled with `paths` when chosen via the share-choice popup.
+   */
+  onShareQr: (paths?: string[]) => void;
+  /** False when QR sharing is off in Settings (choice popup explains). */
+  qrShareEnabled?: boolean;
   onGoHome: () => void;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
@@ -300,6 +306,7 @@ export function TransfersPage({
   transfersPaused,
   onTogglePauseAll,
   onShareQr,
+  qrShareEnabled = true,
   onGoHome,
   onToast,
 }: TransfersPageProps) {
@@ -338,6 +345,20 @@ export function TransfersPage({
   shareStateRef.current = shareState;
   const [sharePathInput, setSharePathInput] = useState("");
   const [sharingBusy, setSharingBusy] = useState(false);
+  // Share-choice popup (network vs QR) after picking/dropping files.
+  // `target` is set for a drop onto one system card, so choosing the
+  // network keeps that share restricted to that system. Dev preview:
+  // ?shareChoiceMock=1 opens it with sample files for screenshots.
+  const [shareChoice, setShareChoice] = useState<{
+    paths: string[];
+    target?: { hex: string; name: string };
+  } | null>(() =>
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("shareChoiceMock") === "1"
+      ? { paths: ["design-assets.zip", "invoice-q4.pdf", "Photos"] }
+      : null,
+  );
   const [downloadingKeys, setDownloadingKeys] = useState<ReadonlySet<string>>(new Set());
   const [tab, setTab] = useState<TransfersTab>(() => initialTab());
   const [nav, setNav] = useState<FmNav>(() => initialNav());
@@ -585,7 +606,7 @@ export function TransfersPage({
   const handleShareFiles = async () => {
     try {
       const selected = await pickFilesForTransfer();
-      if (selected.length > 0) await shareIntoNetwork(selected);
+      if (selected.length > 0) setShareChoice({ paths: selected });
     } catch (err) {
       onToast(
         "error",
@@ -598,7 +619,7 @@ export function TransfersPage({
   const handleShareFolder = async () => {
     try {
       const selected = await pickFolderForShare();
-      if (selected) await shareIntoNetwork([selected]);
+      if (selected) setShareChoice({ paths: [selected] });
     } catch (err) {
       onToast(
         "error",
@@ -1334,9 +1355,9 @@ export function TransfersPage({
     );
   };
 
-  // What a window file drop means depends on where it lands:
-  // on a system card = share with that system; on My shares =
-  // share into the network.
+  // A window file drop opens the share-choice popup (network vs
+  // QR). Dropping on a system card keeps that system as the network
+  // target, so the network option stays restricted to it.
   dropHandlerRef.current = (paths, pos) => {
     setDropTargetHex(null);
     const targetHex = pos ? systemCardAt(pos) : null;
@@ -1344,11 +1365,12 @@ export function TransfersPage({
       const group = shareStateRef.current?.groups.find(
         (g) => g.owner_peer_id_hex === targetHex,
       );
-      void shareWithSystem(targetHex, group?.owner_name ?? "that system", paths);
-    } else if (tab === "shares") {
-      void shareIntoNetwork(paths);
-    } else if (tab === "systems") {
-      void shareIntoNetwork(paths);
+      setShareChoice({
+        paths,
+        target: { hex: targetHex, name: group?.owner_name ?? "that system" },
+      });
+    } else if (tab === "shares" || tab === "systems") {
+      setShareChoice({ paths });
     } else {
       onToast(
         "info",
@@ -1626,7 +1648,7 @@ export function TransfersPage({
           <h2 className="dp-page-heading">{t("transfers.title")}</h2>
         </div>
         <div className="dp-row-right">
-          <ActionButton size="sm" onClick={onShareQr}>
+          <ActionButton size="sm" onClick={() => onShareQr()}>
             <QrIcon size={13} />
             <span>Share by QR</span>
           </ActionButton>
@@ -1833,6 +1855,39 @@ export function TransfersPage({
           </>
         )}
       </section>
+      )}
+
+      {/* ---- Share choice: network vs QR ---- */}
+      {shareChoice && (
+        <ShareChoiceModal
+          paths={shareChoice.paths}
+          qrShareEnabled={qrShareEnabled}
+          networkLabel={
+            shareChoice.target
+              ? `Share with ${shareChoice.target.name}`
+              : undefined
+          }
+          networkHint={
+            shareChoice.target
+              ? `Only ${shareChoice.target.name} can see and download it from My shares.`
+              : undefined
+          }
+          onChooseNetwork={() => {
+            const choice = shareChoice;
+            setShareChoice(null);
+            if (choice.target) {
+              void shareWithSystem(choice.target.hex, choice.target.name, choice.paths);
+            } else {
+              void shareIntoNetwork(choice.paths);
+            }
+          }}
+          onChooseQr={() => {
+            const choice = shareChoice;
+            setShareChoice(null);
+            onShareQr(choice.paths);
+          }}
+          onCancel={() => setShareChoice(null)}
+        />
       )}
 
       {/* ---- Image/text preview ---- */}

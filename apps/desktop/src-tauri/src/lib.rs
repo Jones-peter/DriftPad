@@ -1052,15 +1052,48 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
     }
 }
 
-/// Starts a QR-code file share: serves `paths` over a token-gated
-/// LAN HTTP URL for 10 minutes (replacing any active share). The
+/// Starts a QR-code file share: serves `paths` (files and/or
+/// folders) over a token-gated LAN HTTP URL (replacing any active
+/// share). Settings decide whether QR sharing is on, how long the
+/// link lives, whether a PIN is required (a 6-digit one is
+/// generated when required but not chosen), whether each visiting
+/// device needs approval, and whether uploads back are allowed at
+/// all; `pin`/`allow_upload` are the per-share choices. The
 /// frontend renders the QR code from the returned `url`.
 #[tauri::command]
 fn start_qr_share(
+    app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
     paths: Vec<String>,
+    pin: Option<String>,
+    allow_upload: bool,
 ) -> Result<qr_share::QrShareInfo, String> {
-    bridge.qr_share.start(&paths)
+    let settings = bridge.embedded_state.effective_settings();
+    if !settings.qr_share_enabled {
+        return Err("QR sharing is turned off in Settings.".to_owned());
+    }
+    let pin = match pin {
+        Some(pin) => {
+            qr_share::validate_pin(&pin)?;
+            Some(pin)
+        }
+        None if settings.qr_share_pin_required => Some(qr_share::generate_pin()?),
+        None => None,
+    };
+    let expiry_minutes = settings.qr_share_expiry_minutes.clamp(1, 60);
+    let on_pending: std::sync::Arc<dyn Fn() + Send + Sync> =
+        std::sync::Arc::new(move || show_qr_approval_window(&app));
+    bridge.qr_share.start(
+        &paths,
+        qr_share::QrShareOptions {
+            ttl: std::time::Duration::from_secs(u64::from(expiry_minutes) * 60),
+            pin,
+            approval_required: settings.qr_share_approval_required,
+            allow_upload: allow_upload && settings.qr_share_upload_enabled,
+            upload_dir: None,
+            on_pending: Some(on_pending),
+        },
+    )
 }
 
 /// Stops the active QR-code file share. Returns whether one was live.
@@ -1069,10 +1102,67 @@ fn stop_qr_share(bridge: State<'_, DesktopBridgeState>) -> bool {
     bridge.qr_share.stop()
 }
 
-/// The live QR-code file share, or `null` when none is running.
+/// The live QR-code file share (with live received/pending
+/// counts), or `null` when none is running.
 #[tauri::command]
 fn qr_share_status(bridge: State<'_, DesktopBridgeState>) -> Option<qr_share::QrShareInfo> {
     bridge.qr_share.status()
+}
+
+/// Devices waiting for approval on the live QR share.
+#[tauri::command]
+fn qr_share_pending(bridge: State<'_, DesktopBridgeState>) -> Vec<qr_share::QrPendingRequest> {
+    bridge.qr_share.pending_requests()
+}
+
+/// Approves or denies one pending QR-share device. Closing the
+/// approval window without answering never auto-approves: the
+/// request stays pending until answered or the share expires.
+#[tauri::command]
+fn respond_qr_share_request(bridge: State<'_, DesktopBridgeState>, id: u64, approve: bool) -> bool {
+    bridge.qr_share.respond(id, approve)
+}
+
+/// Shows the QR-share approval window: its own always-on-top
+/// Tauri window so a visiting device's request is visible even
+/// when the main window is minimised or hidden to the tray.
+/// Created on demand, reused while open; the window's frontend
+/// closes it once no requests are pending.
+fn show_qr_approval_window(app: &AppHandle) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("qr-approval") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_always_on_top(true);
+            let _ = window.set_focus();
+            return;
+        }
+        match WebviewWindowBuilder::new(
+            &app,
+            "qr-approval",
+            WebviewUrl::App("index.html?qrApproval=1".into()),
+        )
+        .title("DriftPad — QR share request")
+        .inner_size(440.0, 560.0)
+        .resizable(false)
+        .always_on_top(true)
+        .center()
+        .focused(true)
+        .build()
+        {
+            Ok(window) => {
+                let _ = window.set_focus();
+            }
+            Err(err) => {
+                driftpad_daemon::log_line(
+                    driftpad_daemon::LogLevel::Error,
+                    "desktop.qr_share",
+                    &format!("could not open QR approval window: {err}"),
+                );
+            }
+        }
+    });
 }
 
 /// Shows the standalone approval window: its own always-on-top
@@ -1497,6 +1587,8 @@ pub fn run() -> Result<(), tauri::Error> {
             start_qr_share,
             stop_qr_share,
             qr_share_status,
+            qr_share_pending,
+            respond_qr_share_request,
         ])
         .run(tauri::generate_context!())
 }

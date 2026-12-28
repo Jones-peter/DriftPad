@@ -5,6 +5,7 @@
   "windows": [
     "main",
     "approval",
+    "qr-approval",
     "crossing"
   ],
   "permissions": [

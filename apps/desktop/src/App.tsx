@@ -16,6 +16,7 @@ import {
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { CrossingOverlay } from "./components/CrossingOverlay";
 import { QrShareModal } from "./components/QrShareModal";
+import { QrApprovalWindow } from "./components/QrApprovalWindow";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
@@ -246,6 +247,14 @@ export function App() {
   if (overlayParams?.get("approval") === "1") {
     return <ApprovalWindow />;
   }
+  // Standalone QR-share approval window (?qrApproval=1), opened by
+  // the backend when a device scans the QR share and waits.
+  if (
+    overlayParams?.get("qrApproval") === "1" ||
+    devPreviewFlag("qrApprovalMock")
+  ) {
+    return <QrApprovalWindow />;
+  }
   // Standalone crossing-animation window (?crossing=1&dir=right&name=Peer)
   if (overlayParams?.get("crossing") === "1") {
     return (
@@ -298,7 +307,14 @@ function MainApp() {
   // Command palette (Ctrl+K / Cmd+K); ?palette=1 auto-opens it in dev
   // so it can be screenshotted with the radar mock.
   const [paletteOpen, setPaletteOpen] = useState(() => devPreviewFlag("palette"));
-  const [qrShareOpen, setQrShareOpen] = useState(() => devPreviewFlag("qrMock"));
+  const [qrShareOpen, setQrShareOpen] = useState(() => devPreviewFlag("qrMock") || devPreviewFlag("qrSetupMock"));
+  // Files chosen in Transfers' share-choice popup, prefilled into
+  // the QR modal; empty when opened from the palette / header.
+  const [qrSharePaths, setQrSharePaths] = useState<string[]>([]);
+  const openQrShare = useCallback((paths?: string[]) => {
+    setQrSharePaths(paths ?? []);
+    setQrShareOpen(true);
+  }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
@@ -888,7 +904,7 @@ function MainApp() {
       title: "Share files by QR",
       keywords: "phone wifi link download send",
       icon: <QrIcon size={15} />,
-      run: () => setQrShareOpen(true),
+      run: () => openQrShare(),
     },
     ...discoveredPeers.map((peer): PaletteAction => {
       const alreadyConnected = connectedDigits.has(peer.connection_digits);
@@ -1037,7 +1053,21 @@ function MainApp() {
         onClose={() => setPaletteOpen(false)}
       />
       {qrShareOpen && (
-        <QrShareModal onClose={() => setQrShareOpen(false)} onToast={pushToast} />
+        <QrShareModal
+          onClose={() => setQrShareOpen(false)}
+          onToast={pushToast}
+          initialPaths={qrSharePaths}
+          settings={{
+            pinRequired:
+              snapshot.config.settings.qr_share_pin_required ?? false,
+            uploadEnabled:
+              snapshot.config.settings.qr_share_upload_enabled ?? true,
+            expiryMinutes:
+              snapshot.config.settings.qr_share_expiry_minutes ?? 10,
+            approvalRequired:
+              snapshot.config.settings.qr_share_approval_required ?? true,
+          }}
+        />
       )}
 
       {/* Approval requests open in their own always-on-top window
@@ -1118,7 +1148,8 @@ function MainApp() {
             transfersPaused={transfersPaused}
             onSendPaths={(peerIdHex, paths) => sendPathsToPeer(peerIdHex, paths)}
             onTogglePauseAll={handleToggleTransfersPause}
-            onShareQr={() => setQrShareOpen(true)}
+            onShareQr={openQrShare}
+            qrShareEnabled={snapshot.config.settings.qr_share_enabled ?? true}
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />

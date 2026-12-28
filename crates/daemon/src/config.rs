@@ -43,6 +43,22 @@ fn default_crossing_animation_enabled() -> bool {
     true
 }
 
+fn default_qr_share_enabled() -> bool {
+    true
+}
+
+fn default_qr_share_expiry_minutes() -> u32 {
+    10
+}
+
+fn default_qr_share_approval_required() -> bool {
+    true
+}
+
+fn default_qr_share_upload_enabled() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +152,29 @@ pub struct AppSettings {
     /// `true`). Purely visual: crossing itself is unaffected.
     #[serde(default = "default_crossing_animation_enabled")]
     pub crossing_animation_enabled: bool,
+    /// QR-code file share (serve picked files/folders to a phone
+    /// browser on the LAN). On by default; turning this off makes
+    /// starting a QR share fail until it is re-enabled.
+    #[serde(default = "default_qr_share_enabled")]
+    pub qr_share_enabled: bool,
+    /// Minutes a QR share link stays live (default `10`, clamped
+    /// to `1..=60` when a share starts).
+    #[serde(default = "default_qr_share_expiry_minutes")]
+    pub qr_share_expiry_minutes: u32,
+    /// Require a PIN for every QR share (default `false`): when on
+    /// and the user does not pick one, a 6-digit PIN is generated
+    /// per share and shown next to the QR code.
+    #[serde(default)]
+    pub qr_share_pin_required: bool,
+    /// Require approving each device that opens a QR share link
+    /// before it can download (default `true`).
+    #[serde(default = "default_qr_share_approval_required")]
+    pub qr_share_approval_required: bool,
+    /// Allow devices with an approved QR share session to upload
+    /// files back to this computer (default `true`; each share
+    /// can still turn uploads off individually).
+    #[serde(default = "default_qr_share_upload_enabled")]
+    pub qr_share_upload_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -163,6 +202,11 @@ impl Default for AppSettings {
             screen_preview_source: default_screen_preview_source(),
             screen_preview_interval_secs: default_screen_preview_interval_secs(),
             crossing_animation_enabled: default_crossing_animation_enabled(),
+            qr_share_enabled: default_qr_share_enabled(),
+            qr_share_expiry_minutes: default_qr_share_expiry_minutes(),
+            qr_share_pin_required: false,
+            qr_share_approval_required: default_qr_share_approval_required(),
+            qr_share_upload_enabled: default_qr_share_upload_enabled(),
         }
     }
 }
@@ -555,6 +599,11 @@ mod tests {
         assert_eq!(s.screen_preview_source, "wallpaper");
         assert_eq!(s.screen_preview_interval_secs, 30);
         assert!(s.crossing_animation_enabled);
+        assert!(s.qr_share_enabled);
+        assert_eq!(s.qr_share_expiry_minutes, 10);
+        assert!(!s.qr_share_pin_required);
+        assert!(s.qr_share_approval_required);
+        assert!(s.qr_share_upload_enabled);
     }
 
     #[test]
@@ -631,6 +680,11 @@ mod tests {
         settings.remove("screen_preview_source");
         settings.remove("screen_preview_interval_secs");
         settings.remove("crossing_animation_enabled");
+        settings.remove("qr_share_enabled");
+        settings.remove("qr_share_expiry_minutes");
+        settings.remove("qr_share_pin_required");
+        settings.remove("qr_share_approval_required");
+        settings.remove("qr_share_upload_enabled");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
@@ -645,6 +699,11 @@ mod tests {
         assert_eq!(loaded.settings.screen_preview_source, "wallpaper");
         assert_eq!(loaded.settings.screen_preview_interval_secs, 30);
         assert!(loaded.settings.crossing_animation_enabled);
+        assert!(loaded.settings.qr_share_enabled);
+        assert_eq!(loaded.settings.qr_share_expiry_minutes, 10);
+        assert!(!loaded.settings.qr_share_pin_required);
+        assert!(loaded.settings.qr_share_approval_required);
+        assert!(loaded.settings.qr_share_upload_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
