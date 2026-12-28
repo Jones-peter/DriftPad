@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Same Common-Controls v6 dependency tauri-build embeds into the
-     app binary by default. build.rs additionally embeds this into
-     test binaries (MSVC only), which tauri-build's resource compile
-     does not cover; without it the test binary binds comctl32 v5
-     and fails to load with STATUS_ENTRYPOINT_NOT_FOUND. -->
+     app binary by default. On MSVC, build.rs embeds this through
+     the linker into every binary (app and lib test alike) instead
+     of tauri-build's resource compile, which test binaries do not
+     get; without it the test binary binds comctl32 v5 and fails
+     to load with STATUS_ENTRYPOINT_NOT_FOUND. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>

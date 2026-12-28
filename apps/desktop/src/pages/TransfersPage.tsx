@@ -1895,52 +1895,82 @@ export function TransfersPage({
     const remainingS = qrInfo.expires_at_unix_s - qrNowS;
     const expired = remainingS <= 0;
     const names = qrInfo.file_names ?? [];
+    const sourceLabel = qrInfo.source_name
+      ? `From ${qrInfo.source_name} · relayed through this computer`
+      : (qrSourceLabel ?? "From this computer");
     return (
       <div className="dp-qr-tab">
         <div className="dp-qr-tab-card">
-          <span className="dp-net-item-icon" aria-hidden="true">
-            <QrIcon size={15} />
-          </span>
-          <span className="dp-net-item-text">
-            <strong>
-              {names.length > 0
-                ? names.join(", ")
-                : `${qrInfo.file_count} file${qrInfo.file_count === 1 ? "" : "s"}`}
-            </strong>
-            <span>
-              {qrInfo.file_count} file{qrInfo.file_count === 1 ? "" : "s"} ·{" "}
-              {formatBytes(qrInfo.total_bytes)} ·{" "}
-              <span className={expired ? "dp-qr-expired" : undefined}>
-                {qrCountdownLabel(remainingS)}
-              </span>
-              {qrInfo.pin ? ` · PIN ${qrInfo.pin}` : " · No PIN"}
-              {qrInfo.require_approval ? " · Approval required" : ""}
-              {qrInfo.allow_upload ? " · Uploads allowed" : ""}
-              {" · "}
-              {qrInfo.source_name
-                ? `From ${qrInfo.source_name}, relayed through this computer`
-                : (qrSourceLabel ?? "From this computer")}
+          <div className="dp-qr-tab-main">
+            <span className="dp-qr-tab-icon" aria-hidden="true">
+              <QrIcon size={17} />
             </span>
-          </span>
-          <span className="dp-net-item-actions">
-            <ActionButton size="sm" variant="danger" disabled={qrBusy} onClick={() => void handleStopQrShare()}>
-              {qrBusy ? "Stopping…" : "Stop share"}
+            <span className="dp-qr-tab-text">
+              <span className="dp-qr-tab-title">
+                <strong
+                  title={
+                    names.length > 0
+                      ? names.join(", ")
+                      : `${qrInfo.file_count} file${qrInfo.file_count === 1 ? "" : "s"}`
+                  }
+                >
+                  {names.length > 0
+                    ? names.join(", ")
+                    : `${qrInfo.file_count} file${qrInfo.file_count === 1 ? "" : "s"}`}
+                </strong>
+                <StatusBadge tone={expired ? "warn" : "ok"}>
+                  <span
+                    className={`dp-qr-live-dot${expired ? " dp-qr-live-dot--expired" : ""}`}
+                    aria-hidden="true"
+                  />
+                  {expired ? "Expired" : "Live"}
+                </StatusBadge>
+              </span>
+              <span className="dp-qr-tab-source">{sourceLabel}</span>
+              <span className="dp-qr-tab-chips">
+                <span className="dp-qr-chip">
+                  {qrInfo.file_count} file{qrInfo.file_count === 1 ? "" : "s"} ·{" "}
+                  {formatBytes(qrInfo.total_bytes)}
+                </span>
+                <span
+                  className={`dp-qr-chip${expired ? " dp-qr-chip--expired" : ""}`}
+                >
+                  {qrCountdownLabel(remainingS)}
+                </span>
+                <span className="dp-qr-chip dp-mono">
+                  {qrInfo.pin ? `PIN ${qrInfo.pin}` : "No PIN"}
+                </span>
+                {qrInfo.require_approval && (
+                  <span className="dp-qr-chip">Approval required</span>
+                )}
+                {qrInfo.allow_upload && (
+                  <span className="dp-qr-chip">Uploads allowed</span>
+                )}
+              </span>
+            </span>
+            <span className="dp-net-item-actions">
+              <ActionButton size="sm" variant="danger" disabled={qrBusy} onClick={() => void handleStopQrShare()}>
+                {qrBusy ? "Stopping…" : "Stop share"}
+              </ActionButton>
+            </span>
+          </div>
+          <div className="dp-qr-link dp-qr-tab-link">
+            <span className="dp-mono" title={qrInfo.url}>
+              {qrInfo.url}
+            </span>
+            <ActionButton size="sm" onClick={copyQrLink} disabled={expired}>
+              {qrCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+              <span>{qrCopied ? "Copied" : "Copy link"}</span>
             </ActionButton>
-          </span>
-        </div>
-        <div className="dp-qr-link dp-qr-tab-link">
-          <span className="dp-mono" title={qrInfo.url}>
-            {qrInfo.url}
-          </span>
-          <ActionButton size="sm" onClick={copyQrLink} disabled={expired}>
-            {qrCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-            <span>{qrCopied ? "Copied" : "Copy link"}</span>
-          </ActionButton>
+          </div>
         </div>
         {qrInfo.sessions.length > 0 ? (
-          <>
-            <p className="dp-qr-section-label">Approved devices</p>
-            <div className="dp-fm-list">
+          <section className="dp-qr-tab-section" aria-label="Approved devices">
+            <div className="dp-qr-tab-section-head">
+              <p className="dp-qr-section-label">Approved devices</p>
+              <span>{qrInfo.sessions.length}</span>
+            </div>
+            <div className="dp-qr-tab-list">
               {qrInfo.sessions.map((session) => {
                 const detail = [
                   session.browser,
@@ -1953,7 +1983,10 @@ export function TransfersPage({
                   .join(" · ");
                 const revoking = qrRevokingIds.has(String(session.id));
                 return (
-                  <div className="dp-net-item" key={String(session.id)}>
+                  <div className="dp-net-item dp-qr-tab-row" key={String(session.id)}>
+                    <span className="dp-net-item-icon" aria-hidden="true">
+                      <ComputerIcon size={15} />
+                    </span>
                     <span className="dp-net-item-text">
                       <strong>{session.device || "Unknown device"}</strong>
                       {detail && <span className="dp-mono">{detail}</span>}
@@ -1973,26 +2006,40 @@ export function TransfersPage({
                 );
               })}
             </div>
-          </>
+          </section>
         ) : (
-          <p className="dp-net-empty">
-            {qrInfo.require_approval
-              ? "No devices approved yet — new devices will ask for your approval before downloading."
-              : "No devices have opened this share yet."}
-          </p>
+          <section className="dp-qr-tab-section" aria-label="Approved devices">
+            <div className="dp-qr-tab-section-head">
+              <p className="dp-qr-section-label">Approved devices</p>
+              <span>0</span>
+            </div>
+            <p className="dp-qr-tab-empty">
+              {qrInfo.require_approval
+                ? "No devices approved yet — new devices will ask for your approval before downloading."
+                : "No devices have opened this share yet."}
+            </p>
+          </section>
         )}
         {qrInfo.received_files.length > 0 && (
-          <>
-            <p className="dp-qr-section-label">Received from devices</p>
-            <ul className="dp-qr-files dp-qr-received-list">
+          <section
+            className="dp-qr-tab-section"
+            aria-label="Received from devices"
+          >
+            <div className="dp-qr-tab-section-head">
+              <p className="dp-qr-section-label">Received from devices</p>
+              <span>{qrInfo.received_files.length}</span>
+            </div>
+            <ul className="dp-qr-files dp-qr-received-list dp-qr-tab-list">
               {qrInfo.received_files.map((name, i) => (
-                <li key={`${name}-${i}`}>
-                  <CheckIcon size={13} />
+                <li className="dp-qr-tab-row" key={`${name}-${i}`}>
+                  <span className="dp-qr-received-icon" aria-hidden="true">
+                    <CheckIcon size={13} />
+                  </span>
                   <span title={name}>{name}</span>
                 </li>
               ))}
             </ul>
-          </>
+          </section>
         )}
       </div>
     );
