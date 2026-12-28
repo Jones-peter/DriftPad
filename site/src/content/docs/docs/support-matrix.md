@@ -21,7 +21,7 @@ Run `driftpad doctor` on each computer for its live capability and permission re
 
 ## Clipboard files, edge drag, previews
 
-All three are **opt-in and off by default**; clipboard files and edge drag must be enabled on **both** systems, and every batch is size-capped (Settings → **Clipboard files size limit**, default 100 MiB total) and receiver-authorized before any file bytes move.
+Clipboard files and edge drag are **on by default** (either system can turn them off in Settings); preview thumbnails are opt-in and off by default. and every batch is size-capped (Settings → **Clipboard files size limit**, default 100 MiB total) and receiver-authorized before any file bytes move.
 
 | Feature | Windows | Linux X11 | Linux Wayland | macOS |
 | --- | --- | --- | --- | --- |

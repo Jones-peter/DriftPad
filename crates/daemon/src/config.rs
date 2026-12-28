@@ -67,6 +67,10 @@ fn default_drift_island_enabled() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,13 +123,13 @@ pub struct AppSettings {
     #[serde(default = "default_file_access")]
     pub default_file_access: bool,
     /// Automatic clipboard file copy/paste (copy files on one system,
-    /// paste on another). Opt-in on BOTH systems (default `false`):
+    /// paste on another). On by default on BOTH systems:
     /// copied files are transferred eagerly so the receiving
     /// clipboard can point at a local copy, which is why this is
     /// separate from text/image clipboard sync and from the
     /// approval popup's shared-file access. Clipboard and file
     /// transfer directions above still apply on top of this.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub clipboard_files_enabled: bool,
     /// Total size cap for one clipboard-files batch in MiB
     /// (default `100`, clamped to `1..=10240` when applied; the
@@ -133,11 +137,11 @@ pub struct AppSettings {
     #[serde(default = "default_clipboard_files_max_mb")]
     pub clipboard_files_max_mb: u32,
     /// Drag a file across a screen edge to the system beyond it.
-    /// Opt-in on BOTH systems (default `false`); the dragged files
+    /// On by default on BOTH systems; the dragged files
     /// land in `Downloads/Driftpad` on the receiving system and are
     /// put on its clipboard ready to paste. Same size caps as
     /// clipboard files.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub edge_drag_enabled: bool,
     /// Share a low-rate preview thumbnail of this system with
     /// connected systems (shown on their Home/Desk device cards,
@@ -200,6 +204,12 @@ pub struct AppSettings {
     /// (built-ins and discovered manifests; default: all enabled).
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
+    /// Remote wake/lock/shutdown base (default `false`, not
+    /// active yet): reserved so the setting, policy and plugin
+    /// capability exist before the feature lands. Nothing reads
+    /// this to power a machine today.
+    #[serde(default)]
+    pub remote_power_enabled: bool,
 }
 
 impl AppSettings {
@@ -229,9 +239,9 @@ impl Default for AppSettings {
             update_channel: default_update_channel(),
             connection_request_notifications: default_connection_request_notifications(),
             default_file_access: default_file_access(),
-            clipboard_files_enabled: false,
+            clipboard_files_enabled: true,
             clipboard_files_max_mb: default_clipboard_files_max_mb(),
-            edge_drag_enabled: false,
+            edge_drag_enabled: true,
             screen_preview_enabled: false,
             screen_preview_source: default_screen_preview_source(),
             screen_preview_interval_secs: default_screen_preview_interval_secs(),
@@ -244,6 +254,7 @@ impl Default for AppSettings {
             close_behavior: default_close_behavior(),
             drift_island_enabled: default_drift_island_enabled(),
             disabled_plugins: Vec::new(),
+            remote_power_enabled: false,
         }
     }
 }
@@ -448,7 +459,7 @@ impl DaemonPersistentConfig {
         }
 
         Self {
-            config_schema: 3,
+            config_schema: 4,
             role: "server".to_owned(),
             machine_name: host_name,
             desk_monitors,
@@ -468,6 +479,17 @@ impl DaemonPersistentConfig {
             if parsed.config_schema < 2 {
                 changed = true;
             }
+            if parsed.config_schema < 4 {
+                // Schema 4: clipboard-file copy/paste and edge drag
+                // shipped opt-in (default off on both systems), so
+                // they silently never worked for most users. Turn
+                // both on once; users can turn them off again and
+                // that choice persists (schema is now 4).
+                parsed.settings.clipboard_files_enabled = true;
+                parsed.settings.edge_drag_enabled = true;
+                parsed.config_schema = 4;
+                changed = true;
+            }
             if parsed.config_schema < 3 || parsed.machine_name == "This computer" {
                 let real_host = detect_machine_name();
                 if parsed.machine_name == "This computer" || parsed.machine_name.trim().is_empty() {
@@ -479,7 +501,9 @@ impl DaemonPersistentConfig {
                     }
                 }
                 parsed.desk_monitors.retain(|m| m.peer_id_hex != "preview");
-                parsed.config_schema = 3;
+                if parsed.config_schema < 3 {
+                    parsed.config_schema = 3;
+                }
                 changed = true;
             }
             if changed {
@@ -628,10 +652,11 @@ mod tests {
         assert!(s.lan_discovery_enabled && s.auto_reconnect);
         assert_eq!(s.update_channel, "stable");
         assert!(s.connection_request_notifications);
-        // Privacy-sensitive features are opt-in: off by default.
-        assert!(!s.clipboard_files_enabled);
+        // Clipboard files + edge drag are on by default (schema 4);
+        // screen preview stays opt-in.
+        assert!(s.clipboard_files_enabled);
         assert_eq!(s.clipboard_files_max_mb, 100);
-        assert!(!s.edge_drag_enabled);
+        assert!(s.edge_drag_enabled);
         assert!(!s.screen_preview_enabled);
         assert_eq!(s.screen_preview_source, "wallpaper");
         assert_eq!(s.screen_preview_interval_secs, 30);
@@ -674,6 +699,29 @@ mod tests {
                 listen_port: 24800
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema4_migration_enables_clipboard_files_and_edge_drag_once() {
+        let dir = temp_dir("schema4");
+        let mut cfg = DaemonPersistentConfig::default_with_detected_monitors();
+        cfg.config_schema = 3;
+        cfg.settings.clipboard_files_enabled = false;
+        cfg.settings.edge_drag_enabled = false;
+        cfg.save_to_dir(&dir).unwrap();
+        let loaded = DaemonPersistentConfig::load_or_default(&dir);
+        assert_eq!(loaded.config_schema, 4);
+        assert!(loaded.settings.clipboard_files_enabled);
+        assert!(loaded.settings.edge_drag_enabled);
+        // Turning them off after migration persists.
+        let mut off = loaded;
+        off.settings.clipboard_files_enabled = false;
+        off.settings.edge_drag_enabled = false;
+        off.save_to_dir(&dir).unwrap();
+        let reloaded = DaemonPersistentConfig::load_or_default(&dir);
+        assert!(!reloaded.settings.clipboard_files_enabled);
+        assert!(!reloaded.settings.edge_drag_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -750,9 +798,9 @@ mod tests {
         assert!(loaded.settings.blocked_extensions.is_empty());
         assert_eq!(loaded.settings.update_channel, "stable");
         assert!(loaded.settings.connection_request_notifications);
-        assert!(!loaded.settings.clipboard_files_enabled);
+        assert!(loaded.settings.clipboard_files_enabled);
         assert_eq!(loaded.settings.clipboard_files_max_mb, 100);
-        assert!(!loaded.settings.edge_drag_enabled);
+        assert!(loaded.settings.edge_drag_enabled);
         assert!(!loaded.settings.screen_preview_enabled);
         assert_eq!(loaded.settings.screen_preview_source, "wallpaper");
         assert_eq!(loaded.settings.screen_preview_interval_secs, 30);

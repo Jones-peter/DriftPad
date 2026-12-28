@@ -29,6 +29,14 @@ pub enum PluginCapability {
     StatusRead,
     /// Show a local notification/toast.
     Notifications,
+    /// Read/write the shared clipboard (future sandboxed runtime).
+    Clipboard,
+    /// Send/receive files through DriftPad transfers.
+    Files,
+    /// See connected systems and their status.
+    Peers,
+    /// Wake/lock/shutdown a connected system (base only today).
+    Power,
 }
 
 impl PluginCapability {
@@ -38,8 +46,26 @@ impl PluginCapability {
             Self::Overlay => "overlay",
             Self::StatusRead => "status-read",
             Self::Notifications => "notifications",
+            Self::Clipboard => "clipboard",
+            Self::Files => "files",
+            Self::Peers => "peers",
+            Self::Power => "power",
         }
     }
+}
+
+/// One action a plugin declares. The host allowlists concrete
+/// actions and checks `capability` before dispatch; declaring an
+/// action grants nothing by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginAction {
+    /// Stable slug id (same rules as plugin ids).
+    pub id: String,
+    /// Button label shown in Settings / Drift Island.
+    pub title: String,
+    /// Capability this action needs.
+    pub capability: PluginCapability,
 }
 
 /// Plugin manifest (`plugin.json` for external plugins; the same
@@ -54,6 +80,24 @@ pub struct PluginManifest {
     pub description: String,
     #[serde(default)]
     pub capabilities: Vec<PluginCapability>,
+    /// Who made it (display only).
+    #[serde(default)]
+    pub author: String,
+    /// Minimum DriftPad version the plugin needs (display +
+    /// future install gate; empty = any).
+    #[serde(default)]
+    pub min_driftpad_version: String,
+    /// Actions this plugin offers (host-allowlisted dispatch).
+    #[serde(default)]
+    pub actions: Vec<PluginAction>,
+    /// Enabled out of the box (default true; base/stub plugins
+    /// ship disabled until their runtime lands).
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl PluginManifest {
@@ -80,6 +124,29 @@ impl PluginManifest {
         }
         if self.description.len() > 280 {
             return Err("plugin description must be at most 280 chars".to_owned());
+        }
+        if self.author.len() > 64 || self.min_driftpad_version.len() > 32 {
+            return Err("plugin author/min version too long".to_owned());
+        }
+        if self.actions.len() > 16 {
+            return Err("plugin declares too many actions".to_owned());
+        }
+        for action in &self.actions {
+            let action_id_ok = (2..=48).contains(&action.id.len())
+                && action
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !action_id_ok || action.title.trim().is_empty() || action.title.len() > 48 {
+                return Err(format!("invalid plugin action {:?}", action.id));
+            }
+            if !self.has_capability(action.capability) {
+                return Err(format!(
+                    "action {} needs undeclared capability {}",
+                    action.id,
+                    action.capability.as_str()
+                ));
+            }
         }
         Ok(())
     }
@@ -111,6 +178,10 @@ pub fn builtin_plugins() -> Vec<PluginManifest> {
                 "Mascot pill overlay: connection status, transfer progress, approval shortcut."
                     .to_owned(),
             capabilities: vec![PluginCapability::Overlay, PluginCapability::StatusRead],
+            author: "DriftPad".to_owned(),
+            min_driftpad_version: String::new(),
+            actions: vec![],
+            default_enabled: true,
         },
         PluginManifest {
             id: "system-status".to_owned(),
@@ -120,6 +191,14 @@ pub fn builtin_plugins() -> Vec<PluginManifest> {
                 "Shows this computer's battery/volume and shares it with connected systems."
                     .to_owned(),
             capabilities: vec![PluginCapability::StatusRead],
+            author: "DriftPad".to_owned(),
+            min_driftpad_version: String::new(),
+            actions: vec![PluginAction {
+                id: "read".to_owned(),
+                title: "Read battery & volume".to_owned(),
+                capability: PluginCapability::StatusRead,
+            }],
+            default_enabled: true,
         },
         PluginManifest {
             id: "ping".to_owned(),
@@ -129,6 +208,27 @@ pub fn builtin_plugins() -> Vec<PluginManifest> {
                 "Example plugin: proves the registry, capability check and action dispatch."
                     .to_owned(),
             capabilities: vec![PluginCapability::Notifications],
+            author: "DriftPad".to_owned(),
+            min_driftpad_version: String::new(),
+            actions: vec![PluginAction {
+                id: "ping".to_owned(),
+                title: "Ping".to_owned(),
+                capability: PluginCapability::Notifications,
+            }],
+            default_enabled: true,
+        },
+        PluginManifest {
+            id: "power-control".to_owned(),
+            name: "Wake, lock & shutdown (coming later)".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            description:
+                "Base only: remote wake/lock/shutdown for connected systems. Not active yet."
+                    .to_owned(),
+            capabilities: vec![PluginCapability::Power, PluginCapability::Peers],
+            author: "DriftPad".to_owned(),
+            min_driftpad_version: String::new(),
+            actions: vec![],
+            default_enabled: false,
         },
     ]
 }
@@ -181,7 +281,7 @@ pub fn plugin_registry(data_dir: &Path, disabled_ids: &[String]) -> Vec<PluginIn
     let mut infos: Vec<PluginInfo> = builtin_plugins()
         .into_iter()
         .map(|manifest| PluginInfo {
-            enabled: !disabled_ids.iter().any(|id| id == &manifest.id),
+            enabled: manifest.default_enabled && !disabled_ids.iter().any(|id| id == &manifest.id),
             manifest,
             builtin: true,
         })
@@ -191,7 +291,7 @@ pub fn plugin_registry(data_dir: &Path, disabled_ids: &[String]) -> Vec<PluginIn
             continue;
         }
         infos.push(PluginInfo {
-            enabled: !disabled_ids.iter().any(|id| id == &manifest.id),
+            enabled: manifest.default_enabled && !disabled_ids.iter().any(|id| id == &manifest.id),
             manifest,
             builtin: false,
         });
@@ -227,7 +327,10 @@ mod tests {
     #[test]
     fn builtin_registry_has_island_status_and_ping() {
         let ids: Vec<String> = builtin_plugins().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["drift-island", "system-status", "ping"]);
+        assert_eq!(
+            ids,
+            ["drift-island", "system-status", "ping", "power-control"]
+        );
         for manifest in builtin_plugins() {
             manifest.validate().unwrap();
         }
@@ -243,6 +346,10 @@ mod tests {
             version: "1".to_owned(),
             description: String::new(),
             capabilities: vec![],
+            author: String::new(),
+            min_driftpad_version: String::new(),
+            actions: vec![],
+            default_enabled: true,
         };
         assert!(bad.validate().is_err());
         // Unknown capability / field: serde rejects the manifest.

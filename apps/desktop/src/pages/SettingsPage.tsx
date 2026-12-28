@@ -161,7 +161,7 @@ const SETTINGS_CATALOG: SettingsCatalogEntry[] = [
     id: "clipboard_files_enabled",
     category: "clipboard",
     title: "Clipboard files (copy & paste)",
-    description: "Copy files on one system and paste them on another. Files transfer automatically, so this must be on for both systems. Off by default.",
+    description: "Copy files on one system and paste them on another. Files transfer automatically between connected systems. Turn off here to stop sending or receiving copied files.",
   },
   {
     id: "clipboard_files_max_mb",
@@ -173,7 +173,13 @@ const SETTINGS_CATALOG: SettingsCatalogEntry[] = [
     id: "edge_drag_enabled",
     category: "clipboard",
     title: "Drag files across the edge",
-    description: "Drag a file from Explorer through a screen edge to the system beyond it; it lands in Downloads/Driftpad there, ready to paste. Must be on for both systems. Off by default.",
+    description: "Drag a file from Explorer through a screen edge to the system beyond it; it lands in Downloads/Driftpad there, ready to paste. Turn off here to stop sending or receiving dragged files.",
+  },
+  {
+    id: "remote_power_enabled",
+    category: "general",
+    title: "Wake, lock & shutdown (coming later)",
+    description: "Base only for now: remote power for connected systems is not active yet, so this stays off.",
   },
   {
     id: "screen_preview_enabled",
@@ -596,6 +602,15 @@ export function SettingsPage({
             </select>
             <ChevronRightIcon size={14} />
           </span>
+        );
+      case "remote_power_enabled":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled
+            checked={false}
+            onChange={() => undefined}
+          />
         );
       case "drift_island_enabled":
         return (
@@ -1263,7 +1278,11 @@ export function SettingsPage({
                 }
                 description={`${plugin.manifest.description} Capabilities: ${
                   plugin.manifest.capabilities.join(", ") || "none"
-                } · v${plugin.manifest.version}`}
+                }${
+                  plugin.manifest.actions?.length
+                    ? ` · Actions: ${plugin.manifest.actions.map((a) => a.title).join(", ")}`
+                    : ""
+                }${plugin.manifest.author ? ` · by ${plugin.manifest.author}` : ""} · v${plugin.manifest.version}`}
                 trailing={
                   <>
                     {plugin.manifest.id === "ping" && plugin.enabled && (

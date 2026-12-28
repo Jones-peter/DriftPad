@@ -81,6 +81,8 @@ export interface AppSettings {
   drift_island_enabled?: boolean;
   /** Plugin ids disabled in Settings → Plugins. */
   disabled_plugins?: string[];
+  /** Remote wake/lock/shutdown base; not active yet. */
+  remote_power_enabled?: boolean;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -100,9 +102,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   update_channel: "stable",
   connection_request_notifications: true,
   default_file_access: true,
-  clipboard_files_enabled: false,
+  clipboard_files_enabled: true,
   clipboard_files_max_mb: 100,
-  edge_drag_enabled: false,
+  edge_drag_enabled: true,
   screen_preview_enabled: false,
   screen_preview_source: "wallpaper",
   screen_preview_interval_secs: 30,
@@ -115,6 +117,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   close_behavior: "quit",
   drift_island_enabled: true,
   disabled_plugins: [],
+  remote_power_enabled: false,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -1692,6 +1695,10 @@ export interface PluginInfo {
     version: string;
     description: string;
     capabilities: string[];
+    author?: string;
+    min_driftpad_version?: string;
+    actions?: { id: string; title: string; capability: string }[];
+    default_enabled?: boolean;
   };
   builtin: boolean;
   enabled: boolean;

@@ -385,6 +385,27 @@ fn queue_held_button(hub: &ServerHub, peer_id: &str, monitor_id: MonitorId) {
     }
 }
 
+/// Snapshots the foreground Explorer selection into `slot` on a
+/// blocking thread, retrying briefly: at button-down the click may
+/// not have updated the selection yet (click-drag on an unselected
+/// file), and one 30 ms query returning empty used to lose the
+/// whole drag silently.
+fn spawn_drag_snapshot(slot: Arc<Mutex<Option<Vec<PathBuf>>>>) {
+    std::thread::spawn(move || {
+        let mut files = Vec::new();
+        for attempt in 0..6 {
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 30 } else { 60 }));
+            files = foreground_drag_files();
+            if !files.is_empty() {
+                break;
+            }
+        }
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(files);
+        }
+    });
+}
+
 /// Waits briefly for the drag-start Explorer selection snapshot,
 /// then queues the dragged files to the peer just crossed to. The
 /// COM query usually lands within tens of ms; the wait covers a
@@ -407,7 +428,14 @@ fn spawn_drag_batch_waiter(
                     hub.queue_clipboard_files(&peer_id, files, FileBatchKind::EdgeDrag);
                     return;
                 }
-                Some(_) => return, // snapshot done, nothing selected
+                Some(_) => {
+                    log_line(
+                        LogLevel::Info,
+                        "session",
+                        "edge drag: no Explorer selection snapshot; nothing sent",
+                    );
+                    return;
+                }
                 None => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
@@ -2893,14 +2921,7 @@ impl ServerHub {
                                             if let Ok(mut slot) = drag_files_slot.lock() {
                                                 *slot = None;
                                             }
-                                            let slot = Arc::clone(&drag_files_slot);
-                                            std::thread::spawn(move || {
-                                                std::thread::sleep(Duration::from_millis(30));
-                                                let files = foreground_drag_files();
-                                                if let Ok(mut guard) = slot.lock() {
-                                                    *guard = Some(files);
-                                                }
-                                            });
+                                            spawn_drag_snapshot(Arc::clone(&drag_files_slot));
                                         }
                                     } else {
                                         left_button_down = false;
@@ -4448,14 +4469,7 @@ impl ClientDragTracker {
         if let Ok(mut slot) = self.files_slot.lock() {
             *slot = None;
         }
-        let slot = Arc::clone(&self.files_slot);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            let files = foreground_drag_files();
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(files);
-            }
-        });
+        spawn_drag_snapshot(Arc::clone(&self.files_slot));
     }
 
     fn on_release(&mut self) {
