@@ -3775,18 +3775,28 @@ button.dp-radar-tile:focus-visible {
   border-radius: 10px;
   cursor: pointer;
 }
-.dp-share-choice-option:hover:not(:disabled) {
+.dp-share-choice-option:hover:not(.is-disabled) {
   background: var(--dp-hover);
   border-color: var(--dp-secondary);
 }
-.dp-share-choice-option:focus-visible {
-  outline: none;
+.dp-share-choice-option:focus-within {
   border-color: var(--dp-secondary);
   box-shadow: 0 0 0 3px rgba(16, 22, 35, 0.12);
 }
-.dp-share-choice-option:active:not(:disabled) { background: var(--dp-accent-soft); }
-.dp-share-choice-option:disabled { opacity: 0.55; cursor: not-allowed; }
-.dp-share-choice-option > svg { flex-shrink: 0; color: var(--dp-muted); }
+.dp-share-choice-option.is-selected {
+  background: var(--dp-accent-soft);
+  border-color: var(--dp-accent);
+}
+.dp-share-choice-option.is-disabled { opacity: 0.55; cursor: not-allowed; }
+.dp-share-choice-check {
+  flex-shrink: 0;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: var(--dp-accent);
+  cursor: pointer;
+}
+.dp-share-choice-check:disabled { cursor: not-allowed; }
 .dp-share-choice-icon {
   display: inline-flex;
   align-items: center;
@@ -3811,7 +3821,7 @@ button.dp-radar-tile:focus-visible {
   line-height: 1.45;
   color: var(--dp-muted);
 }
-.dp-share-choice-cancel { grid-template-columns: 1fr; }
+.dp-share-choice-actions { grid-template-columns: 1fr 1fr; }
 
 /* ---- QR share options (PIN / uploads) + live PIN, pending, received ---- */
 .dp-qr-options {

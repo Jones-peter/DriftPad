@@ -355,7 +355,9 @@ export function TransfersPage({
   } | null>(() =>
     import.meta.env.DEV &&
     typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("shareChoiceMock") === "1"
+    ["1", "both"].includes(
+      new URLSearchParams(window.location.search).get("shareChoiceMock") ?? "",
+    )
       ? { paths: ["design-assets.zip", "invoice-q4.pdf", "Photos"] }
       : null,
   );
@@ -1862,6 +1864,7 @@ export function TransfersPage({
         <ShareChoiceModal
           paths={shareChoice.paths}
           qrShareEnabled={qrShareEnabled}
+          initialQr={import.meta.env.DEV && new URLSearchParams(window.location.search).get("shareChoiceMock") === "both"}
           networkLabel={
             shareChoice.target
               ? `Share with ${shareChoice.target.name}`
@@ -1872,19 +1875,17 @@ export function TransfersPage({
               ? `Only ${shareChoice.target.name} can see and download it from My shares.`
               : undefined
           }
-          onChooseNetwork={() => {
+          onShare={({ network, qr }) => {
             const choice = shareChoice;
             setShareChoice(null);
-            if (choice.target) {
-              void shareWithSystem(choice.target.hex, choice.target.name, choice.paths);
-            } else {
-              void shareIntoNetwork(choice.paths);
+            if (network) {
+              if (choice.target) {
+                void shareWithSystem(choice.target.hex, choice.target.name, choice.paths);
+              } else {
+                void shareIntoNetwork(choice.paths);
+              }
             }
-          }}
-          onChooseQr={() => {
-            const choice = shareChoice;
-            setShareChoice(null);
-            onShareQr(choice.paths);
+            if (qr) onShareQr(choice.paths);
           }}
           onCancel={() => setShareChoice(null)}
         />
