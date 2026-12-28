@@ -29,7 +29,7 @@ Nothing connects without approval on the Get connected side, and approval is ask
 
 ## Cursor will not cross
 
-- In the Desk tab, each system must be snapped directly against an **outer edge** of its neighbour's layout. Edges between monitors of the same computer are handled by the OS and never cross.
+- In the Arrange Desk tab, each system must be snapped directly against an **outer edge** of its neighbour's layout. Edges between monitors of the same computer are handled by the OS and never cross.
 - Check the session is actually connected (not still waiting for approval), and try **Identify** to confirm which screen is which. See [Multi-Monitor Desks](../multi-monitor/).
 
 ## Keyboard or mouse stops in admin windows (Windows UAC)

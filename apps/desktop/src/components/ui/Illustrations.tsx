@@ -230,7 +230,7 @@ export function PairingIllustration({ size = 84 }: { size?: number }) {
   );
 }
 
-/** Two monitors side by side — Desk toolbar accent. */
+/** Two monitors side by side — Arrange Desk accent. */
 export function DeskIllustration({ size = 72 }: { size?: number }) {
   return (
     <svg width={size} height={Math.round(size * 0.72)} viewBox="0 0 140 101" fill="none" aria-hidden="true" focusable="false">

@@ -701,9 +701,9 @@ function MainApp() {
 
   /**
    * Applies a config edit locally and persists it via save_ui_config.
-   * Saves are debounced: dragging a monitor on the Desk page fires an
+   * Saves are debounced: dragging a monitor on the Arrange Desk page fires an
    * edit per pointer-move, and each save rewrites config.json on disk.
-   * Desk drag-end / keyboard nudges call flushConfigPersist for an
+   * Arrange Desk drag-end / keyboard nudges call flushConfigPersist for an
    * immediate, exact save of the final arrangement.
    */
   const persistConfigSoon = useCallback(
@@ -791,7 +791,6 @@ function MainApp() {
         deviceCount={deviceCount}
         quicListening={snapshot.quic_listening}
         lanAddress={snapshot.local_lan_address}
-        discoveryEnabled={snapshot.config.settings.lan_discovery_enabled}
         ownName={snapshot.config.machine_name}
         ownPlatform={formatOwnPlatform(snapshot.platform_report.os)}
         connectionNumber={snapshot.connection_number}

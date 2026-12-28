@@ -399,7 +399,7 @@ button {
 
 .dp-side-spacer {
   flex: 1;
-  min-height: 0.5rem;
+  min-height: 0.25rem;
 }
 
 .dp-own-card {
@@ -2495,32 +2495,41 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
 
 /* ---- shell / sidebar ---- */
 .dp-shell { grid-template-columns: 216px minmax(0, 1fr); }
-.dp-sidebar { gap: 0.8rem; padding: 0.85rem 0.7rem 0.7rem; }
-.dp-brand { gap: 0.55rem; padding: 0.1rem 0.3rem; }
+.dp-sidebar { gap: 0.95rem; padding: 1rem 0.85rem 0.85rem; }
+.dp-brand { gap: 0.6rem; padding: 0.1rem 0.6rem 0.3rem; }
 .dp-brand-name { font-size: 1.05rem; }
 .dp-brand-sub { font-size: 0.72rem; }
 .dp-brand-version { background: var(--dp-subtle); color: var(--dp-muted); border-radius: 4px; }
-.dp-side-nav-item { font-size: 0.86rem; padding: 0.42rem 0.6rem; border-radius: 7px; gap: 0.55rem; }
+.dp-side-nav { gap: 0.18rem; }
+.dp-side-nav-item {
+  font-size: 0.86rem; padding: 0.5rem 0.55rem; border-radius: 7px; gap: 0.6rem;
+  border: 1px solid transparent; outline: none;
+}
 .dp-side-nav-item[aria-current="page"] {
-  background: var(--dp-accent-soft);
-  color: var(--dp-accent);
+  background: var(--dp-subtle);
+  color: var(--dp-ink);
+  border-color: transparent;
   box-shadow: none;
 }
+.dp-side-nav-item:focus-visible { outline: 2px solid var(--dp-border); outline-offset: 1px; }
 .dp-side-nav-badge { min-width: 18px; height: 18px; font-size: 0.7rem; border-radius: 9px; }
-.dp-side-section { gap: 0.15rem; padding: 0 0.3rem; }
-.dp-side-section-title { font-size: 0.64rem; margin-bottom: 0.15rem; }
-.dp-side-net-row { gap: 0.5rem; padding: 0.18rem 0; }
+.dp-side-nav-item[aria-current="page"] .dp-side-nav-badge {
+  background: var(--dp-surface); color: var(--dp-secondary);
+}
+.dp-side-section { gap: 0.2rem; padding: 0 0.6rem; }
+.dp-side-section-title { font-size: 0.64rem; margin-bottom: 0.25rem; }
+.dp-side-net-row { gap: 0.55rem; padding: 0.25rem 0; }
 .dp-side-net-text strong { font-size: 0.82rem; }
 .dp-side-net-status { font-size: 0.74rem; }
 .dp-secure-card {
-  gap: 0.55rem; padding: 0.6rem 0.65rem;
+  gap: 0.6rem; padding: 0.7rem;
   border-radius: 8px; box-shadow: none;
 }
 .dp-secure-icon { width: 26px; height: 26px; border-radius: 6px; background: var(--dp-subtle); color: var(--dp-secondary); }
 .dp-secure-text strong { font-size: 0.82rem; }
 .dp-secure-text p { font-size: 0.74rem; line-height: 1.4; }
 .dp-secure-link { font-size: 0.76rem; }
-.dp-own-card { gap: 0.6rem; padding: 0.55rem 0.65rem; border-radius: 8px; box-shadow: none; }
+.dp-own-card { gap: 0.65rem; padding: 0.65rem 0.7rem; border-radius: 8px; box-shadow: none; }
 .dp-own-thumb { width: 46px; height: 40px; border-radius: 7px; background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); }
 .dp-own-name { font-size: 0.86rem; }
 .dp-own-sub { font-size: 0.74rem; }
@@ -2628,6 +2637,53 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
+/* Arrange Desk shortcut: illustration + mascot, radar sits below it */
+.dp-arrange-shortcut {
+  appearance: none; width: 100%; text-align: left; cursor: pointer;
+  display: flex; align-items: center; gap: 0.9rem;
+  padding: 0.55rem 0.9rem 0.55rem 0.7rem;
+  background: var(--dp-surface);
+  border: 1px solid var(--dp-hairline);
+  border-radius: 10px;
+  color: var(--dp-ink);
+  font: inherit;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dp-arrange-shortcut:hover { background: var(--dp-hover); border-color: var(--dp-border); }
+.dp-arrange-shortcut:focus-visible { outline: 2px solid var(--dp-border); outline-offset: 1px; }
+.dp-arrange-shortcut-art { display: inline-flex; flex-shrink: 0; }
+.dp-arrange-shortcut-text {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column; gap: 0.15rem;
+}
+.dp-arrange-shortcut-text strong {
+  display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap;
+  font-size: 0.98rem; font-weight: 740; letter-spacing: -0.018em;
+}
+.dp-arrange-shortcut-count {
+  padding: 0.12rem 0.55rem; border-radius: 6px;
+  background: var(--dp-green-soft); color: var(--dp-green);
+  font-size: 0.72rem; font-weight: 700; letter-spacing: 0;
+}
+.dp-arrange-shortcut-text > span {
+  font-size: 0.82rem; line-height: 1.45; color: var(--dp-muted);
+}
+.dp-arrange-shortcut-mascot { display: inline-flex; flex-shrink: 0; }
+.dp-arrange-shortcut-action {
+  display: inline-flex; align-items: center; gap: 0.15rem; flex-shrink: 0;
+  padding: 0.32rem 0.7rem; border-radius: 7px;
+  background: var(--dp-subtle); color: var(--dp-secondary);
+  font-size: 0.8rem; font-weight: 700;
+}
+.dp-arrange-shortcut:hover .dp-arrange-shortcut-action {
+  background: var(--dp-accent-soft); color: var(--dp-accent);
+}
+@media (max-width: 680px) {
+  .dp-arrange-shortcut { gap: 0.65rem; padding: 0.5rem 0.7rem; }
+  .dp-arrange-shortcut-art svg { width: 76px; height: auto; }
+  .dp-arrange-shortcut-mascot { display: none; }
+}
+
 .dp-home-strip {
   display: flex; align-items: center; justify-content: space-between;
   gap: 1rem; flex-wrap: wrap;
@@ -2641,7 +2697,7 @@ button.dp-radar-tile:hover:not(:disabled) .dp-tile-cta {
 
 /* ---- radar: static rings, small online-only tiles, no buttons ---- */
 .dp-radar-stage {
-  height: clamp(340px, calc(100dvh - 300px), 500px);
+  height: clamp(320px, calc(100dvh - 400px), 470px);
   border-radius: 10px;
   background: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
   box-shadow: none;

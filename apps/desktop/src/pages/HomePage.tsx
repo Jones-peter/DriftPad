@@ -17,7 +17,11 @@ import {
   RadarIcon,
   SearchIcon,
 } from "../components/ui/Icons";
-import { DeviceIllustration, deviceVariantFor } from "../components/ui/Illustrations";
+import {
+  DeskIllustration,
+  DeviceIllustration,
+  deviceVariantFor,
+} from "../components/ui/Illustrations";
 import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import type { ToastKind } from "../components/ui/ToastStack";
@@ -476,6 +480,35 @@ export function HomePage({
             </span>
           </NoticeBanner>
         )}
+
+        <button
+          type="button"
+          className="dp-arrange-shortcut"
+          onClick={onArrange}
+          aria-label={`${t("nav.arrange")}. ${t("home.arrangeDeskBody")}`}
+        >
+          <span className="dp-arrange-shortcut-art" aria-hidden="true">
+            <DeskIllustration size={104} />
+          </span>
+          <span className="dp-arrange-shortcut-text">
+            <strong>
+              {t("nav.arrange")}
+              {controlling.length > 0 && (
+                <span className="dp-arrange-shortcut-count">
+                  {controlling.length} {t("home.radarConnected").toLowerCase()}
+                </span>
+              )}
+            </strong>
+            <span>{t("home.arrangeDeskBody")}</span>
+          </span>
+          <span className="dp-arrange-shortcut-mascot" aria-hidden="true">
+            <Mascot pose={controlling.length > 0 ? "connected" : "searching"} size={MASCOT_SIZE.empty} />
+          </span>
+          <span className="dp-arrange-shortcut-action">
+            {t("home.arrangeDeskAction")}
+            <ChevronRightIcon size={13} />
+          </span>
+        </button>
 
         <NearbyRadar
           ownName={snapshot.config.machine_name}

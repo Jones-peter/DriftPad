@@ -363,9 +363,26 @@ footer{border-top:1px solid var(--line)}
 <div class="footbar"><span>Developed by <a href="https://jonespeter.in" style="font-weight:680;color:#fff">Jones Peter</a></span><span>Windows · Linux (X11)</span><span class="meta"><span class="js-version">v{DRIFTPAD_VERSION}</span> · MIT OR Apache-2.0</span></div>
 </div></footer>
 <script>
-const cmd=document.getElementById("cmd"),copy=document.getElementById("copy");
-document.querySelectorAll(".osrow button").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll(".osrow button").forEach(x=>x.classList.remove("on"));b.classList.add("on");cmd.textContent=b.dataset.cmd;}));
-copy.addEventListener("click",async()=>{try{await navigator.clipboard.writeText(cmd.textContent);copy.textContent="✓ Copied";}catch{copy.textContent="Copy failed";}setTimeout(()=>copy.textContent="⧉ Copy",1600);});
+const cmd=document.getElementById("cmd");
+const copy=document.getElementById("copy");
+if(cmd&&copy){
+  document.querySelectorAll<HTMLButtonElement>(".osrow button").forEach((b)=>{
+    b.addEventListener("click",()=>{
+      document.querySelectorAll(".osrow button").forEach((x)=>x.classList.remove("on"));
+      b.classList.add("on");
+      cmd.textContent=b.dataset.cmd??"";
+    });
+  });
+  copy.addEventListener("click",async()=>{
+    try{
+      await navigator.clipboard.writeText(cmd.textContent??"");
+      copy.textContent="✓ Copied";
+    }catch{
+      copy.textContent="Copy failed";
+    }
+    setTimeout(()=>{copy.textContent="⧉ Copy";},1600);
+  });
+}
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}}),{threshold:.02,rootMargin:"0px 0px -30px 0px"});
 document.querySelectorAll(".reveal:not(.in)").forEach(el=>io.observe(el));
 fetch("https://api.github.com/repos/Jones-peter/DriftPad/releases/latest").then(r=>r.ok?r.json():null).then(d=>{if(d&&d.tag_name){document.querySelectorAll(".js-version").forEach(el=>el.textContent=d.tag_name.startsWith("v")?d.tag_name:"v"+d.tag_name);}}).catch(()=>{});
