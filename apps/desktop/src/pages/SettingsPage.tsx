@@ -788,13 +788,15 @@ export function SettingsPage({
               }
               title={
                 updateResult.hasUpdate
-                  ? `Update available: ${updateResult.latestTag}`
-                  : `Driftpad v${updateResult.currentVersion} is up to date`
+                  ? `v${updateResult.currentVersion} → v${updateResult.latestVersion ?? updateResult.latestTag.replace(/^v/, "")}`
+                  : `DriftPad v${updateResult.currentVersion} is up to date`
               }
               description={
-                updateResult.publishedAt
-                  ? `Current version v${updateResult.currentVersion} · Released ${updateResult.publishedAt.slice(0, 10)}`
-                  : `Current version v${updateResult.currentVersion}`
+                updateResult.hasUpdate
+                  ? `Update available${updateResult.publishedAt ? ` · Released ${updateResult.publishedAt.slice(0, 10)}` : ""}`
+                  : updateResult.publishedAt
+                    ? `Released ${updateResult.publishedAt.slice(0, 10)}`
+                    : "You are on the latest version."
               }
               trailing={
                 <>

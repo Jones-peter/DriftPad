@@ -49,15 +49,15 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
   if (!result || dismissed) return null;
 
   const label = result.latestVersion
-    ? `DriftPad v${result.latestVersion}`
-    : `A new DriftPad ${result.channel ?? "stable"} build`;
+    ? `Update available: v${result.currentVersion} → v${result.latestVersion}`
+    : `A new DriftPad ${result.channel ?? "stable"} build is available`;
 
   return (
     <NoticeBanner tone="info">
       <span className="dp-notice-with-mascot">
         <Mascot pose="success" size={MASCOT_SIZE.inline} />
         <span>
-          {label} is available (you have v{result.currentVersion}).
+          {label}.
           {message ? ` ${message}` : ""}
         </span>
       {result.installerUrl ? (
