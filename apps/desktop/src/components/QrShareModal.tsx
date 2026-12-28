@@ -12,9 +12,13 @@ import {
   pickFilesForTransfer,
   polledJsonEqual,
   respondQrRequest,
+  revokeQrSession,
+  startQrBucketShare,
   startQrShare,
   stopQrShare,
   type QrPendingRequest,
+  type QrPermissions,
+  type QrSessionInfo,
   type QrShareInfo,
 } from "../daemonClient";
 
@@ -28,6 +32,11 @@ import {
  * approved. Closing the modal leaves the share running until it
  * expires or is stopped here; reopening with no new files shows
  * the live share again via qr_share_status.
+ *
+ * Bucket mode (`bucket` prop, from Transfers' Public bucket QR
+ * button) skips the file picker: one QR lists every My-shares item
+ * marked Public for read-only downloads. Approved sessions are
+ * listed in the live view and can be revoked one by one.
  */
 
 /** QR defaults resolved from Settings by App. */
@@ -36,6 +45,10 @@ export interface QrShareDefaults {
   uploadEnabled: boolean;
   expiryMinutes: number;
   approvalRequired: boolean;
+  /** Public bucket QR allowed in Settings (default on). */
+  publicBucketEnabled?: boolean;
+  /** Mobile input allowed in Settings (default off). */
+  mobileInputEnabled?: boolean;
 }
 
 const FALLBACK_DEFAULTS: QrShareDefaults = {
@@ -43,6 +56,8 @@ const FALLBACK_DEFAULTS: QrShareDefaults = {
   uploadEnabled: true,
   expiryMinutes: 10,
   approvalRequired: true,
+  publicBucketEnabled: true,
+  mobileInputEnabled: false,
 };
 
 function formatBytes(bytes: number): string {
@@ -61,6 +76,24 @@ function countdownLabel(remainingS: number): string {
   const m = Math.floor(remainingS / 60);
   const s = remainingS % 60;
   return `Expires in ${m}:${String(s).padStart(2, "0")}`;
+}
+
+/** Short labels for what an approved session may do. */
+function permissionLabels(permissions: QrPermissions): string[] {
+  const labels: string[] = [];
+  if (permissions.file_sharing) labels.push("File sharing");
+  if (permissions.public_files) labels.push("Public files");
+  if (permissions.input_device) labels.push("Input device");
+  return labels.length > 0 ? labels : ["No permissions"];
+}
+
+function connectedLabel(unixS: number): string {
+  if (!unixS) return "";
+  const time = new Date(unixS * 1000).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `Connected ${time}`;
 }
 
 /** Random 6-digit PIN for "blank = auto-generate". */
@@ -124,11 +157,17 @@ function QrCodeSvg({ url }: { url: string }) {
   );
 }
 
-/** Dev-only preview share (?qrMock=1) for screenshots. */
+/**
+ * Dev-only preview shares for screenshots:
+ * ?qrMock=1 live picked-files share, ?qrSetupMock=1 its setup view,
+ * ?qrBucketMock=1 public-bucket setup, ?qrBucketLiveMock=1 live
+ * bucket with an approved session to revoke.
+ */
 function devQrMock(): {
   info: QrShareInfo | null;
   paths: string[];
   pending: QrPendingRequest[];
+  bucket: boolean;
 } | null {
   if (!import.meta.env.DEV || typeof window === "undefined") return null;
   const params = new URLSearchParams(window.location.search);
@@ -138,14 +177,20 @@ function devQrMock(): {
       info: null,
       paths: ["design-assets.zip", "invoice-q4.pdf", "notes.md"],
       pending: [],
+      bucket: false,
     };
   }
-  if (params.get("qrMock") !== "1") return null;
+  if (params.get("qrBucketMock") === "1") {
+    // Public-bucket setup: no file picker, PIN/upload options only.
+    return { info: null, paths: [], pending: [], bucket: true };
+  }
+  const bucketLive = params.get("qrBucketLiveMock") === "1";
+  if (params.get("qrMock") !== "1" && !bucketLive) return null;
   return {
     info: {
       url: "http://192.168.1.10:24801/s/demo-token",
       expires_at_unix_s: Math.floor(Date.now() / 1000) + 9 * 60 + 42,
-      file_count: 3,
+      file_count: bucketLive ? 2 : 3,
       total_bytes: 48_200_000,
       pin: "482913",
       requires_pin: true,
@@ -153,8 +198,32 @@ function devQrMock(): {
       allow_upload: true,
       received_files: ["photo-from-phone.jpg"],
       pending_count: 1,
+      bucket: bucketLive,
+      public_file_count: 2,
+      allow_input: true,
+      default_permissions: {
+        file_sharing: true,
+        public_files: bucketLive,
+        input_device: false,
+      },
+      sessions: [
+        {
+          id: "mock-session-pixel",
+          device: "Pixel 8",
+          browser: "Chrome",
+          ip: "192.168.1.57",
+          permissions: {
+            file_sharing: true,
+            public_files: true,
+            input_device: false,
+          },
+          connected_at_unix_s: Math.floor(Date.now() / 1000) - 140,
+        },
+      ],
     },
-    paths: ["design-assets.zip", "invoice-q4.pdf", "notes.md"],
+    paths: bucketLive
+      ? []
+      : ["design-assets.zip", "invoice-q4.pdf", "notes.md"],
     pending: [
       {
         id: "mock-iphone",
@@ -162,8 +231,16 @@ function devQrMock(): {
         browser: "Safari",
         ip: "192.168.1.42",
         requested_at_unix_s: Math.floor(Date.now() / 1000) - 8,
+        default_permissions: {
+          file_sharing: true,
+          public_files: bucketLive,
+          input_device: false,
+        },
+        allow_public_files: true,
+        allow_input: true,
       },
     ],
+    bucket: bucketLive,
   };
 }
 
@@ -174,6 +251,10 @@ interface QrShareModalProps {
   initialPaths?: string[];
   /** QR defaults from Settings (PIN/upload/expiry/approval). */
   settings?: QrShareDefaults;
+  /** Public bucket mode: one QR for all Public items, no picker. */
+  bucket?: boolean;
+  /** Items currently marked Public, when the opener knows. */
+  publicCount?: number;
 }
 
 export function QrShareModal({
@@ -181,8 +262,13 @@ export function QrShareModal({
   onToast,
   initialPaths,
   settings = FALLBACK_DEFAULTS,
+  bucket = false,
+  publicCount,
 }: QrShareModalProps) {
   const mock = useMemo(devQrMock, []);
+  const bucketMode = bucket || (mock?.bucket ?? false);
+  const knownPublicCount =
+    publicCount ?? (mock?.bucket ? (mock.info?.public_file_count ?? 2) : undefined);
   const [paths, setPaths] = useState<string[]>(
     mock?.paths ?? initialPaths ?? [],
   );
@@ -193,6 +279,12 @@ export function QrShareModal({
   const [respondingIds, setRespondingIds] = useState<ReadonlySet<string>>(
     new Set(),
   );
+  const [revokingIds, setRevokingIds] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  // Sessions revoked here stay hidden even if a status poll that
+  // raced the revoke still lists them.
+  const [revokedIds, setRevokedIds] = useState<ReadonlySet<string>>(new Set());
   const [pinEnabled, setPinEnabled] = useState(settings.pinRequired);
   const [customPin, setCustomPin] = useState("");
   const [allowUpload, setAllowUpload] = useState(settings.uploadEnabled);
@@ -209,7 +301,12 @@ export function QrShareModal({
     if (mock || (initialPaths && initialPaths.length > 0)) return;
     let active = true;
     void fetchQrShareStatus().then((status) => {
-      if (active && status) setInfo(status);
+      // Bucket mode was opened on purpose: a live picked-files
+      // share is not what was asked for, so offer bucket setup
+      // (starting it replaces that link) instead of restoring it.
+      if (active && status && !(bucketMode && !status.bucket)) {
+        setInfo(status);
+      }
     });
     return () => {
       active = false;
@@ -269,11 +366,17 @@ export function QrShareModal({
   }, [onClose]);
 
   const respond = useCallback(
-    async (request: QrPendingRequest, approve: boolean) => {
+    async (
+      request: QrPendingRequest,
+      approve: boolean,
+      permissions?: QrPermissions,
+    ) => {
       const key = String(request.id);
       setRespondingIds((prev) => new Set(prev).add(key));
       try {
-        const done = mock ? true : await respondQrRequest(request.id, approve);
+        const done = mock
+          ? true
+          : await respondQrRequest(request.id, approve, permissions);
         if (done) {
           setPending((prev) => prev.filter((req) => String(req.id) !== key));
           onToast(
@@ -302,6 +405,35 @@ export function QrShareModal({
     [mock, onToast],
   );
 
+  const revoke = useCallback(
+    async (session: QrSessionInfo) => {
+      const key = String(session.id);
+      setRevokingIds((prev) => new Set(prev).add(key));
+      try {
+        const done = mock ? true : await revokeQrSession(session.id);
+        if (done) {
+          setRevokedIds((prev) => new Set(prev).add(key));
+          onToast(
+            "info",
+            "Session revoked",
+            `${session.device || "The device"} can no longer use this QR share.`,
+          );
+        } else {
+          const status = await fetchQrShareStatus();
+          if (status) setInfo(status);
+          onToast("warn", "Session already ended", "That device is no longer connected.");
+        }
+      } finally {
+        setRevokingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [mock, onToast],
+  );
+
   const pick = async () => {
     setError(null);
     try {
@@ -320,7 +452,7 @@ export function QrShareModal({
     pinEnabled && customPin.length > 0 && !/^\d{4,8}$/.test(customPin);
 
   const start = async () => {
-    if (paths.length === 0 || busy) return;
+    if ((!bucketMode && paths.length === 0) || busy) return;
     if (pinInvalid) {
       setError("PIN must be 4–8 digits, or leave it blank to auto-generate one.");
       return;
@@ -329,13 +461,21 @@ export function QrShareModal({
     setError(null);
     try {
       const pin = pinEnabled ? customPin || generatePin() : null;
-      const started = await startQrShare(paths, {
+      const options = {
         pin,
         allowUpload: settings.uploadEnabled && allowUpload,
-      });
+      };
+      const started = bucketMode
+        ? await startQrBucketShare(options)
+        : await startQrShare(paths, options);
       setPending([]);
+      setRevokedIds(new Set());
       setInfo(started);
-      onToast("ok", "QR share live", "Scan the code from a device on the same Wi-Fi.");
+      onToast(
+        "ok",
+        bucketMode ? "Public bucket QR live" : "QR share live",
+        "Scan the code from a device on the same Wi-Fi.",
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start QR sharing.");
     } finally {
@@ -381,7 +521,12 @@ export function QrShareModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dp-modal dp-qr-modal" role="dialog" aria-modal="true" aria-label="Share files by QR">
+      <div
+        className="dp-modal dp-qr-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={bucketMode ? "Public bucket QR" : "Share files by QR"}
+      >
         <button
           type="button"
           className="dp-qr-close"
@@ -391,10 +536,13 @@ export function QrShareModal({
           <CloseIcon size={14} />
         </button>
         <Mascot pose="transfer" size={MASCOT_SIZE.inline} />
-        <h3 className="dp-modal-title">Share files by QR</h3>
+        <h3 className="dp-modal-title">
+          {bucketMode ? "Public bucket QR" : "Share files by QR"}
+        </h3>
         <p className="dp-modal-sub">
-          Anyone on the same Wi-Fi can scan the code and download — no DriftPad
-          needed on their side.
+          {bucketMode
+            ? "One QR code for your whole public bucket — every My-shares item marked Public, as read-only downloads. No DriftPad needed on their side."
+            : "Anyone on the same Wi-Fi can scan the code and download — no DriftPad needed on their side."}
         </p>
 
         {info ? (
@@ -403,12 +551,39 @@ export function QrShareModal({
               <QrCodeSvg url={info.url} />
             </div>
             <p className="dp-qr-meta">
-              {info.file_count} file{info.file_count === 1 ? "" : "s"} ·{" "}
-              {formatBytes(info.total_bytes)} ·{" "}
+              {info.bucket ? (
+                <>
+                  {info.public_file_count} public item
+                  {info.public_file_count === 1 ? "" : "s"} · read-only
+                  downloads ·{" "}
+                </>
+              ) : (
+                <>
+                  {info.file_count} file{info.file_count === 1 ? "" : "s"} ·{" "}
+                  {formatBytes(info.total_bytes)} ·{" "}
+                </>
+              )}
               <span className={expired ? "dp-qr-expired" : undefined}>
                 {countdownLabel(remainingS)}
               </span>
             </p>
+            <div className="dp-qr-badges">
+              {info.bucket && <span className="dp-badge">Public bucket</span>}
+              {info.public_file_count > 0 && (
+                <span className="dp-badge">
+                  {info.public_file_count} public item
+                  {info.public_file_count === 1 ? "" : "s"}
+                </span>
+              )}
+              <span className="dp-badge">
+                {info.allow_input
+                  ? "Mobile input allowed"
+                  : "Mobile input off"}
+              </span>
+              {info.allow_upload && (
+                <span className="dp-badge">Uploads allowed</span>
+              )}
+            </div>
             {info.pin ? (
               <div className="dp-qr-pin">
                 <span className="dp-modal-code-label">Tell them this PIN</span>
@@ -439,12 +614,69 @@ export function QrShareModal({
                       key={String(request.id)}
                       request={request}
                       busy={respondingIds.has(String(request.id))}
-                      onRespond={(req, approve) => void respond(req, approve)}
+                      onRespond={(req, approve, permissions) =>
+                        void respond(req, approve, permissions)
+                      }
                     />
                   ))}
                 </div>
               </div>
             )}
+            {!expired &&
+              info.sessions.some(
+                (session) => !revokedIds.has(String(session.id)),
+              ) && (
+                <div className="dp-qr-sessions">
+                  <p className="dp-qr-section-label">Approved devices</p>
+                  <div className="dp-qr-pending-list">
+                    {info.sessions
+                      .filter((session) => !revokedIds.has(String(session.id)))
+                      .map((session) => {
+                        const detail = [
+                          session.browser,
+                          session.ip,
+                          connectedLabel(session.connected_at_unix_s),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const revoking = revokingIds.has(String(session.id));
+                        return (
+                          <div
+                            className="dp-qr-session-row"
+                            key={String(session.id)}
+                          >
+                            <span className="dp-qr-pending-text">
+                              <strong>
+                                {session.device || "Unknown device"}
+                              </strong>
+                              {detail && (
+                                <small className="dp-mono">{detail}</small>
+                              )}
+                              <span className="dp-qr-badges dp-qr-badges--session">
+                                {permissionLabels(session.permissions).map(
+                                  (label) => (
+                                    <span className="dp-badge" key={label}>
+                                      {label}
+                                    </span>
+                                  ),
+                                )}
+                              </span>
+                            </span>
+                            <ActionButton
+                              size="sm"
+                              variant="danger"
+                              disabled={revoking}
+                              aria-label={`Revoke ${session.device || "device"} session`}
+                              onClick={() => void revoke(session)}
+                            >
+                              {revoking ? "Revoking…" : "Revoke"}
+                            </ActionButton>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
             {info.received_files.length > 0 && (
               <div className="dp-qr-received">
                 <p className="dp-qr-section-label">Received from devices</p>
@@ -465,7 +697,16 @@ export function QrShareModal({
             )}
             {!expired && info.allow_upload && (
               <p className="dp-qr-note">
-                Devices can also upload files to you from the link page.
+                Devices with the file sharing permission can also upload
+                files to you from the link page. Public files are always
+                read-only downloads.
+              </p>
+            )}
+            {!expired && info.allow_input && (
+              <p className="dp-qr-note">
+                Devices you approve with Input device can use touchpad,
+                keyboard and presentation controls until this share expires
+                or stops — or revoke them above.
               </p>
             )}
             {error && (
@@ -475,7 +716,7 @@ export function QrShareModal({
             )}
             <div className="dp-modal-actions dp-qr-actions">
               {expired ? (
-                <ActionButton variant="primary" onClick={() => void start()} disabled={busy || paths.length === 0}>
+                <ActionButton variant="primary" onClick={() => void start()} disabled={busy || (!bucketMode && paths.length === 0)}>
                   {busy ? "Starting…" : "Share again"}
                 </ActionButton>
               ) : (
@@ -493,7 +734,28 @@ export function QrShareModal({
           </>
         ) : (
           <>
-            {paths.length > 0 && (
+            {bucketMode && (
+              <div className="dp-qr-bucket-note">
+                <strong>
+                  {knownPublicCount !== undefined
+                    ? `${knownPublicCount} item${knownPublicCount === 1 ? "" : "s"} marked Public`
+                    : "Your public bucket"}
+                </strong>
+                <span>
+                  This one QR lists everything marked Public in My shares
+                  (Access panel) for read-only downloads — nothing else is
+                  shown. Mark or unmark items there; uploads are a separate
+                  file sharing permission you grant per device.
+                </span>
+                {settings.publicBucketEnabled === false && (
+                  <span>
+                    The public bucket is turned off in Settings, so starting
+                    may be refused until you turn it back on.
+                  </span>
+                )}
+              </div>
+            )}
+            {!bucketMode && paths.length > 0 && (
               <ul className="dp-qr-files">
                 {paths.map((path) => (
                   <li key={path}>
@@ -556,7 +818,7 @@ export function QrShareModal({
                   </strong>
                   <small>
                     {settings.uploadEnabled
-                      ? "Devices on this share can send files back to this computer."
+                      ? "Devices you grant file sharing can send files back to this computer. Public files stay read-only."
                       : "Turned off in Settings — uploads are not allowed."}
                   </small>
                 </span>
@@ -569,8 +831,11 @@ export function QrShareModal({
               </div>
               <p className="dp-qr-note dp-qr-options-note">
                 {settings.approvalRequired
-                  ? "You'll approve each device here before it can download."
+                  ? "You'll approve each device here and choose what it may do: file sharing, public files, or input device."
                   : "Devices can download as soon as they open the link — approval is off in Settings."}{" "}
+                {settings.mobileInputEnabled
+                  ? "Mobile input is on in Settings: an approved device can use touchpad, keyboard and presentation controls only if you allow Input device for it, and it ends when the share expires or stops."
+                  : "Mobile input is off in Settings, so no device can control this computer from the QR page."}{" "}
                 The link expires after {settings.expiryMinutes} minute
                 {settings.expiryMinutes === 1 ? "" : "s"}.
               </p>
@@ -581,16 +846,24 @@ export function QrShareModal({
               </p>
             )}
             <div className="dp-modal-actions dp-qr-actions">
-              <ActionButton onClick={() => void pick()} disabled={busy}>
-                <QrIcon size={14} />
-                <span>{paths.length > 0 ? "Add files" : "Pick files"}</span>
-              </ActionButton>
+              {!bucketMode && (
+                <ActionButton onClick={() => void pick()} disabled={busy}>
+                  <QrIcon size={14} />
+                  <span>{paths.length > 0 ? "Add files" : "Pick files"}</span>
+                </ActionButton>
+              )}
               <ActionButton
                 variant="primary"
                 onClick={() => void start()}
-                disabled={busy || paths.length === 0 || pinInvalid}
+                disabled={
+                  busy || (!bucketMode && paths.length === 0) || pinInvalid
+                }
               >
-                {busy ? "Starting…" : "Start sharing"}
+                {busy
+                  ? "Starting…"
+                  : bucketMode
+                    ? "Start bucket QR"
+                    : "Start sharing"}
               </ActionButton>
             </div>
           </>

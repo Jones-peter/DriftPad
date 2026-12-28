@@ -31,6 +31,7 @@ import {
   pickFolderForShare,
   previewSharedItem,
   setShareAccess,
+  setSharePublic,
   sharePaths,
   sharedPreviewKind,
   subscribeSharesChanged,
@@ -76,8 +77,12 @@ interface TransfersPageProps {
    * prefilled with `paths` when chosen via the share-choice popup.
    */
   onShareQr: (paths?: string[]) => void;
+  /** Opens the QR modal in public-bucket mode (owned by App). */
+  onShareQrBucket?: (publicCount: number) => void;
   /** False when QR sharing is off in Settings (choice popup explains). */
   qrShareEnabled?: boolean;
+  /** False when the public bucket QR is off in Settings. */
+  qrPublicBucketEnabled?: boolean;
   onGoHome: () => void;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
@@ -186,13 +191,14 @@ function devShareMock(): ShareState | null {
     mine: [
       {
         id: "mock-share-1", name: "release-builds", size_bytes: 184_000_000, is_dir: true, file_count: 12,
+        public: true,
         access_restricted: true,
         access: [
           { peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90", peer_name: "Home PC", allowed: true },
           { peer_id_hex: "f0e1d2c3b4a5968778695a4b3c2d1e0f", peer_name: "Studio Laptop", allowed: false },
         ],
       },
-      { id: "mock-share-2", name: "brand-kit.fig", size_bytes: 9_400_000, is_dir: false, file_count: 1 },
+      { id: "mock-share-2", name: "brand-kit.fig", size_bytes: 9_400_000, is_dir: false, file_count: 1, public: false },
     ],
     history: [
       { file_name: "invoice-q4.pdf", peer_name: "Home PC", direction: "download", bytes: 312_000, finished_at_unix_s: 1766740000, status: "completed" },
@@ -306,7 +312,9 @@ export function TransfersPage({
   transfersPaused,
   onTogglePauseAll,
   onShareQr,
+  onShareQrBucket,
   qrShareEnabled = true,
+  qrPublicBucketEnabled = true,
   onGoHome,
   onToast,
 }: TransfersPageProps) {
@@ -371,6 +379,10 @@ export function TransfersPage({
   );
   const [accessOverrides, setAccessOverrides] = useState<Record<string, boolean>>({});
   const [accessBusyKeys, setAccessBusyKeys] = useState<ReadonlySet<string>>(new Set());
+  // Public-bucket marking: optimistic overrides + in-flight ids,
+  // same pattern as the per-system access toggles.
+  const [publicOverrides, setPublicOverrides] = useState<Record<string, boolean>>({});
+  const [publicBusyIds, setPublicBusyIds] = useState<ReadonlySet<string>>(new Set());
   const [filter, setFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [unsharingIds, setUnsharingIds] = useState<ReadonlySet<string>>(new Set());
@@ -1308,6 +1320,60 @@ export function TransfersPage({
     }
   };
 
+  /** Public-bucket marking for one own item (optimistic override wins). */
+  const isPublicItem = (item: SharedItemInfo) =>
+    publicOverrides[item.id] ?? item.public ?? false;
+
+  const publicCount = (shareState?.mine ?? []).filter(isPublicItem).length;
+  const bucketSettingOff = !qrShareEnabled || !qrPublicBucketEnabled;
+  const bucketDisabled = bucketSettingOff || publicCount === 0 || !onShareQrBucket;
+  const bucketHint = !qrShareEnabled
+    ? "QR sharing is off in Settings."
+    : !qrPublicBucketEnabled
+      ? "Public bucket QR is off in Settings."
+      : publicCount === 0
+        ? "Mark an item Public in its Access panel to use the bucket QR."
+        : `${publicCount} public item${publicCount === 1 ? "" : "s"} · read-only downloads by QR.`;
+
+  const handlePublicToggle = async (item: SharedItemInfo, next: boolean) => {
+    setPublicOverrides((prev) => ({ ...prev, [item.id]: next }));
+    setPublicBusyIds((prev) => new Set(prev).add(item.id));
+    const clearOverride = () =>
+      setPublicOverrides((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+    try {
+      const applied = await setSharePublic(item.id, next);
+      if (!applied) throw new Error("That item is no longer shared.");
+      await refreshShares();
+      // Dev mock state is rebuilt per refresh, so keep the override
+      // there; real state now carries the backend truth.
+      if (!devShareMock()) clearOverride();
+      onToast(
+        "ok",
+        next ? "Marked Public" : "Removed from public bucket",
+        next
+          ? `${item.name} now appears in the public bucket QR (read-only).`
+          : `${item.name} no longer appears in the public bucket QR.`,
+      );
+    } catch (err) {
+      clearOverride();
+      onToast(
+        "error",
+        "Could not update public marking",
+        errorMessage(err, "The public bucket change was not applied."),
+      );
+    } finally {
+      setPublicBusyIds((prev) => {
+        const copy = new Set(prev);
+        copy.delete(item.id);
+        return copy;
+      });
+    }
+  };
+
   /**
    * Drop files onto a system card: share them into the network
    * restricted to that system (per-share access for every other
@@ -1397,7 +1463,10 @@ export function TransfersPage({
     return (
       <>
         {shareBar}
-        <div className="dp-fm-toolbar">{filterInput(t("transfers.searchShared"))}</div>
+        <div className="dp-fm-toolbar">
+          {filterInput(t("transfers.searchShared"))}
+          <span className="dp-fm-toolbar-hint">{bucketHint}</span>
+        </div>
         {allItems.length === 0 ? (
           mascotEmpty(
             "empty",
@@ -1430,6 +1499,7 @@ export function TransfersPage({
                         <strong>{item.name}</strong>
                         <span>
                           {itemMeta(item)}
+                          {isPublicItem(item) && " · Public bucket"}
                           {roster.length > 0 &&
                             ` · ${allowedCount}/${roster.length} systems can access`}
                         </span>
@@ -1439,6 +1509,7 @@ export function TransfersPage({
                         <strong>{item.name}</strong>
                         <span>
                           {itemMeta(item)}
+                          {isPublicItem(item) && " · Public bucket"}
                           {roster.length > 0 &&
                             ` · ${allowedCount}/${roster.length} systems can access`}
                         </span>
@@ -1468,6 +1539,31 @@ export function TransfersPage({
                   </div>
                   {expanded && (
                     <div className="dp-share-access" id={`dp-share-access-${item.id}`}>
+                      <div className="dp-share-access-row dp-share-public-row">
+                        <span className="dp-net-system-icon" aria-hidden="true">
+                          <QrIcon size={14} />
+                        </span>
+                        <span className="dp-net-item-text">
+                          <strong>Public bucket</strong>
+                          <span>
+                            {isPublicItem(item)
+                              ? "Shown in the public bucket QR as a read-only download."
+                              : "Show in the public bucket QR for phones on this Wi-Fi (read-only download)."}{" "}
+                            This is only for the bucket QR — it does not change
+                            access for connected systems below.
+                            {bucketSettingOff &&
+                              " The bucket QR is currently off in Settings; the marking is kept."}
+                          </span>
+                        </span>
+                        <ToggleSwitch
+                          label={`Public bucket: ${item.name}`}
+                          disabled={publicBusyIds.has(item.id)}
+                          checked={isPublicItem(item)}
+                          onChange={(next) =>
+                            void handlePublicToggle(item, next)
+                          }
+                        />
+                      </div>
                       <p className="dp-share-access-hint">{t("transfers.accessHint")}</p>
                       {roster.length === 0 ? (
                         <p className="dp-net-empty">{t("transfers.noConnectedForAccess")}</p>
@@ -1653,6 +1749,18 @@ export function TransfersPage({
           <ActionButton size="sm" onClick={() => onShareQr()}>
             <QrIcon size={13} />
             <span>Share by QR</span>
+          </ActionButton>
+          <ActionButton
+            size="sm"
+            disabled={bucketDisabled}
+            title={bucketHint}
+            aria-label={`Public bucket QR. ${bucketHint}`}
+            onClick={() => onShareQrBucket?.(publicCount)}
+          >
+            <QrIcon size={13} />
+            <span>
+              Public bucket QR{publicCount > 0 ? ` (${publicCount})` : ""}
+            </span>
           </ActionButton>
           <ActionButton
             size="sm"

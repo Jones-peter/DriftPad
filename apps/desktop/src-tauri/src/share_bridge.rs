@@ -33,6 +33,12 @@
 //!   total, on top of the receiver's path sanitization.
 //!
 //! Shares are in-memory only: restarting Driftpad unshares everything.
+//!
+//! Public bucket: an item can additionally be marked `public`
+//! (per-share toggle in Transfers). The flag lives only in this
+//! hub — it is never announced to peers and changes nothing about
+//! network sharing. It only decides which items a QR bucket share
+//! gathers (a snapshot at QR start; see `qr_share`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -101,6 +107,9 @@ pub(crate) struct LocalSharePayload {
     /// Per-system toggles for connected systems (plus any system in
     /// the explicit allowed set). Empty when nobody is connected.
     pub access: Vec<ShareAccessEntry>,
+    /// Marked public for the QR public bucket (local only, never
+    /// announced to peers).
+    pub public: bool,
 }
 
 /// One directory level inside a shared folder (browse result).
@@ -285,6 +294,9 @@ pub(crate) struct ShareHub {
     /// session/lib paths that have daemon state.
     trust: RwLock<Option<TrustStore>>,
     history: RwLock<VecDeque<DownloadHistoryEntry>>,
+    /// Item ids marked public for the QR bucket. Local-only:
+    /// never announced, no effect on peer access.
+    public_items: RwLock<BTreeSet<String>>,
 }
 
 impl ShareHub {
@@ -306,6 +318,7 @@ impl ShareHub {
             resumable: RwLock::new(Vec::new()),
             trust: RwLock::new(None),
             history: RwLock::new(VecDeque::new()),
+            public_items: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -514,10 +527,64 @@ impl ShareHub {
         self.remember_app(app);
         let removed = self.local.lock().await.remove(item_id);
         if removed {
+            if let Ok(mut public) = self.public_items.write() {
+                public.remove(item_id);
+            }
             self.announce_all().await;
             self.emit_changed();
         }
         removed
+    }
+
+    /// Marks/unmarks one of my shared items public for the QR
+    /// bucket. Local only: no announce, peer access unchanged.
+    /// Returns `false` when the item is not shared by this system.
+    pub(crate) async fn set_share_public(&self, item_id: &str, public: bool) -> bool {
+        if self.local.lock().await.get(item_id).is_none() {
+            return false;
+        }
+        if let Ok(mut public_items) = self.public_items.write() {
+            if public {
+                public_items.insert(item_id.to_owned());
+            } else {
+                public_items.remove(item_id);
+            }
+        } else {
+            return false;
+        }
+        self.emit_changed();
+        true
+    }
+
+    /// Local paths of the items currently marked public, sorted
+    /// by display name — the snapshot a QR bucket share gathers.
+    /// Items unshared since being marked are skipped (and the
+    /// stale mark dropped).
+    pub(crate) async fn public_item_paths(&self) -> Vec<PathBuf> {
+        let marked: Vec<String> = self
+            .public_items
+            .read()
+            .map(|public| public.iter().cloned().collect())
+            .unwrap_or_default();
+        let registry = self.local.lock().await;
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        let mut stale: Vec<String> = Vec::new();
+        for item_id in marked {
+            match registry.get(&item_id) {
+                Some((path, info)) => found.push((info.name, path)),
+                None => stale.push(item_id),
+            }
+        }
+        drop(registry);
+        if !stale.is_empty()
+            && let Ok(mut public) = self.public_items.write()
+        {
+            for item_id in stale {
+                public.remove(&item_id);
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.into_iter().map(|(_, path)| path).collect()
     }
 
     /// Snapshot for the Transfers UI: my shares + grouped remote shares.
@@ -601,6 +668,11 @@ impl ShareHub {
         // relayed fellow clients, plus anyone in an item's explicit
         // allowed set.
         let registry = self.local.lock().await;
+        let public_items: BTreeSet<String> = self
+            .public_items
+            .read()
+            .map(|public| public.clone())
+            .unwrap_or_default();
         let mine: Vec<LocalSharePayload> = mine_infos
             .into_iter()
             .map(|mut info| {
@@ -644,6 +716,7 @@ impl ShareHub {
                     .collect();
                 LocalSharePayload {
                     access_restricted: allowed_set.is_some(),
+                    public: public_items.contains(&info.id),
                     info,
                     access,
                 }
@@ -2110,4 +2183,63 @@ async fn reject_download(stream: &mut QuicBiStream, reason: &str) {
     )
     .await;
     let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod public_bucket_tests {
+    use super::ShareHub;
+
+    #[tokio::test]
+    async fn public_toggle_is_local_and_gathers_only_public_paths() {
+        let dir = std::env::temp_dir().join(format!("driftpad-public-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let public_path = dir.join("public.txt");
+        let private_path = dir.join("private.txt");
+        std::fs::write(&public_path, b"pub").unwrap();
+        std::fs::write(&private_path, b"priv").unwrap();
+
+        let hub = ShareHub::new();
+        // Register directly (share_paths needs a Tauri AppHandle).
+        let public_info = hub.local.lock().await.add_path(&public_path).await.unwrap();
+        let private_info = hub
+            .local
+            .lock()
+            .await
+            .add_path(&private_path)
+            .await
+            .unwrap();
+
+        // Nothing public yet; unknown items refuse.
+        assert!(hub.public_item_paths().await.is_empty());
+        assert!(!hub.set_share_public("nope", true).await);
+        let snapshot = hub.snapshot().await;
+        assert!(snapshot.mine.iter().all(|item| !item.public));
+
+        assert!(hub.set_share_public(&public_info.id, true).await);
+        let paths = hub.public_item_paths().await;
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("public.txt"));
+        let snapshot = hub.snapshot().await;
+        let by_id = |id: &str| {
+            snapshot
+                .mine
+                .iter()
+                .find(|item| item.info.id == id)
+                .unwrap()
+        };
+        assert!(by_id(&public_info.id).public);
+        assert!(!by_id(&private_info.id).public);
+        // The flag is never announced: the peer list carries no
+        // public marker (SharedItemInfo has no such field) and
+        // both items still announce normally.
+        let list = hub.local.lock().await.list("owner", "Owner");
+        assert_eq!(list.items.len(), 2);
+
+        // Unmarking removes it from the bucket snapshot.
+        assert!(hub.set_share_public(&public_info.id, false).await);
+        assert!(hub.public_item_paths().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

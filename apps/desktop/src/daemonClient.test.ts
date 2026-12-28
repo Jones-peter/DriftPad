@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_APP_SETTINGS,
   estimateSpeedBps,
   isSessionRequest,
   isShareAccessAllowed,
   joinRelPath,
   normalizeBrowseResult,
+  normalizeQrPendingRequest,
+  normalizeQrPermissions,
+  normalizeQrShareInfo,
   normalizeSharedPreview,
   polledJsonEqual,
   parseUpdateChannel,
@@ -207,5 +211,106 @@ describe("polledJsonEqual", () => {
     expect(polledJsonEqual([{ rtt_ms: 3 }], [{ rtt_ms: 4 }])).toBe(false);
     expect(polledJsonEqual(null, { id: 1 })).toBe(false);
     expect(polledJsonEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+  });
+});
+
+describe("QR bucket / mobile input contract", () => {
+  it("defaults bucket on, mobile input and approval defaults off", () => {
+    expect(DEFAULT_APP_SETTINGS.qr_public_bucket_enabled).toBe(true);
+    expect(DEFAULT_APP_SETTINGS.qr_mobile_input_enabled).toBe(false);
+    expect(DEFAULT_APP_SETTINGS.qr_default_public_files).toBe(false);
+    expect(DEFAULT_APP_SETTINGS.qr_default_input_device).toBe(false);
+  });
+
+  it("normalizes permissions from snake_case or camelCase, safe by default", () => {
+    expect(normalizeQrPermissions(undefined)).toEqual({
+      file_sharing: true,
+      public_files: false,
+      input_device: false,
+    });
+    expect(
+      normalizeQrPermissions({
+        fileSharing: false,
+        publicFiles: true,
+        inputDevice: true,
+      }),
+    ).toEqual({ file_sharing: false, public_files: true, input_device: true });
+  });
+
+  it("normalizes a bucket share with sessions (snake_case)", () => {
+    const info = normalizeQrShareInfo({
+      url: "http://192.168.1.10:24801/s/token",
+      expires_at_unix_s: 123,
+      file_count: 2,
+      total_bytes: 10,
+      pin: null,
+      requires_pin: false,
+      approval_required: true,
+      allow_upload: true,
+      received_files: [],
+      pending_count: 1,
+      bucket: true,
+      public_file_count: 2,
+      allow_input: true,
+      default_permissions: {
+        file_sharing: true,
+        public_files: true,
+        input_device: false,
+      },
+      sessions: [
+        {
+          id: "s1",
+          device: "Pixel 8",
+          browser: "Chrome",
+          ip: "192.168.1.57",
+          permissions: { file_sharing: true, public_files: true },
+          connected_at_unix_s: 100,
+        },
+        { device: "no id" },
+      ],
+    });
+    expect(info?.bucket).toBe(true);
+    expect(info?.public_file_count).toBe(2);
+    expect(info?.allow_input).toBe(true);
+    expect(info?.default_permissions.input_device).toBe(false);
+    expect(info?.sessions).toHaveLength(1);
+    expect(info?.sessions[0]?.permissions).toEqual({
+      file_sharing: true,
+      public_files: true,
+      input_device: false,
+    });
+  });
+
+  it("old backends without bucket fields read as a plain file share", () => {
+    const info = normalizeQrShareInfo({ url: "http://x/s/t" });
+    expect(info?.bucket).toBe(false);
+    expect(info?.public_file_count).toBe(0);
+    expect(info?.allow_input).toBe(false);
+    expect(info?.sessions).toEqual([]);
+    expect(info?.default_permissions).toEqual({
+      file_sharing: true,
+      public_files: false,
+      input_device: false,
+    });
+  });
+
+  it("normalizes a pending request with approval defaults (camelCase)", () => {
+    const req = normalizeQrPendingRequest({
+      id: 7,
+      device: "iPhone",
+      browser: "Safari",
+      ip: "192.168.1.42",
+      requestedAtUnixS: 99,
+      defaultPermissions: { publicFiles: true },
+      allowPublicFiles: true,
+      allowInput: false,
+    });
+    expect(req?.default_permissions).toEqual({
+      file_sharing: true,
+      public_files: true,
+      input_device: false,
+    });
+    expect(req?.allow_public_files).toBe(true);
+    expect(req?.allow_input).toBe(false);
   });
 });

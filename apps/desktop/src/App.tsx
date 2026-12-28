@@ -307,12 +307,34 @@ function MainApp() {
   // Command palette (Ctrl+K / Cmd+K); ?palette=1 auto-opens it in dev
   // so it can be screenshotted with the radar mock.
   const [paletteOpen, setPaletteOpen] = useState(() => devPreviewFlag("palette"));
-  const [qrShareOpen, setQrShareOpen] = useState(() => devPreviewFlag("qrMock") || devPreviewFlag("qrSetupMock"));
+  const [qrShareOpen, setQrShareOpen] = useState(
+    () =>
+      devPreviewFlag("qrMock") ||
+      devPreviewFlag("qrSetupMock") ||
+      devPreviewFlag("qrBucketMock") ||
+      devPreviewFlag("qrBucketLiveMock"),
+  );
   // Files chosen in Transfers' share-choice popup, prefilled into
   // the QR modal; empty when opened from the palette / header.
   const [qrSharePaths, setQrSharePaths] = useState<string[]>([]);
+  // Public bucket mode (Transfers' Public bucket QR button): one QR
+  // for all Public items, no file picker. Count is for setup copy.
+  const [qrShareBucket, setQrShareBucket] = useState(
+    () => devPreviewFlag("qrBucketMock") || devPreviewFlag("qrBucketLiveMock"),
+  );
+  const [qrBucketPublicCount, setQrBucketPublicCount] = useState<
+    number | undefined
+  >(undefined);
   const openQrShare = useCallback((paths?: string[]) => {
+    setQrShareBucket(false);
+    setQrBucketPublicCount(undefined);
     setQrSharePaths(paths ?? []);
+    setQrShareOpen(true);
+  }, []);
+  const openQrBucket = useCallback((publicCount?: number) => {
+    setQrShareBucket(true);
+    setQrBucketPublicCount(publicCount);
+    setQrSharePaths([]);
     setQrShareOpen(true);
   }, []);
   useEffect(() => {
@@ -906,6 +928,13 @@ function MainApp() {
       icon: <QrIcon size={15} />,
       run: () => openQrShare(),
     },
+    {
+      id: "share-qr-bucket",
+      title: "Public bucket QR",
+      keywords: "phone wifi public bucket link download",
+      icon: <QrIcon size={15} />,
+      run: () => openQrBucket(),
+    },
     ...discoveredPeers.map((peer): PaletteAction => {
       const alreadyConnected = connectedDigits.has(peer.connection_digits);
       return {
@@ -1057,6 +1086,8 @@ function MainApp() {
           onClose={() => setQrShareOpen(false)}
           onToast={pushToast}
           initialPaths={qrSharePaths}
+          bucket={qrShareBucket}
+          publicCount={qrBucketPublicCount}
           settings={{
             pinRequired:
               snapshot.config.settings.qr_share_pin_required ?? false,
@@ -1066,6 +1097,10 @@ function MainApp() {
               snapshot.config.settings.qr_share_expiry_minutes ?? 10,
             approvalRequired:
               snapshot.config.settings.qr_share_approval_required ?? true,
+            publicBucketEnabled:
+              snapshot.config.settings.qr_public_bucket_enabled ?? true,
+            mobileInputEnabled:
+              snapshot.config.settings.qr_mobile_input_enabled ?? false,
           }}
         />
       )}
@@ -1149,7 +1184,11 @@ function MainApp() {
             onSendPaths={(peerIdHex, paths) => sendPathsToPeer(peerIdHex, paths)}
             onTogglePauseAll={handleToggleTransfersPause}
             onShareQr={openQrShare}
+            onShareQrBucket={openQrBucket}
             qrShareEnabled={snapshot.config.settings.qr_share_enabled ?? true}
+            qrPublicBucketEnabled={
+              snapshot.config.settings.qr_public_bucket_enabled ?? true
+            }
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />

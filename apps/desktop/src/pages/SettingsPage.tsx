@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActionButton } from "../components/ui/ActionButton";
 import {
   GroupedIconBadge,
@@ -61,9 +61,9 @@ interface CategoryMeta {
 const SIDEBAR_CATEGORIES: CategoryMeta[] = [
   { id: "all", label: "All Settings", tone: "slate", icon: <SlidersIcon size={15} /> },
   { id: "general", label: t("settings.cat.general"), tone: "slate", icon: <SettingsIcon size={15} /> },
-  { id: "switching", label: t("settings.cat.switching"), tone: "blue", icon: <CursorSwitchIcon size={15} /> },
+  { id: "switching", label: t("settings.cat.switching"), tone: "teal", icon: <CursorSwitchIcon size={15} /> },
   { id: "clipboard", label: t("settings.cat.clipboard"), tone: "green", icon: <ClipboardIcon size={15} /> },
-  { id: "network", label: t("settings.cat.network"), tone: "blue", icon: <NetworkIcon size={15} /> },
+  { id: "network", label: t("settings.cat.network"), tone: "teal", icon: <NetworkIcon size={15} /> },
   { id: "security", label: t("settings.cat.security"), tone: "red", icon: <ShieldIcon size={15} /> },
   { id: "updates", label: t("settings.cat.updates"), tone: "teal", icon: <GlobeIcon size={15} /> },
   { id: "diagnostics", label: t("settings.cat.diagnostics"), tone: "amber", icon: <ActivityIcon size={15} /> },
@@ -79,7 +79,14 @@ const CATEGORY_ORDER: SettingCategory[] = [
   "diagnostics",
 ];
 
-const SETTINGS_CATALOG: SettingCatalogItem[] = [
+/**
+ * Catalog entry with an optional sub-section heading rendered
+ * above it inside its category (used to group the QR & mobile
+ * settings under Clipboard & files).
+ */
+type SettingsCatalogEntry = SettingCatalogItem & { subhead?: string };
+
+const SETTINGS_CATALOG: SettingsCatalogEntry[] = [
   {
     id: "start_on_login",
     category: "general",
@@ -119,6 +126,7 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
   {
     id: "clipboard_direction",
     category: "clipboard",
+    subhead: "Clipboard & files",
     title: "Clipboard sync direction",
     description: "Control whether text and image clipboard sync is bidirectional, one-way, or off.",
   },
@@ -179,32 +187,60 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
   {
     id: "qr_share_enabled",
     category: "clipboard",
+    subhead: "QR sharing",
     title: "QR sharing",
-    description: "Share files by QR link so a phone or any device on the same Wi-Fi can download without DriftPad.",
+    description: "Share files by QR link so a phone or any device on the same Wi-Fi can download without DriftPad. Turning this off also stops the public bucket QR and mobile input.",
   },
   {
     id: "qr_share_expiry_minutes",
     category: "clipboard",
     title: "QR link expiry (minutes)",
-    description: "How long a QR share link stays live before it stops working (1–60 minutes).",
+    description: "How long a QR share link stays live before it stops working (1–60 minutes). Approved sessions and mobile input end with it.",
   },
   {
     id: "qr_share_pin_required",
     category: "clipboard",
     title: "Require PIN for QR shares",
-    description: "Every QR share must be protected by a PIN the other device types in.",
+    description: "Every QR share, including the public bucket, must be protected by a PIN the other device types in.",
   },
   {
     id: "qr_share_approval_required",
     category: "clipboard",
     title: "Require approval for QR sessions",
-    description: "Approve each device here before it can open your QR share and download.",
+    description: "Approve each device here before it can open your QR share, and choose per device: file sharing, public files, or input device. Approvals and revokes are recorded in the audit log.",
   },
   {
     id: "qr_share_upload_enabled",
     category: "clipboard",
     title: "Allow QR uploads",
-    description: "Devices on a QR share can upload files back to this computer from the link page.",
+    description: "Devices you grant the file sharing permission can upload files back to this computer from the link page. Public files are always read-only and never allow uploads.",
+  },
+  {
+    id: "qr_public_bucket_enabled",
+    category: "clipboard",
+    subhead: "Public bucket",
+    title: "Public bucket QR",
+    description: "One QR link for your whole public bucket: every My-shares item you mark Public (in its Access panel) is listed for read-only downloads. Items stay marked if you turn this off; only new bucket QRs are stopped. This never changes access for connected systems.",
+  },
+  {
+    id: "qr_mobile_input_enabled",
+    category: "clipboard",
+    subhead: "Mobile input",
+    title: "Mobile input from QR page",
+    description: "Off by default. When on, a device you approve with the Input device permission can use touchpad, keyboard and presentation controls for this computer from the QR page. It only ever starts with your approval here, and ends automatically when the share expires, stops, or you revoke the session.",
+  },
+  {
+    id: "qr_default_public_files",
+    category: "clipboard",
+    subhead: "Approval defaults",
+    title: "Public files on by default",
+    description: "When a device asks for approval and public bucket items are available, the Public files toggle starts on. You can still turn it off for that device before approving.",
+  },
+  {
+    id: "qr_default_input_device",
+    category: "clipboard",
+    title: "Input device on by default",
+    description: "When a device asks for approval, the Input device toggle starts on. Off by default, and it only applies while mobile input is enabled above; you can still turn it off for that device before approving.",
   },
   {
     id: "lan_discovery_enabled",
@@ -258,9 +294,9 @@ const SETTINGS_CATALOG: SettingCatalogItem[] = [
 
 const CATEGORY_ICON_MAP: Record<SettingCategory, { tone: IconTone; icon: ReactNode }> = {
   general: { tone: "slate", icon: <SettingsIcon size={15} /> },
-  switching: { tone: "blue", icon: <CursorSwitchIcon size={15} /> },
+  switching: { tone: "teal", icon: <CursorSwitchIcon size={15} /> },
   clipboard: { tone: "green", icon: <ClipboardIcon size={15} /> },
-  network: { tone: "blue", icon: <NetworkIcon size={15} /> },
+  network: { tone: "teal", icon: <NetworkIcon size={15} /> },
   security: { tone: "red", icon: <ShieldIcon size={15} /> },
   updates: { tone: "teal", icon: <GlobeIcon size={15} /> },
   diagnostics: { tone: "amber", icon: <ActivityIcon size={15} /> },
@@ -279,7 +315,17 @@ export function SettingsPage({
   onCopy,
   onUpdateConfig,
 }: SettingsPageProps) {
-  const [selectedCategory, setSelectedCategory] = useState<SettingsSectionFilter>("all");
+  const [selectedCategory, setSelectedCategory] =
+    useState<SettingsSectionFilter>(() => {
+      // Dev preview deep-link (?settingsCategory=clipboard).
+      if (!import.meta.env.DEV) return "all";
+      const cat = new URLSearchParams(window.location.search).get(
+        "settingsCategory",
+      );
+      return CATEGORY_ORDER.includes(cat as SettingCategory)
+        ? (cat as SettingCategory)
+        : "all";
+    });
   const [settingsQuery, setSettingsQuery] = useState(() =>
     // Dev preview deep-link (?settingsQuery=QR) for screenshots.
     import.meta.env.DEV
@@ -338,7 +384,10 @@ export function SettingsPage({
   const isSearching = settingsQuery.trim().length > 0;
 
   const visibleItems = useMemo(() => {
-    const matched = filterSettingsCatalog(settingsQuery, SETTINGS_CATALOG);
+    const matched = filterSettingsCatalog(
+      settingsQuery,
+      SETTINGS_CATALOG,
+    ) as SettingsCatalogEntry[];
     if (isSearching || selectedCategory === "all") return matched;
     return matched.filter((item) => item.category === selectedCategory);
   }, [isSearching, selectedCategory, settingsQuery]);
@@ -610,6 +659,34 @@ export function SettingsPage({
             }
           />
         );
+      case "qr_public_bucket_enabled":
+      case "qr_mobile_input_enabled":
+      case "qr_default_public_files":
+      case "qr_default_input_device": {
+        // Defaults mirror DEFAULT_APP_SETTINGS (bucket on, mobile
+        // input and both approval defaults off); absent on old
+        // backends reads as the default, reset restores it.
+        const fallback = item.id === "qr_public_bucket_enabled";
+        const values: Record<string, boolean | undefined> = {
+          qr_public_bucket_enabled: s.qr_public_bucket_enabled,
+          qr_mobile_input_enabled: s.qr_mobile_input_enabled,
+          qr_default_public_files: s.qr_default_public_files,
+          qr_default_input_device: s.qr_default_input_device,
+        };
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={values[item.id] ?? fallback}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, [item.id]: next },
+              }))
+            }
+          />
+        );
+      }
       case "default_file_access":
         return (
           <ToggleSwitch
@@ -888,7 +965,7 @@ export function SettingsPage({
           <GroupedSection title={t("settings.networkSummary")}>
             <GroupedRow
               icon={
-                <GroupedIconBadge tone="blue">
+                <GroupedIconBadge tone="teal">
                   <NetworkIcon size={15} />
                 </GroupedIconBadge>
               }
@@ -959,7 +1036,7 @@ export function SettingsPage({
             />
             <GroupedRow
               icon={
-                <GroupedIconBadge tone="blue">
+                <GroupedIconBadge tone="teal">
                   <NetworkIcon size={15} />
                 </GroupedIconBadge>
               }
@@ -1011,26 +1088,32 @@ export function SettingsPage({
             const catMeta = CATEGORY_ICON_MAP[category];
             return (
               <GroupedSection key={category} title={t(`settings.cat.${category}`)}>
-                {items.map((item) => {
+                {items.map((item, index) => {
                   const locked = isSettingLocked(item.id, snapshot.locked_settings);
+                  const showSubhead =
+                    item.subhead && item.subhead !== items[index - 1]?.subhead;
                   return (
-                    <GroupedRow
-                      key={item.id}
-                      disabled={locked}
-                      icon={
-                        <GroupedIconBadge tone={catMeta.tone}>{catMeta.icon}</GroupedIconBadge>
-                      }
-                      title={
-                        <>
-                          <span>{item.title}</span>
-                          {locked && (
-                            <StatusBadge tone="locked">{t("settings.lockedBadge")}</StatusBadge>
-                          )}
-                        </>
-                      }
-                      description={item.description}
-                      trailing={renderControl(item, locked)}
-                    />
+                    <Fragment key={item.id}>
+                      {showSubhead && (
+                        <div className="dp-settings-subhead">{item.subhead}</div>
+                      )}
+                      <GroupedRow
+                        disabled={locked}
+                        icon={
+                          <GroupedIconBadge tone={catMeta.tone}>{catMeta.icon}</GroupedIconBadge>
+                        }
+                        title={
+                          <>
+                            <span>{item.title}</span>
+                            {locked && (
+                              <StatusBadge tone="locked">{t("settings.lockedBadge")}</StatusBadge>
+                            )}
+                          </>
+                        }
+                        description={item.description}
+                        trailing={renderControl(item, locked)}
+                      />
+                    </Fragment>
                   );
                 })}
               </GroupedSection>
@@ -1060,7 +1143,7 @@ export function SettingsPage({
             <GroupedRow
               icon={
                 updateResult.hasUpdate ? (
-                  <GroupedIconBadge tone="blue">
+                  <GroupedIconBadge tone="teal">
                     <ActivityIcon size={15} />
                   </GroupedIconBadge>
                 ) : (
@@ -1143,7 +1226,7 @@ export function SettingsPage({
             />
             <GroupedRow
               icon={
-                <GroupedIconBadge tone="blue">
+                <GroupedIconBadge tone="teal">
                   <GlobeIcon size={15} />
                 </GroupedIconBadge>
               }

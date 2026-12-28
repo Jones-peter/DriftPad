@@ -12,7 +12,7 @@ DriftPad works **only on your local network**. There is no cloud relay, no inbou
 | **24800** | UDP | Encrypted QUIC link (TLS 1.3): mouse, keyboard, clipboard, shared-file downloads | Yes |
 | **24801** | UDP | Broadcast discovery beacon (fallback when mDNS is blocked) | Recommended |
 | **5353** | UDP | Standard mDNS peer discovery | Optional |
-| *(random, temporary)* | TCP | QR file share page (downloads and optional uploads) — only while a QR share is live (10 minutes by default, up to 60), token-protected with optional PIN and per-device approval | Only for QR share |
+| *(random, temporary)* | TCP | QR file share page (downloads and optional uploads) — only while a QR share is live (10 minutes by default, up to 60), token-protected with optional PIN, per-device approval and per-session permissions (files / public bucket / optional mobile input) | Only for QR share |
 
 ## Windows Firewall
 
