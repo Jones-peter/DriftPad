@@ -27,6 +27,18 @@ fn default_file_access() -> bool {
     true
 }
 
+fn default_clipboard_files_max_mb() -> u32 {
+    100
+}
+
+fn default_screen_preview_source() -> String {
+    "wallpaper".to_owned()
+}
+
+fn default_screen_preview_interval_secs() -> u32 {
+    30
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +90,43 @@ pub struct AppSettings {
     /// this only sets where the checkbox starts.
     #[serde(default = "default_file_access")]
     pub default_file_access: bool,
+    /// Automatic clipboard file copy/paste (copy files on one system,
+    /// paste on another). Opt-in on BOTH systems (default `false`):
+    /// copied files are transferred eagerly so the receiving
+    /// clipboard can point at a local copy, which is why this is
+    /// separate from text/image clipboard sync and from the
+    /// approval popup's shared-file access. Clipboard and file
+    /// transfer directions above still apply on top of this.
+    #[serde(default)]
+    pub clipboard_files_enabled: bool,
+    /// Total size cap for one clipboard-files batch in MiB
+    /// (default `100`, clamped to `1..=10240` when applied; the
+    /// per-file `max_file_mb` cap and blocked extensions also apply).
+    #[serde(default = "default_clipboard_files_max_mb")]
+    pub clipboard_files_max_mb: u32,
+    /// Drag a file across a screen edge to the system beyond it.
+    /// Opt-in on BOTH systems (default `false`); the dragged files
+    /// land in `Downloads/Driftpad` on the receiving system and are
+    /// put on its clipboard ready to paste. Same size caps as
+    /// clipboard files.
+    #[serde(default)]
+    pub edge_drag_enabled: bool,
+    /// Share a low-rate preview thumbnail of this system with
+    /// connected systems (shown on their Home/Desk device cards,
+    /// with a short in-memory history). Opt-in (default `false`):
+    /// nothing is captured or sent until the user turns this on,
+    /// and only connected, approved systems receive it.
+    #[serde(default)]
+    pub screen_preview_enabled: bool,
+    /// What the preview thumbnail shows: `"wallpaper"` (default,
+    /// desktop background only) or `"screen"` (live screen content,
+    /// more sensitive). Unknown values are treated as wallpaper.
+    #[serde(default = "default_screen_preview_source")]
+    pub screen_preview_source: String,
+    /// Seconds between preview thumbnails (default `30`, clamped
+    /// to `15..=3600` when applied so previews stay low-rate).
+    #[serde(default = "default_screen_preview_interval_secs")]
+    pub screen_preview_interval_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -98,6 +147,12 @@ impl Default for AppSettings {
             update_channel: default_update_channel(),
             connection_request_notifications: default_connection_request_notifications(),
             default_file_access: default_file_access(),
+            clipboard_files_enabled: false,
+            clipboard_files_max_mb: default_clipboard_files_max_mb(),
+            edge_drag_enabled: false,
+            screen_preview_enabled: false,
+            screen_preview_source: default_screen_preview_source(),
+            screen_preview_interval_secs: default_screen_preview_interval_secs(),
         }
     }
 }
@@ -118,6 +173,18 @@ pub fn apply_managed_policy(policy: &ManagedPolicy, settings: &mut AppSettings) 
     }
     if let Some(exts) = &policy.blocked_extensions {
         settings.blocked_extensions.clone_from(exts);
+    }
+    if let Some(enabled) = policy.clipboard_files_enabled {
+        settings.clipboard_files_enabled = enabled;
+    }
+    if let Some(max_mb) = policy.clipboard_files_max_mb {
+        settings.clipboard_files_max_mb = max_mb;
+    }
+    if let Some(enabled) = policy.edge_drag_enabled {
+        settings.edge_drag_enabled = enabled;
+    }
+    if let Some(enabled) = policy.screen_preview_enabled {
+        settings.screen_preview_enabled = enabled;
     }
     if policy.disable_discovery == Some(true) {
         settings.lan_discovery_enabled = false;
@@ -400,6 +467,24 @@ pub fn check_config_file(dir: &Path) -> ConfigCheck {
             driftpad_platform::MAX_POINTER_GAIN_PERCENT
         ));
     }
+    if !matches!(s.screen_preview_source.as_str(), "wallpaper" | "screen") {
+        return ConfigCheck::Invalid(format!(
+            "settings.screen_preview_source has unknown value {:?}",
+            s.screen_preview_source
+        ));
+    }
+    if !(15..=3600).contains(&s.screen_preview_interval_secs) {
+        return ConfigCheck::Invalid(format!(
+            "settings.screen_preview_interval_secs {} is outside 15..=3600",
+            s.screen_preview_interval_secs
+        ));
+    }
+    if s.clipboard_files_max_mb == 0 || s.clipboard_files_max_mb > 10_240 {
+        return ConfigCheck::Invalid(format!(
+            "settings.clipboard_files_max_mb {} is outside 1..=10240",
+            s.clipboard_files_max_mb
+        ));
+    }
     if !(0..=48).contains(&s.corner_dead_zone_dip) {
         return ConfigCheck::Invalid(format!(
             "settings.corner_dead_zone_dip {} is outside 0..=48",
@@ -452,6 +537,13 @@ mod tests {
         assert!(s.lan_discovery_enabled && s.auto_reconnect);
         assert_eq!(s.update_channel, "stable");
         assert!(s.connection_request_notifications);
+        // Privacy-sensitive features are opt-in: off by default.
+        assert!(!s.clipboard_files_enabled);
+        assert_eq!(s.clipboard_files_max_mb, 100);
+        assert!(!s.edge_drag_enabled);
+        assert!(!s.screen_preview_enabled);
+        assert_eq!(s.screen_preview_source, "wallpaper");
+        assert_eq!(s.screen_preview_interval_secs, 30);
     }
 
     #[test]
@@ -521,6 +613,12 @@ mod tests {
         settings.remove("blocked_extensions");
         settings.remove("update_channel");
         settings.remove("connection_request_notifications");
+        settings.remove("clipboard_files_enabled");
+        settings.remove("clipboard_files_max_mb");
+        settings.remove("edge_drag_enabled");
+        settings.remove("screen_preview_enabled");
+        settings.remove("screen_preview_source");
+        settings.remove("screen_preview_interval_secs");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
@@ -528,6 +626,12 @@ mod tests {
         assert!(loaded.settings.blocked_extensions.is_empty());
         assert_eq!(loaded.settings.update_channel, "stable");
         assert!(loaded.settings.connection_request_notifications);
+        assert!(!loaded.settings.clipboard_files_enabled);
+        assert_eq!(loaded.settings.clipboard_files_max_mb, 100);
+        assert!(!loaded.settings.edge_drag_enabled);
+        assert!(!loaded.settings.screen_preview_enabled);
+        assert_eq!(loaded.settings.screen_preview_source, "wallpaper");
+        assert_eq!(loaded.settings.screen_preview_interval_secs, 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

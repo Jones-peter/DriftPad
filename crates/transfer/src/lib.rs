@@ -1,11 +1,16 @@
 //! Resumable file/folder transfer engine, BLAKE3 verification, path sanitization, and RTT pacing.
 
+pub mod clipboard_files;
 pub mod engine;
 pub mod pacer;
 pub mod protocol;
 pub mod sanitize;
 pub mod share;
 
+pub use clipboard_files::{
+    MAX_BATCH_FILES, MAX_BATCH_MANIFEST_BYTES, MAX_BATCH_ROOTS, ReceivedFileBatch, plan_file_batch,
+    receive_file_batch, send_file_batch, validate_file_batch_manifest,
+};
 pub use engine::{
     TransferPolicy, compute_file_blake3_streaming, plan_outgoing_path, receive_file_stream,
     receive_file_stream_checked, send_file_stream, send_file_stream_with_policy,
@@ -13,9 +18,10 @@ pub use engine::{
 pub use pacer::{RTT_INFLATION_THRESHOLD_US, TransferPacer};
 pub use protocol::{
     CHUNK_TAG_ABORT, CHUNK_TAG_DATA, CHUNK_TAG_EOF, ClipboardFileManifest,
-    DEFAULT_FILE_CHUNK_BYTES, MAX_FILE_CHUNK_BYTES, MAX_OFFER_HEADER_BYTES, TransferAccept,
-    TransferError, TransferOffer, TransferReceipt, read_json_frame, read_json_frame_capped,
-    write_chunk_marker, write_data_chunk, write_json_frame, write_json_frame_capped,
+    DEFAULT_FILE_CHUNK_BYTES, FileBatchKind, MAX_FILE_CHUNK_BYTES, MAX_OFFER_HEADER_BYTES,
+    TransferAccept, TransferError, TransferOffer, TransferReceipt, read_json_frame,
+    read_json_frame_capped, write_chunk_marker, write_data_chunk, write_json_frame,
+    write_json_frame_capped,
 };
 pub use sanitize::{
     MAX_RELATIVE_PATH_BYTES, MAX_RELATIVE_PATH_DEPTH, sanitize_file_name, sanitize_relative_path,

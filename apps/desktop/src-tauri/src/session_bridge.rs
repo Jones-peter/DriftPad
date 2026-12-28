@@ -9,7 +9,7 @@
 //! 5. Real-time file transfer progress events + RTT-paced `TransferPacer` Pause/Resume
 //! 6. Desktop-wide always-on-top frameless bottom-right `Identify` overlay window (visible even when minimized)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,24 +23,28 @@ use driftpad_core::{
 };
 use driftpad_daemon::{AppSettings, DaemonIpcState, DeskLayoutApplyOutcome, LogLevel, log_line};
 use driftpad_net::{
-    DeviceIdentity, DiscoveredLanPeer, LinkEndKind, PairingGate, PeerConnection, PeerDataEvent,
-    PeerHotEvent, QuicEndpoint, ReconnectDecision, TrustStore, reconnect_decision,
+    DeviceIdentity, DiscoveredLanPeer, LinkEndKind, PairingGate, PeerConnection, PeerDataChannel,
+    PeerDataEvent, PeerHotEvent, QuicBiStream, QuicEndpoint, ReconnectDecision, TrustStore,
+    reconnect_decision,
 };
 use driftpad_platform::{
-    ClipboardBackend, EnterDecision, EnterTracker, InputCaptureBackend, InputInjectionBackend,
-    MAX_MOTION_DRAIN_PER_RECV, MOTION_SMOOTHING_TICK_MS, MotionCoalescer, MotionSmoother,
-    NativeClipboardBackend, PointerGain, RawInputEvent, classify_enter, hash_clipboard_payload,
-    is_log_worthy_count, native_cursor_position, native_injection_failure_counts,
-    native_input_capture, native_input_injection, native_keyboard_diagnostics,
-    native_monitor_backend, newer_motion_datagram, register_input_wake,
+    ClipboardBackend, ClipboardChange, EnterDecision, EnterTracker, InputCaptureBackend,
+    InputInjectionBackend, MAX_MOTION_DRAIN_PER_RECV, MOTION_SMOOTHING_TICK_MS, MotionCoalescer,
+    MotionSmoother, NativeClipboardBackend, PointerGain, PreviewSource, RawInputEvent,
+    capture_preview_thumbnail, classify_enter, foreground_drag_files, hash_clipboard_files,
+    hash_clipboard_payload, is_log_worthy_count, native_cursor_position,
+    native_injection_failure_counts, native_input_capture, native_input_injection,
+    native_keyboard_diagnostics, native_monitor_backend, newer_motion_datagram,
+    register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, GoodbyeReason, MonitorId, MonitorSpec,
-    MotionDatagram, ProtocolVersion, ScreenEdge,
+    MotionDatagram, PreviewFrame, PreviewKind, ProtocolVersion, ScreenEdge,
 };
 use driftpad_transfer::{
-    TransferPacer, TransferPolicy, TransferPolicyDirection, plan_outgoing_path,
-    receive_file_stream, send_file_stream_with_policy,
+    FileBatchKind, ReceivedFileBatch, TransferPacer, TransferPolicy, TransferPolicyDirection,
+    plan_file_batch, plan_outgoing_path, receive_file_batch, receive_file_stream, send_file_batch,
+    send_file_stream_with_policy,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -163,6 +167,13 @@ enum PeerOutbound {
     /// Desk arrangement sync frame (variable length, cold path).
     DeskLayout(ControlFrame),
     Clipboard(ClipboardPayload),
+    /// Clipboard-files / edge-drag batch for this peer only.
+    ClipboardFiles {
+        paths: Vec<PathBuf>,
+        kind: FileBatchKind,
+    },
+    /// Preview thumbnail (own or relayed from a fellow client).
+    Preview(PreviewFrame),
     SendFiles(Vec<PathBuf>),
     /// Stop this peer's supervisor. `Some(reason)` = intentional
     /// end: send `ReleaseAll` + `Goodbye{reason}` and close with the
@@ -346,6 +357,54 @@ fn send_enter_screen(hub: &ServerHub, pending: &PendingEnter, baseline: MotionDa
         .is_some()
 }
 
+/// Forwards a held left button to the peer just entered, so a drag
+/// that started on the previous screen continues there (the button
+/// press itself happened before the crossing and was never sent).
+fn queue_held_button(hub: &ServerHub, peer_id: &str, monitor_id: MonitorId) {
+    if let Ok(guard) = hub.peers.read()
+        && let Some(peer) = guard.get(peer_id)
+    {
+        let _ = peer
+            .tx
+            .send(PeerOutbound::Control(FastControlMsg::MouseButtonEvent {
+                button: 0,
+                pressed: true,
+                monitor_id,
+                abs_x_px: 0,
+                abs_y_px: 0,
+            }));
+    }
+}
+
+/// Waits briefly for the drag-start Explorer selection snapshot,
+/// then queues the dragged files to the peer just crossed to. The
+/// COM query usually lands within tens of ms; the wait covers a
+/// fast flick across the edge without blocking the capture loop.
+fn spawn_drag_batch_waiter(
+    hub: ServerHub,
+    slot: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    peer_id: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..40 {
+            let files = slot.lock().ok().and_then(|mut guard| guard.take());
+            match files {
+                Some(files) if !files.is_empty() => {
+                    log_line(
+                        LogLevel::Info,
+                        "session",
+                        &format!("edge drag: {} file(s) to {peer_id}", files.len()),
+                    );
+                    hub.queue_clipboard_files(&peer_id, files, FileBatchKind::EdgeDrag);
+                    return;
+                }
+                Some(_) => return, // snapshot done, nothing selected
+                None => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    });
+}
+
 /// Session generation of a registered peer, if present.
 fn peer_session_gen(hub: &ServerHub, peer_id: &str) -> Option<u64> {
     hub.peers.read().ok().and_then(|guard| {
@@ -441,6 +500,504 @@ fn clipboard_allows_receive(direction: &str) -> bool {
     matches!(direction, "bidirectional" | "receive_only")
 }
 
+/// Total size cap for one clipboard-files / edge-drag batch.
+fn clipboard_files_cap_bytes(settings: &AppSettings) -> u64 {
+    u64::from(settings.clipboard_files_max_mb.clamp(1, 10_240)) * 1024 * 1024
+}
+
+fn file_transfer_allows_send(settings: &AppSettings) -> bool {
+    matches!(
+        settings.file_transfer_direction.as_str(),
+        "bidirectional" | "send_only"
+    )
+}
+
+fn file_transfer_allows_receive(settings: &AppSettings) -> bool {
+    matches!(
+        settings.file_transfer_direction.as_str(),
+        "bidirectional" | "receive_only"
+    )
+}
+
+/// Sender-side consent for a batch: the feature opt-in plus the
+/// direction settings. The receiver independently checks its own
+/// opt-in before accepting (see [`batch_receive_authorize`]), so
+/// both systems must have the feature on.
+fn batch_send_allowed(settings: &AppSettings, kind: FileBatchKind) -> bool {
+    if !file_transfer_allows_send(settings) {
+        return false;
+    }
+    match kind {
+        FileBatchKind::Clipboard => {
+            settings.clipboard_files_enabled && clipboard_allows_send(&settings.clipboard_direction)
+        }
+        FileBatchKind::EdgeDrag => settings.edge_drag_enabled,
+    }
+}
+
+/// Receiver-side authorization for an incoming batch manifest.
+/// This is the consent gate: feature opt-in on THIS system, plus
+/// direction settings. Returns the rejection reason shown to the
+/// sender (and logged) when not authorized.
+fn batch_receive_authorize(settings: &AppSettings, kind: FileBatchKind) -> Result<(), String> {
+    if !file_transfer_allows_receive(settings) {
+        return Err("incoming file transfers are off on this system".to_owned());
+    }
+    match kind {
+        FileBatchKind::Clipboard => {
+            if !settings.clipboard_files_enabled {
+                return Err(
+                    "clipboard files are off on this system (Settings > Clipboard files)"
+                        .to_owned(),
+                );
+            }
+            if !clipboard_allows_receive(&settings.clipboard_direction) {
+                return Err("clipboard receive is off on this system".to_owned());
+            }
+        }
+        FileBatchKind::EdgeDrag => {
+            if !settings.edge_drag_enabled {
+                return Err(
+                    "dragging files across the edge is off on this system (Settings > Edge drag)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preview send cadence, clamped so previews stay low-rate even if
+/// the config file was hand-edited.
+fn preview_interval(settings: &AppSettings) -> Duration {
+    Duration::from_secs(u64::from(
+        settings.screen_preview_interval_secs.clamp(15, 3600),
+    ))
+}
+
+/// Minimal base64 encoder for preview JPEGs in UI payloads (the
+/// desktop crate carries no base64 dependency for this one use).
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// One stored preview thumbnail for the UI (latest + history).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StoredPreview {
+    pub peer_id_hex: String,
+    pub display_name: String,
+    /// `"wallpaper"` or `"screen"`.
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at_unix_ms: u64,
+    pub received_at_unix_ms: u64,
+    /// `data:image/jpeg;base64,...` ready for an `<img>` tag.
+    pub data_url: String,
+}
+
+/// Latest preview + bounded history for one system.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PeerPreviews {
+    pub peer_id_hex: String,
+    pub display_name: String,
+    /// This system's own preview (vs a connected system's).
+    pub is_local: bool,
+    pub latest: StoredPreview,
+    /// Older thumbnails, newest first (excluding `latest`).
+    pub history: Vec<StoredPreview>,
+}
+
+/// Preview history kept per system (in memory only; previews are
+/// never written to disk).
+const PREVIEW_HISTORY_CAP: usize = 12;
+
+type PreviewStore = Arc<RwLock<BTreeMap<String, VecDeque<StoredPreview>>>>;
+
+/// Records a preview frame in the store. Identical consecutive
+/// thumbnails (unchanged wallpaper) only refresh the timestamps
+/// instead of filling the history with copies.
+fn record_preview(store: &PreviewStore, frame: &PreviewFrame) {
+    let data_url = format!("data:image/jpeg;base64,{}", base64_encode(&frame.jpeg));
+    if let Ok(mut guard) = store.write() {
+        let history = guard.entry(frame.origin_peer_id_hex.clone()).or_default();
+        if let Some(latest) = history.front_mut()
+            && latest.data_url == data_url
+            && latest.kind == frame.kind.as_str()
+        {
+            latest.captured_at_unix_ms = frame.captured_at_unix_ms;
+            latest.received_at_unix_ms = now_unix_ms();
+            latest.display_name.clone_from(&frame.origin_name);
+            return;
+        }
+        history.push_front(StoredPreview {
+            peer_id_hex: frame.origin_peer_id_hex.clone(),
+            display_name: frame.origin_name.clone(),
+            kind: frame.kind.as_str().to_owned(),
+            width: frame.width,
+            height: frame.height,
+            captured_at_unix_ms: frame.captured_at_unix_ms,
+            received_at_unix_ms: now_unix_ms(),
+            data_url,
+        });
+        history.truncate(PREVIEW_HISTORY_CAP);
+    }
+}
+
+/// Plans and sends one clipboard/drag batch to a peer, emitting
+/// transfer-progress events. Runs as its own task: planning hashes
+/// files and must never block input or the supervisor loop.
+#[allow(clippy::too_many_arguments)]
+fn spawn_send_file_batch(
+    dc: PeerDataChannel,
+    paths: Vec<PathBuf>,
+    kind: FileBatchKind,
+    state: DaemonIpcState,
+    pacer: Arc<TransferPacer>,
+    app: AppHandle,
+    target_label: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let settings = state.effective_settings();
+        if !batch_send_allowed(&settings, kind) {
+            return;
+        }
+        let policy = transfer_policy_from_settings(&settings);
+        let cap = clipboard_files_cap_bytes(&settings);
+        let plans = match plan_file_batch(&paths, cap, &policy).await {
+            Ok(plans) => plans,
+            Err(err) => {
+                log_line(
+                    LogLevel::Info,
+                    "session",
+                    &format!("clipboard/drag batch to {target_label} not sent: {err}"),
+                );
+                let _ = app.emit(
+                    "driftpad://transfer-progress",
+                    TransferProgressPayload {
+                        id: format!("batch-{target_label}"),
+                        file_name: match kind {
+                            FileBatchKind::Clipboard => "Clipboard files".to_owned(),
+                            FileBatchKind::EdgeDrag => "Dragged files".to_owned(),
+                        },
+                        target: target_label.clone(),
+                        bytes_done: 0,
+                        total_bytes: 0,
+                        status: "failed".to_owned(),
+                        bytes_per_sec: None,
+                        eta_secs: None,
+                    },
+                );
+                return;
+            }
+        };
+        let total: u64 = plans.iter().map(|(_, offer)| offer.total_bytes).sum();
+        let label = match kind {
+            FileBatchKind::Clipboard => "Clipboard files",
+            FileBatchKind::EdgeDrag => "Dragged files",
+        };
+        let _ = app.emit(
+            "driftpad://transfer-progress",
+            TransferProgressPayload {
+                id: format!("batch-{target_label}"),
+                file_name: format!("{label} ({})", plans.len()),
+                target: target_label.clone(),
+                bytes_done: 0,
+                total_bytes: total,
+                status: "transferring".to_owned(),
+                bytes_per_sec: None,
+                eta_secs: None,
+            },
+        );
+        let result = match dc.open_clipboard_files_stream().await {
+            Ok(mut stream) => {
+                let app_progress = app.clone();
+                let target_progress = target_label.clone();
+                let mut done_before: u64 = 0;
+                let mut current_rel = String::new();
+                send_file_batch(
+                    &mut stream,
+                    &plans,
+                    kind,
+                    &policy,
+                    &pacer,
+                    |rel, sent, _| {
+                        if rel != current_rel {
+                            if !current_rel.is_empty() {
+                                // Previous file finished; its size was the
+                                // last `sent` reported for it. Track via
+                                // plans lookup instead of trusting order.
+                                if let Some((_, offer)) =
+                                    plans.iter().find(|(_, o)| o.relative_path == current_rel)
+                                {
+                                    done_before = done_before.saturating_add(offer.total_bytes);
+                                }
+                            }
+                            current_rel = rel.to_owned();
+                        }
+                        let _ = app_progress.emit(
+                            "driftpad://transfer-progress",
+                            TransferProgressPayload {
+                                id: format!("batch-{target_progress}"),
+                                file_name: rel.to_owned(),
+                                target: target_progress.clone(),
+                                bytes_done: done_before.saturating_add(sent),
+                                total_bytes: total,
+                                status: "transferring".to_owned(),
+                                bytes_per_sec: None,
+                                eta_secs: None,
+                            },
+                        );
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+            Err(err) => Err(driftpad_transfer::TransferError::Rejected(err.to_string())),
+        };
+        match &result {
+            Ok(()) => log_line(
+                LogLevel::Info,
+                "session",
+                &format!(
+                    "{label} sent to {target_label}: {} files, {total} bytes",
+                    plans.len()
+                ),
+            ),
+            Err(err) => log_line(
+                LogLevel::Info,
+                "session",
+                &format!("{label} to {target_label} failed: {err}"),
+            ),
+        }
+        let _ = app.emit(
+            "driftpad://transfer-progress",
+            TransferProgressPayload {
+                id: format!("batch-{target_label}"),
+                file_name: format!("{label} ({})", plans.len()),
+                target: target_label,
+                bytes_done: if result.is_ok() { total } else { 0 },
+                total_bytes: total,
+                status: if result.is_ok() { "verified" } else { "failed" }.to_owned(),
+                bytes_per_sec: None,
+                eta_secs: None,
+            },
+        );
+    });
+}
+
+/// Receives one clipboard/drag batch: receiver consent + caps are
+/// checked on the manifest before any bytes land; on success the
+/// received files go on the OS clipboard ready to paste. Returns
+/// the received batch for controller relay (clipboard mesh).
+#[allow(clippy::too_many_arguments)]
+async fn handle_clipboard_files_stream(
+    mut stream: QuicBiStream,
+    state: DaemonIpcState,
+    app: AppHandle,
+    from_label: String,
+    clipboard_backend: Arc<Mutex<Option<NativeClipboardBackend>>>,
+    last_clipboard_hash: Arc<Mutex<Option<[u8; 32]>>>,
+) -> Option<ReceivedFileBatch> {
+    let settings = state.effective_settings();
+    let policy = transfer_policy_from_settings(&settings);
+    let cap = clipboard_files_cap_bytes(&settings);
+    let dest_root = dirs::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Driftpad");
+    let authorize_settings = settings.clone();
+    let app_progress = app.clone();
+    let from_progress = from_label.clone();
+    let result = receive_file_batch(
+        &mut stream,
+        &dest_root,
+        &policy,
+        cap,
+        |kind, _total, _count| batch_receive_authorize(&authorize_settings, kind),
+        |rel, done, total| {
+            let _ = app_progress.emit(
+                "driftpad://transfer-progress",
+                TransferProgressPayload {
+                    id: format!("batch-rx-{from_progress}"),
+                    file_name: rel.to_owned(),
+                    target: format!("From {from_progress}"),
+                    bytes_done: done,
+                    total_bytes: total,
+                    status: "transferring".to_owned(),
+                    bytes_per_sec: None,
+                    eta_secs: None,
+                },
+            );
+        },
+    )
+    .await;
+    match result {
+        Ok(received) => {
+            apply_remote_clipboard_files(
+                clipboard_backend,
+                last_clipboard_hash,
+                received.roots.clone(),
+            )
+            .await;
+            log_line(
+                LogLevel::Info,
+                "session",
+                &format!(
+                    "{:?} batch from {from_label}: {} files, {} bytes, on clipboard ready to paste",
+                    received.kind, received.file_count, received.total_bytes
+                ),
+            );
+            let names = received
+                .roots
+                .iter()
+                .filter_map(|root| root.file_name().and_then(|n| n.to_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = app.emit(
+                "driftpad://transfer-progress",
+                TransferProgressPayload {
+                    id: format!("batch-rx-{from_label}"),
+                    file_name: names,
+                    target: format!("From {from_label}"),
+                    bytes_done: received.total_bytes,
+                    total_bytes: received.total_bytes,
+                    status: "verified".to_owned(),
+                    bytes_per_sec: None,
+                    eta_secs: None,
+                },
+            );
+            Some(received)
+        }
+        Err(err) => {
+            log_line(
+                LogLevel::Info,
+                "session",
+                &format!("clipboard/drag batch from {from_label} refused/failed: {err}"),
+            );
+            None
+        }
+    }
+}
+
+/// Puts received batch roots on the OS clipboard (blocking pool)
+/// and records the echo hash so the watcher does not send the
+/// batch straight back.
+async fn apply_remote_clipboard_files(
+    backend: Arc<Mutex<Option<NativeClipboardBackend>>>,
+    last_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    roots: Vec<PathBuf>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let applied = backend.lock().is_ok_and(|mut guard| {
+            if guard.is_none() {
+                *guard = NativeClipboardBackend::new().ok();
+            }
+            guard
+                .as_mut()
+                .is_some_and(|clip| clip.apply_remote_files(&roots).is_ok())
+        });
+        if applied && let Ok(mut prev) = last_hash.lock() {
+            *prev = Some(hash_clipboard_files(&roots));
+        }
+    })
+    .await;
+}
+
+/// Low-rate preview capture loop on a dedicated OS thread. Captures
+/// only while preview sharing is opted in AND `should_capture`
+/// says a peer is connected; `send` delivers each frame (broadcast
+/// from the controller, direct from a client). Stops when `stop`
+/// is set (client session end); the controller's loop lives for
+/// the process and idles cheaply while disabled/disconnected.
+fn spawn_preview_sender(
+    state: DaemonIpcState,
+    stop: Arc<AtomicBool>,
+    identity: Arc<RwLock<Option<(String, String)>>>,
+    should_capture: impl Fn() -> bool + Send + 'static,
+    send: impl Fn(PreviewFrame) + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("driftpad-preview".to_owned())
+        .spawn(move || {
+            let mut last_capture: Option<Instant> = None;
+            while !stop.load(Ordering::Acquire) {
+                let settings = state.effective_settings();
+                if !settings.screen_preview_enabled || !should_capture() {
+                    // Reset so enabling/connecting captures promptly
+                    // instead of waiting out a stale interval.
+                    last_capture = None;
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                let interval = preview_interval(&settings);
+                if last_capture.is_some_and(|at| at.elapsed() < interval) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                last_capture = Some(Instant::now());
+                let Some((peer_id_hex, display_name)) =
+                    identity.read().ok().and_then(|guard| guard.clone())
+                else {
+                    continue;
+                };
+                let source = PreviewSource::from_config_str(&settings.screen_preview_source);
+                if let Some(thumb) = capture_preview_thumbnail(source) {
+                    send(PreviewFrame {
+                        origin_peer_id_hex: peer_id_hex,
+                        origin_name: {
+                            // Protocol caps the name at 64 bytes;
+                            // truncate on a char boundary.
+                            let mut name = display_name.clone();
+                            while name.len() > 64 {
+                                name.pop();
+                            }
+                            if name.is_empty() {
+                                name.push_str("DriftPad");
+                            }
+                            name
+                        },
+                        kind: match thumb.source {
+                            PreviewSource::Wallpaper => PreviewKind::Wallpaper,
+                            PreviewSource::Screen => PreviewKind::Screen,
+                        },
+                        width: thumb.width,
+                        height: thumb.height,
+                        captured_at_unix_ms: now_unix_ms(),
+                        jpeg: thumb.jpeg,
+                    });
+                }
+            }
+        });
+    if spawned.is_err() {
+        log_line(
+            LogLevel::Warn,
+            "session",
+            "preview sender thread failed to start; previews disabled",
+        );
+    }
+}
+
 /// One blocking local-clipboard poll with echo suppression: returns
 /// the payload only when the local contents changed since the last
 /// sent/applied item. The backend's sequence-number gate makes the
@@ -451,15 +1008,23 @@ fn clipboard_allows_receive(direction: &str) -> bool {
 fn poll_local_clipboard(
     backend: &Mutex<Option<NativeClipboardBackend>>,
     last_hash: &Mutex<Option<[u8; 32]>>,
-) -> Option<ClipboardPayload> {
-    let payload = {
+    include_files: bool,
+) -> Option<ClipboardChange> {
+    let change = {
         let mut guard = backend.lock().ok()?;
         if guard.is_none() {
             *guard = NativeClipboardBackend::new().ok();
         }
-        guard.as_mut()?.poll_change().ok().flatten()?
+        guard
+            .as_mut()?
+            .poll_change_ex(include_files)
+            .ok()
+            .flatten()?
     };
-    let digest = hash_clipboard_payload(&payload);
+    let digest = match &change {
+        ClipboardChange::Payload(payload) => hash_clipboard_payload(payload),
+        ClipboardChange::Files(paths) => hash_clipboard_files(paths),
+    };
     let changed = last_hash.lock().is_ok_and(|mut prev| {
         if *prev == Some(digest) {
             false
@@ -468,7 +1033,7 @@ fn poll_local_clipboard(
             true
         }
     });
-    changed.then_some(payload)
+    changed.then_some(change)
 }
 
 /// Applies a received clipboard payload on the blocking pool, never
@@ -594,6 +1159,16 @@ pub(crate) struct ServerHub {
     pacer: Arc<TransferPacer>,
     /// Network file sharing state (share into the network, download on demand).
     shares: Arc<ShareHub>,
+    /// Preview thumbnails per system (latest + history, memory only).
+    previews: PreviewStore,
+    /// This system's peer id + display name, for preview frames.
+    local_identity: Arc<RwLock<Option<(String, String)>>>,
+    preview_started: Arc<AtomicBool>,
+    /// Cross-edge drag relay: when the cursor crosses client A ->
+    /// client B with the button held, the batch A sends to the
+    /// controller is relayed on to B (set at crossing, consumed by
+    /// the batch handler; stale entries expire).
+    pending_drag_relay: Arc<Mutex<Option<(String, Instant)>>>,
     /// Pairing gate whose session slot mirrors this hub's connected
     /// peer, so inbound attempts are busy-rejected at the transport
     /// while an outbound session is active (and vice versa).
@@ -618,6 +1193,10 @@ impl ServerHub {
             force_local: Arc::new(Mutex::new(ForceLocalRequests::default())),
             pacer: Arc::new(TransferPacer::new()),
             shares: Arc::new(ShareHub::new()),
+            previews: Arc::new(RwLock::new(BTreeMap::new())),
+            local_identity: Arc::new(RwLock::new(None)),
+            preview_started: Arc::new(AtomicBool::new(false)),
+            pending_drag_relay: Arc::new(Mutex::new(None)),
             pairing_gate: Arc::new(RwLock::new(None)),
             inbound_generation: Arc::new(AtomicU64::new(0)),
         }
@@ -1059,6 +1638,11 @@ impl ServerHub {
         self.force_return_local_from(peer_id_hex);
         // Its shares (and any relayed through it) disappear immediately.
         self.shares.clear_peer(peer_id_hex);
+        // Its preview thumbnails go too: history is for connected
+        // systems, not a record of past sessions.
+        if let Ok(mut guard) = self.previews.write() {
+            guard.remove(peer_id_hex);
+        }
         self.gate_record_intentional_disconnect(peer_id_hex);
         if let Ok(mut guard) = self.peers.write()
             && let Some(removed) = guard.remove(peer_id_hex)
@@ -1142,6 +1726,116 @@ impl ServerHub {
         }
     }
 
+    /// Queues a clipboard/drag batch for one peer.
+    pub(crate) fn queue_clipboard_files(
+        &self,
+        peer_id_hex: &str,
+        paths: Vec<PathBuf>,
+        kind: FileBatchKind,
+    ) -> bool {
+        self.peers.read().is_ok_and(|guard| {
+            guard.get(peer_id_hex).is_some_and(|peer| {
+                peer.tx
+                    .send(PeerOutbound::ClipboardFiles { paths, kind })
+                    .is_ok()
+            })
+        })
+    }
+
+    /// Broadcasts a clipboard-files batch to every connected peer
+    /// except `exclude_peer_id` (clipboard mesh, like text/images).
+    fn broadcast_clipboard_files(
+        &self,
+        paths: &[PathBuf],
+        kind: FileBatchKind,
+        exclude_peer_id: Option<&str>,
+    ) {
+        if let Ok(guard) = self.peers.read() {
+            for (pid, peer) in guard.iter() {
+                if exclude_peer_id != Some(pid.as_str()) {
+                    let _ = peer.tx.send(PeerOutbound::ClipboardFiles {
+                        paths: paths.to_vec(),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Broadcasts a preview frame to every connected peer except
+    /// `exclude_peer_id` (relay keeps the frame's origin identity).
+    fn broadcast_preview(&self, frame: &PreviewFrame, exclude_peer_id: Option<&str>) {
+        if let Ok(guard) = self.peers.read() {
+            for (pid, peer) in guard.iter() {
+                if exclude_peer_id != Some(pid.as_str()) {
+                    let _ = peer.tx.send(PeerOutbound::Preview(frame.clone()));
+                }
+            }
+        }
+    }
+
+    /// Records a received/local preview frame for the UI.
+    pub(crate) fn record_preview_frame(&self, frame: &PreviewFrame) {
+        record_preview(&self.previews, frame);
+    }
+
+    /// Latest preview + history per system, for the UI device cards.
+    pub(crate) fn list_previews(&self) -> Vec<PeerPreviews> {
+        let Ok(guard) = self.previews.read() else {
+            return Vec::new();
+        };
+        let local_id = self
+            .local_identity
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(id, _)| id.clone()));
+        guard
+            .iter()
+            .filter_map(|(peer_id, history)| {
+                let latest = history.front()?.clone();
+                Some(PeerPreviews {
+                    peer_id_hex: peer_id.clone(),
+                    display_name: latest.display_name.clone(),
+                    is_local: local_id.as_deref() == Some(peer_id.as_str()),
+                    history: history.iter().skip(1).cloned().collect(),
+                    latest,
+                })
+            })
+            .collect()
+    }
+
+    /// Remembers this system's identity for preview frames.
+    pub(crate) fn set_local_identity(&self, peer_id_hex: &str, display_name: &str) {
+        if let Ok(mut guard) = self.local_identity.write() {
+            *guard = Some((peer_id_hex.to_owned(), display_name.to_owned()));
+        }
+    }
+
+    /// Ensures the low-rate preview capture/broadcast thread is
+    /// running (controller side; captures only while opted in and
+    /// at least one client is connected).
+    fn ensure_preview_sender(&self, state: DaemonIpcState) {
+        if self.preview_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = self.clone();
+        let hub_send = self.clone();
+        spawn_preview_sender(
+            state,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&self.local_identity),
+            move || {
+                hub.peers
+                    .read()
+                    .is_ok_and(|guard| guard.values().any(|p| p.connected.load(Ordering::Acquire)))
+            },
+            move |frame| {
+                hub_send.record_preview_frame(&frame);
+                hub_send.broadcast_preview(&frame, None);
+            },
+        );
+    }
+
     /// Ensures the persistent local clipboard watcher is running (reusing a single clipboard handle).
     ///
     /// The watcher is a dedicated OS thread, not a tokio task: the
@@ -1169,12 +1863,27 @@ impl ServerHub {
                     let has_connected_peer = hub.peers.read().is_ok_and(|guard| {
                         guard.values().any(|p| p.connected.load(Ordering::Acquire))
                     });
+                    let settings = state.effective_settings();
                     if has_connected_peer
-                        && clipboard_allows_send(&state.effective_settings().clipboard_direction)
-                        && let Some(payload) =
-                            poll_local_clipboard(&hub.clipboard_backend, &hub.last_clipboard_hash)
+                        && clipboard_allows_send(&settings.clipboard_direction)
+                        && let Some(change) = poll_local_clipboard(
+                            &hub.clipboard_backend,
+                            &hub.last_clipboard_hash,
+                            batch_send_allowed(&settings, FileBatchKind::Clipboard),
+                        )
                     {
-                        hub.broadcast_clipboard(&payload, None);
+                        match change {
+                            ClipboardChange::Payload(payload) => {
+                                hub.broadcast_clipboard(&payload, None);
+                            }
+                            ClipboardChange::Files(paths) => {
+                                hub.broadcast_clipboard_files(
+                                    &paths,
+                                    FileBatchKind::Clipboard,
+                                    None,
+                                );
+                            }
+                        }
                     }
                     // This thread lives for the process lifetime
                     // after the first attach; wake half as often
@@ -1275,6 +1984,13 @@ impl ServerHub {
             let mut was_remote = false;
             let counters = state.input_counters();
             let mut had_connected_peer = false;
+            // Cross-edge drag tracking: physical left-button state,
+            // distance dragged while local, and the Explorer
+            // selection snapshotted at button-down (COM query on a
+            // side thread; the slot fills a few ms later).
+            let mut left_button_down = false;
+            let mut drag_distance_px: i64 = 0;
+            let drag_files_slot: Arc<Mutex<Option<Vec<PathBuf>>>> = Arc::new(Mutex::new(None));
 
             loop {
                 // Keyboard warm-up on connect: probe the hooks the
@@ -1526,7 +2242,7 @@ impl ServerHub {
                                             peer_session_gen(&hub, &next_pid).unwrap_or(0);
                                         pointer_gain.reset_remainder();
                                         let pending = PendingEnter {
-                                            peer_id: next_pid,
+                                            peer_id: next_pid.clone(),
                                             monitor_id,
                                             entry_x,
                                             entry_y,
@@ -1538,6 +2254,19 @@ impl ServerHub {
                                         );
                                         let _ = send_enter_screen(&hub, &pending, baseline);
                                         pending_enter = Some(pending);
+                                        if left_button_down {
+                                            queue_held_button(&hub, &next_pid, monitor_id);
+                                            // Dragging client A -> B: arm
+                                            // the relay so the batch A
+                                            // sends us lands on B.
+                                            if state.effective_settings().edge_drag_enabled
+                                                && let Ok(mut relay) =
+                                                    hub.pending_drag_relay.lock()
+                                            {
+                                                *relay =
+                                                    Some((next_pid.clone(), Instant::now()));
+                                            }
+                                        }
                                     }
                                     Some(CrossingTarget::Local { monitor_id, entry_x, entry_y }) => {
                                         log_line(
@@ -1757,6 +2486,35 @@ impl ServerHub {
                             } => {
                                 // Same stamp rule as keys.
                                 let decision = gate.stamp_decision(suppressed, monotonic_ms());
+                                if button == 0 {
+                                    if pressed {
+                                        left_button_down = true;
+                                        drag_distance_px = 0;
+                                        if decision == StampDecision::Local
+                                            && state.effective_settings().edge_drag_enabled
+                                        {
+                                            // Snapshot the foreground
+                                            // Explorer selection now:
+                                            // by crossing time the drag
+                                            // is in flight and selection
+                                            // queries are unreliable.
+                                            if let Ok(mut slot) = drag_files_slot.lock() {
+                                                *slot = None;
+                                            }
+                                            let slot = Arc::clone(&drag_files_slot);
+                                            std::thread::spawn(move || {
+                                                std::thread::sleep(Duration::from_millis(30));
+                                                let files = foreground_drag_files();
+                                                if let Ok(mut guard) = slot.lock() {
+                                                    *guard = Some(files);
+                                                }
+                                            });
+                                        }
+                                    } else {
+                                        left_button_down = false;
+                                        drag_distance_px = 0;
+                                    }
+                                }
                                 if decision == StampDecision::ForwardUnsuppressed {
                                     unsuppressed_forwarded =
                                         unsuppressed_forwarded.saturating_add(1);
@@ -1847,6 +2605,11 @@ impl ServerHub {
                                 }
                             }
                             RawInputEvent::MouseMoveDelta { dx, dy, raw_counts } => {
+                                if left_button_down {
+                                    drag_distance_px = drag_distance_px
+                                        .saturating_add(i64::from(dx.abs()))
+                                        .saturating_add(i64::from(dy.abs()));
+                                }
                                 batch.dx = batch.dx.saturating_add(dx);
                                 batch.dy = batch.dy.saturating_add(dy);
                                 if raw_counts {
@@ -2021,7 +2784,7 @@ impl ServerHub {
                             pointer_gain.reset_remainder();
                             motion_seq = motion_seq.wrapping_add(1);
                             let pending = PendingEnter {
-                                peer_id,
+                                peer_id: peer_id.clone(),
                                 monitor_id,
                                 entry_x,
                                 entry_y,
@@ -2032,6 +2795,22 @@ impl ServerHub {
                                 cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
                             let _ = send_enter_screen(&hub, &pending, baseline);
                             pending_enter = Some(pending);
+                            if left_button_down {
+                                queue_held_button(&hub, &peer_id, monitor_id);
+                                // A real drag (moved, not a click at
+                                // the edge) with edge drag opted in:
+                                // send the snapshotted Explorer
+                                // selection to this peer.
+                                if drag_distance_px > 16
+                                    && state.effective_settings().edge_drag_enabled
+                                {
+                                    spawn_drag_batch_waiter(
+                                        hub.clone(),
+                                        Arc::clone(&drag_files_slot),
+                                        peer_id.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2116,6 +2895,11 @@ impl ServerHub {
         // keyboard is ready at first crossing, not after attach.
         self.ensure_capture_loop(state.clone());
         self.ensure_clipboard_watcher(state.clone());
+        self.set_local_identity(
+            &identity.fingerprint().to_hex()[..32],
+            identity.display_name(),
+        );
+        self.ensure_preview_sender(state.clone());
         self.shares.set_identity(
             &identity.fingerprint().to_hex()[..32],
             identity.display_name(),
@@ -2511,6 +3295,80 @@ impl ServerHub {
                                         pacer,
                                     ));
                                 }
+                                PeerDataEvent::ClipboardFilesStream(stream) => {
+                                    let hub_batch = hub_data.clone();
+                                    let pid_batch = pid_data.clone();
+                                    let state_batch = state_data.clone();
+                                    let app_batch = app_data.clone();
+                                    let from_lbl = from_lbl_base.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let received = handle_clipboard_files_stream(
+                                            stream,
+                                            state_batch.clone(),
+                                            app_batch,
+                                            from_lbl,
+                                            Arc::clone(&hub_batch.clipboard_backend),
+                                            Arc::clone(&hub_batch.last_clipboard_hash),
+                                        )
+                                        .await;
+                                        if let Some(received) = received {
+                                            match received.kind {
+                                                FileBatchKind::Clipboard => {
+                                                    // Clipboard mesh: relay to
+                                                    // fellow clients so a copy
+                                                    // on one system pastes on
+                                                    // every other system.
+                                                    if batch_send_allowed(
+                                                        &state_batch.effective_settings(),
+                                                        FileBatchKind::Clipboard,
+                                                    ) {
+                                                        hub_batch.broadcast_clipboard_files(
+                                                            &received.roots,
+                                                            FileBatchKind::Clipboard,
+                                                            Some(&pid_batch),
+                                                        );
+                                                    }
+                                                }
+                                                FileBatchKind::EdgeDrag => {
+                                                    // Dragged client A -> B:
+                                                    // relay to B if the
+                                                    // crossing armed it.
+                                                    let relay_target = hub_batch
+                                                        .pending_drag_relay
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|mut guard| {
+                                                            let pending = guard.take();
+                                                            pending.filter(|(target, at)| {
+                                                                target != &pid_batch
+                                                                    && at.elapsed()
+                                                                        < Duration::from_secs(15)
+                                                            })
+                                                        });
+                                                    if let Some((target, _)) = relay_target {
+                                                        hub_batch.queue_clipboard_files(
+                                                            &target,
+                                                            received.roots.clone(),
+                                                            FileBatchKind::EdgeDrag,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                PeerDataEvent::Preview(frame) => {
+                                    // Only record previews from the
+                                    // connected peer itself (relayed
+                                    // fellow-client frames arrive via
+                                    // the controller, whose id differs;
+                                    // here the sender IS a client, so
+                                    // its origin must be itself).
+                                    if frame.origin_peer_id_hex == pid_data {
+                                        hub_data.record_preview_frame(&frame);
+                                        hub_data.broadcast_preview(&frame, Some(&pid_data));
+                                    }
+                                }
                                 PeerDataEvent::FileStream(mut stream) => {
                                     let dst = dirs::download_dir()
                                         .unwrap_or_else(std::env::temp_dir)
@@ -2649,6 +3507,23 @@ impl ServerHub {
                                     let dc = data_chan.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let _ = dc.send_clipboard(&payload).await;
+                                    });
+                                }
+                                PeerOutbound::ClipboardFiles { paths, kind } => {
+                                    spawn_send_file_batch(
+                                        data_chan.clone(),
+                                        paths,
+                                        kind,
+                                        state_bg.clone(),
+                                        Arc::clone(&hub_bg.pacer),
+                                        app.clone(),
+                                        remote_label.clone(),
+                                    );
+                                }
+                                PeerOutbound::Preview(frame) => {
+                                    let dc = data_chan.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = dc.send_preview(&frame).await;
                                     });
                                 }
                                 PeerOutbound::SendFiles(paths) => {
@@ -3131,6 +4006,111 @@ fn local_monitors_or_fallback() -> Vec<MonitorSpec> {
     }]
 }
 
+/// Cross-edge drag state on a controlled system: the controller's
+/// mouse presses here, drags a file to an outer edge, and the
+/// batch goes back to the controller (which relays to the next
+/// client when the crossing continues there).
+struct ClientDragTracker {
+    button_down: bool,
+    distance_px: i64,
+    files_slot: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    sent_entry_seq: Option<u64>,
+    last_enter_ms: u64,
+    dc: PeerDataChannel,
+    state: DaemonIpcState,
+    pacer: Arc<TransferPacer>,
+    app: AppHandle,
+    target_label: String,
+}
+
+impl ClientDragTracker {
+    fn on_press(&mut self) {
+        self.button_down = true;
+        self.distance_px = 0;
+        self.sent_entry_seq = None;
+        // A press landing immediately after EnterScreen is the
+        // held-button continuation of a drag that started on the
+        // previous screen, not a new drag from this screen: the
+        // local Explorer selection is not what is being dragged.
+        if monotonic_ms().saturating_sub(self.last_enter_ms) < 500 {
+            return;
+        }
+        if !self.state.effective_settings().edge_drag_enabled {
+            return;
+        }
+        if let Ok(mut slot) = self.files_slot.lock() {
+            *slot = None;
+        }
+        let slot = Arc::clone(&self.files_slot);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let files = foreground_drag_files();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(files);
+            }
+        });
+    }
+
+    fn on_release(&mut self) {
+        self.button_down = false;
+        self.distance_px = 0;
+    }
+
+    fn on_motion(&mut self, dx: i32, dy: i32) {
+        if self.button_down {
+            self.distance_px = self
+                .distance_px
+                .saturating_add(i64::from(dx.abs()))
+                .saturating_add(i64::from(dy.abs()));
+        }
+    }
+
+    /// Edge hit while dragging: send the snapshotted selection to
+    /// the controller once per entry.
+    fn on_edge_hit(&mut self, entry_seq: u64) {
+        if !self.button_down
+            || self.distance_px <= 16
+            || self.sent_entry_seq == Some(entry_seq)
+            || !self.state.effective_settings().edge_drag_enabled
+        {
+            return;
+        }
+        self.sent_entry_seq = Some(entry_seq);
+        let slot = Arc::clone(&self.files_slot);
+        let dc = self.dc.clone();
+        let state = self.state.clone();
+        let pacer = Arc::clone(&self.pacer);
+        let app = self.app.clone();
+        let target_label = self.target_label.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..40 {
+                let files = slot.lock().ok().and_then(|mut guard| guard.take());
+                match files {
+                    Some(files) if !files.is_empty() => {
+                        log_line(
+                            LogLevel::Info,
+                            "session",
+                            &format!("edge drag: {} file(s) to {target_label}", files.len()),
+                        );
+                        spawn_send_file_batch(
+                            dc,
+                            files,
+                            FileBatchKind::EdgeDrag,
+                            state,
+                            pacer,
+                            app,
+                            target_label,
+                        );
+                        return;
+                    }
+                    Some(_) => return,
+                    None => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        });
+    }
+}
+
 /// Injects one (smoothed) cursor step and reports an outer edge hit if
 /// the step pushed the cursor against a screen edge. Shared by the
 /// motion-datagram path, the smoothing tick, and the pre-click flush so
@@ -3147,6 +4127,7 @@ async fn inject_cursor_step(
     active_entry_seq: u64,
     last_edge_hit: &mut Option<(ScreenEdge, u64, u64)>,
     inject_failures: &mut u64,
+    drag: &mut ClientDragTracker,
     dx: i32,
     dy: i32,
     report_edge: bool,
@@ -3154,6 +4135,7 @@ async fn inject_cursor_step(
     if dx == 0 && dy == 0 {
         return;
     }
+    drag.on_motion(dx, dy);
     let move_result = injector.move_cursor_delta(dx, dy);
     if let Err(err) = &move_result {
         *inject_failures = inject_failures.saturating_add(1);
@@ -3217,6 +4199,7 @@ async fn inject_cursor_step(
             });
             if due {
                 *last_edge_hit = Some((edge, active_entry_seq, now_ms));
+                drag.on_edge_hit(active_entry_seq);
                 let _ = conn
                     .send_fast_control(FastControlMsg::EdgeHit {
                         entry_seq: active_entry_seq,
@@ -3279,6 +4262,10 @@ pub(crate) async fn run_client_session(
         hub.unregister_inbound_client(&peer_id_hex, inbound_generation);
         return;
     }
+    hub.set_local_identity(
+        &identity.fingerprint().to_hex()[..32],
+        identity.display_name(),
+    );
     hub.shares().set_identity(
         &identity.fingerprint().to_hex()[..32],
         identity.display_name(),
@@ -3398,6 +4385,37 @@ pub(crate) async fn run_client_session(
                             pacer,
                         ));
                     }
+                    PeerDataEvent::ClipboardFilesStream(stream) => {
+                        let state_batch = state_rx.clone();
+                        let app_batch = app_rx_base.clone();
+                        let clip_batch = Arc::clone(&clip_rx);
+                        let hash_batch = Arc::clone(&hash_rx);
+                        let from_lbl = server_label.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = handle_clipboard_files_stream(
+                                stream,
+                                state_batch,
+                                app_batch,
+                                from_lbl,
+                                clip_batch,
+                                hash_batch,
+                            )
+                            .await;
+                        });
+                    }
+                    PeerDataEvent::Preview(frame) => {
+                        // From the controller: its own preview, or a
+                        // fellow client's relayed with origin intact.
+                        // Never record a frame claiming to be us.
+                        let own_id = hub_rx
+                            .local_identity
+                            .read()
+                            .ok()
+                            .and_then(|guard| guard.as_ref().map(|(id, _)| id.clone()));
+                        if own_id.as_deref() != Some(frame.origin_peer_id_hex.as_str()) {
+                            hub_rx.record_preview_frame(&frame);
+                        }
+                    }
                     PeerDataEvent::FileStream(mut stream) => {
                         let dst = dst_dir.clone();
                         let app_rx = app_rx_base.clone();
@@ -3471,18 +4489,41 @@ pub(crate) async fn run_client_session(
         let last_clip_hash = Arc::clone(&last_clip_hash);
         let data_chan = data_chan.clone();
         let state = state.clone();
+        let pacer = hub.pacer();
+        let app = app.clone();
+        let server_label = server_name.clone();
         let spawned = std::thread::Builder::new()
             .name("driftpad-clipboard".to_owned())
             .spawn(move || {
                 while !clip_stop.load(Ordering::Acquire) {
-                    if clipboard_allows_send(&state.effective_settings().clipboard_direction)
-                        && let Some(payload) = poll_local_clipboard(&clip_backend, &last_clip_hash)
+                    let settings = state.effective_settings();
+                    if clipboard_allows_send(&settings.clipboard_direction)
+                        && let Some(change) = poll_local_clipboard(
+                            &clip_backend,
+                            &last_clip_hash,
+                            batch_send_allowed(&settings, FileBatchKind::Clipboard),
+                        )
                         && !clip_stop.load(Ordering::Acquire)
                     {
-                        let dc = data_chan.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = dc.send_clipboard(&payload).await;
-                        });
+                        match change {
+                            ClipboardChange::Payload(payload) => {
+                                let dc = data_chan.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = dc.send_clipboard(&payload).await;
+                                });
+                            }
+                            ClipboardChange::Files(paths) => {
+                                spawn_send_file_batch(
+                                    data_chan.clone(),
+                                    paths,
+                                    FileBatchKind::Clipboard,
+                                    state.clone(),
+                                    pacer.clone(),
+                                    app.clone(),
+                                    server_label.clone(),
+                                );
+                            }
+                        }
                     }
                     std::thread::sleep(CLIPBOARD_POLL_INTERVAL);
                 }
@@ -3496,6 +4537,38 @@ pub(crate) async fn run_client_session(
         }
     }
 
+    // Low-rate preview sender for this controlled system: captures
+    // only while opted in; stopped with the clipboard watcher.
+    {
+        let dc = data_chan.clone();
+        let hub_preview = hub.clone();
+        spawn_preview_sender(
+            state.clone(),
+            Arc::clone(&clip_stop),
+            Arc::clone(&hub.local_identity),
+            || true,
+            move |frame| {
+                hub_preview.record_preview_frame(&frame);
+                let dc = dc.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = dc.send_preview(&frame).await;
+                });
+            },
+        );
+    }
+
+    let mut drag_tracker = ClientDragTracker {
+        button_down: false,
+        distance_px: 0,
+        files_slot: Arc::new(Mutex::new(None)),
+        sent_entry_seq: None,
+        last_enter_ms: 0,
+        dc: data_chan.clone(),
+        state: state.clone(),
+        pacer: hub.pacer(),
+        app: app.clone(),
+        target_label: server_name.clone(),
+    };
     let mut active_remote = false;
     let mut active_entry_seq: u64 = 0;
     let mut has_prev_motion = false;
@@ -3587,6 +4660,7 @@ pub(crate) async fn run_client_session(
                         active_entry_seq,
                         &mut last_edge_hit,
                         &mut inject_failures,
+                        &mut drag_tracker,
                         dx,
                         dy,
                         true,
@@ -3690,6 +4764,7 @@ pub(crate) async fn run_client_session(
                             active_entry_seq,
                             &mut last_edge_hit,
                             &mut inject_failures,
+                            &mut drag_tracker,
                             dx,
                             dy,
                             true,
@@ -3735,6 +4810,8 @@ pub(crate) async fn run_client_session(
                                         } else {
                                             primary.id
                                         };
+                                    drag_tracker.last_enter_ms = monotonic_ms();
+                                    drag_tracker.button_down = false;
                                     // Clean slate first: release anything
                                     // stuck from a previous entry (missed
                                     // key-up), then sync modifiers below.
@@ -3936,11 +5013,19 @@ pub(crate) async fn run_client_session(
                                 active_entry_seq,
                                 &mut last_edge_hit,
                                 &mut inject_failures,
+                                &mut drag_tracker,
                                 fdx,
                                 fdy,
                                 false,
                             )
                             .await;
+                            if button == 0 {
+                                if pressed {
+                                    drag_tracker.on_press();
+                                } else {
+                                    drag_tracker.on_release();
+                                }
+                            }
                             if let Err(err) = injector.inject_button(button, pressed) {
                                 inject_failures = inject_failures.saturating_add(1);
                                 if is_log_worthy_count(inject_failures) {

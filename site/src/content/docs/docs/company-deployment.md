@@ -19,6 +19,10 @@ Place a read-only `policy.json` file in the system policy path for your OS:
   "clipboard_max_mb": 16,
   "file_transfer_direction": "bidirectional",
   "max_file_mb": 250,
+  "clipboard_files_enabled": false,
+  "clipboard_files_max_mb": 100,
+  "edge_drag_enabled": false,
+  "screen_preview_enabled": false,
   "blocked_extensions": ["exe", "bat", "ps1", "msi"],
   "disable_discovery": true,
   "allowed_peer_ids": ["a1b2c3d4e5f60708090a0b0c0d0e0f10"],
@@ -38,6 +42,10 @@ On Windows, Registry values under `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Driftpad
 | `ClipboardMaxMb` | `REG_DWORD` | `16` |
 | `FileTransferDirection` | `REG_SZ` | `off`, `send_only`, `receive_only`, `bidirectional` |
 | `MaxFileMb` | `REG_DWORD` | `250` |
+| `ClipboardFilesEnabled` | `REG_DWORD` | `0` (opt-in clipboard file copy/paste) |
+| `ClipboardFilesMaxMb` | `REG_DWORD` | `100` (total cap per clipboard-files/edge-drag batch) |
+| `EdgeDragEnabled` | `REG_DWORD` | `0` (opt-in drag files across a screen edge) |
+| `ScreenPreviewEnabled` | `REG_DWORD` | `0` (opt-in preview thumbnail sharing) |
 | `BlockedExtensions` | `REG_SZ` | `exe,bat,ps1` |
 | `DisableDiscovery` | `REG_DWORD` | `1` |
 | `AllowedPeerIds` | `REG_SZ` | Comma-separated peer IDs or 64-char BLAKE3 fingerprints |

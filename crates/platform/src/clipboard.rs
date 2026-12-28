@@ -11,6 +11,7 @@
 //! injection loop.
 
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use driftpad_protocol::ClipboardPayload;
 
@@ -34,6 +35,41 @@ pub fn hash_clipboard_payload(payload: &ClipboardPayload) -> [u8; 32] {
             hasher.update(&width.to_le_bytes());
             hasher.update(&height.to_le_bytes());
             hasher.update(rgba8);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// A local clipboard change: text/image payload, or a copied
+/// file list (Explorer/Finder/file-manager copy). File lists carry
+/// local paths only — they never go on the wire as paths; the
+/// session layer plans and transfers the files themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardChange {
+    /// Text or RGBA8 image payload.
+    Payload(ClipboardPayload),
+    /// Copied local file/folder paths.
+    Files(Vec<PathBuf>),
+}
+
+/// Computes a BLAKE3 digest of a copied file list for echo
+/// suppression. Includes size + mtime so re-copying a file after
+/// editing it counts as a new copy, while the echo of applying a
+/// received batch (same paths, same metadata) is suppressed.
+#[must_use]
+pub fn hash_clipboard_files(paths: &[PathBuf]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"files:");
+    for path in paths {
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        if let Ok(meta) = std::fs::metadata(path) {
+            hasher.update(&meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(&since.as_nanos().to_le_bytes());
+            }
         }
     }
     *hasher.finalize().as_bytes()
@@ -136,6 +172,35 @@ pub trait ClipboardBackend {
     /// # Errors
     /// Returns [`PlatformError`] if the OS clipboard rejects the write.
     fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<(), PlatformError>;
+
+    /// Like [`ClipboardBackend::poll_change`], but when
+    /// `include_files` is set a copied file list takes precedence
+    /// over text/image (copying files in Explorer also offers a
+    /// text form; the files are what the user means). Backends
+    /// without file-list support fall back to payload polling.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the OS clipboard cannot be accessed.
+    fn poll_change_ex(
+        &mut self,
+        include_files: bool,
+    ) -> Result<Option<ClipboardChange>, PlatformError> {
+        let _ = include_files;
+        Ok(self.poll_change()?.map(ClipboardChange::Payload))
+    }
+
+    /// Puts received local files on the OS clipboard as a file
+    /// list, ready to paste in a file manager, and records the
+    /// echo-suppression hash so the watcher does not send them back.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the OS clipboard rejects the write.
+    fn apply_remote_files(&mut self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let _ = paths;
+        Err(PlatformError::UnsupportedBackend {
+            reason: "clipboard file lists unsupported on this backend",
+        })
+    }
 }
 
 /// Native Windows/macOS/Linux clipboard backend powered by `arboard`.
@@ -146,6 +211,11 @@ pub struct NativeClipboardBackend {
     /// sequence short-circuits [`ClipboardBackend::poll_change`]
     /// before any copy/hash work.
     last_sequence: Option<u64>,
+    /// Whether the last poll included file lists. Toggling the
+    /// clipboard-files opt-in must force one poll even when the OS
+    /// sequence is unchanged, or files copied before enabling
+    /// would never sync until copied again.
+    last_include_files: bool,
 }
 
 impl core::fmt::Debug for NativeClipboardBackend {
@@ -171,16 +241,31 @@ impl NativeClipboardBackend {
             clipboard,
             last_hash: None,
             last_sequence: None,
+            last_include_files: false,
         })
     }
 }
 
 impl ClipboardBackend for NativeClipboardBackend {
     fn poll_change(&mut self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        Ok(match self.poll_change_ex(false)? {
+            Some(ClipboardChange::Payload(payload)) => Some(payload),
+            _ => None,
+        })
+    }
+
+    fn poll_change_ex(
+        &mut self,
+        include_files: bool,
+    ) -> Result<Option<ClipboardChange>, PlatformError> {
         // Sequence gate: unchanged OS sequence => contents are
         // provably identical; skip the full copy + hash entirely.
+        // The one exception is the file-list opt-in flipping, which
+        // changes what counts as syncable content.
         let sequence = clipboard_sequence_number();
-        if !sequence_requires_poll(self.last_sequence, sequence) {
+        if include_files == self.last_include_files
+            && !sequence_requires_poll(self.last_sequence, sequence)
+        {
             return Ok(None);
         }
         // A transient `ClipboardOccupied` (another process holds the
@@ -188,18 +273,35 @@ impl ClipboardBackend for NativeClipboardBackend {
         // sequence: recording it here would gate off this exact
         // content forever, so the copy would never sync. Bail out
         // without recording and let the next poll retry. Only a
-        // definitive "no text/image here" records the sequence.
-        let candidate = match self.clipboard.get_text() {
-            Ok(text) => Some(ClipboardPayload::Text { utf8: text }),
-            Err(arboard::Error::ClipboardOccupied) => return Ok(None),
-            Err(_) => match self.clipboard.get_image() {
-                Ok(img) => Some(ClipboardPayload::RgbaImage {
-                    width: img.width as u32,
-                    height: img.height as u32,
-                    rgba8: img.bytes.into_owned(),
-                }),
+        // definitive "nothing syncable here" records the sequence.
+        // File lists first when opted in: copying files also offers
+        // a text form on some desktops, and the files are the intent.
+        let mut candidate: Option<ClipboardChange> = None;
+        if include_files {
+            match self.clipboard.get().file_list() {
+                Ok(paths) if !paths.is_empty() => {
+                    candidate = Some(ClipboardChange::Files(paths));
+                }
                 Err(arboard::Error::ClipboardOccupied) => return Ok(None),
-                Err(_) => None,
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let candidate = match candidate {
+            Some(change) => Some(change),
+            None => match self.clipboard.get_text() {
+                Ok(text) => Some(ClipboardChange::Payload(ClipboardPayload::Text {
+                    utf8: text,
+                })),
+                Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+                Err(_) => match self.clipboard.get_image() {
+                    Ok(img) => Some(ClipboardChange::Payload(ClipboardPayload::RgbaImage {
+                        width: img.width as u32,
+                        height: img.height as u32,
+                        rgba8: img.bytes.into_owned(),
+                    })),
+                    Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+                    Err(_) => None,
+                },
             },
         };
         // Record the pre-copy sequence even when the clipboard held
@@ -210,16 +312,24 @@ impl ClipboardBackend for NativeClipboardBackend {
         if sequence.is_some() {
             self.last_sequence = sequence;
         }
+        self.last_include_files = include_files;
 
-        let Some(payload) = candidate else {
+        let Some(change) = candidate else {
             return Ok(None);
         };
-        let hash = hash_clipboard_payload(&payload);
+        // One unified hash slot for payloads and file lists: copying
+        // text after files (or the reverse) always counts as a
+        // change, and applying a received batch suppresses exactly
+        // its own echo.
+        let hash = match &change {
+            ClipboardChange::Payload(payload) => hash_clipboard_payload(payload),
+            ClipboardChange::Files(paths) => hash_clipboard_files(paths),
+        };
         if self.last_hash == Some(hash) {
             return Ok(None);
         }
         self.last_hash = Some(hash);
-        Ok(Some(payload))
+        Ok(Some(change))
     }
 
     fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
@@ -255,17 +365,31 @@ impl ClipboardBackend for NativeClipboardBackend {
         self.last_sequence = None;
         Ok(())
     }
+
+    fn apply_remote_files(&mut self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        self.clipboard
+            .set()
+            .file_list(&refs)
+            .map_err(|_| PlatformError::HookFailure)?;
+        self.last_hash = Some(hash_clipboard_files(paths));
+        // Same post-write sequence rule as `apply_remote`.
+        self.last_sequence = None;
+        Ok(())
+    }
 }
 
 /// Deterministic in-memory clipboard backend for unit and integration tests.
 #[derive(Debug, Default)]
 pub struct FakeClipboardBackend {
     current: Option<ClipboardPayload>,
+    current_files: Option<Vec<PathBuf>>,
     last_hash: Option<[u8; 32]>,
     /// Simulated OS sequence number, bumped on every copy/apply so
     /// tests exercise the same gate as the native backend.
     sequence: u64,
     last_sequence: Option<u64>,
+    last_include_files: bool,
 }
 
 impl FakeClipboardBackend {
@@ -274,9 +398,11 @@ impl FakeClipboardBackend {
     pub const fn new() -> Self {
         Self {
             current: None,
+            current_files: None,
             last_hash: None,
             sequence: 0,
             last_sequence: None,
+            last_include_files: false,
         }
     }
 
@@ -284,6 +410,20 @@ impl FakeClipboardBackend {
     pub fn simulate_user_copy(&mut self, payload: ClipboardPayload) {
         self.sequence = self.sequence.wrapping_add(1);
         self.current = Some(payload);
+        self.current_files = None;
+    }
+
+    /// Simulates the user copying files in a file manager.
+    pub fn simulate_user_copy_files(&mut self, paths: Vec<PathBuf>) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.current_files = Some(paths);
+        self.current = None;
+    }
+
+    /// Returns the current clipboard file list for assertions.
+    #[must_use]
+    pub fn current_files(&self) -> Option<&[PathBuf]> {
+        self.current_files.as_deref()
     }
 
     /// Returns the current clipboard contents for assertions.
@@ -295,19 +435,42 @@ impl FakeClipboardBackend {
 
 impl ClipboardBackend for FakeClipboardBackend {
     fn poll_change(&mut self) -> Result<Option<ClipboardPayload>, PlatformError> {
-        if !sequence_requires_poll(self.last_sequence, Some(self.sequence)) {
+        Ok(match self.poll_change_ex(false)? {
+            Some(ClipboardChange::Payload(payload)) => Some(payload),
+            _ => None,
+        })
+    }
+
+    fn poll_change_ex(
+        &mut self,
+        include_files: bool,
+    ) -> Result<Option<ClipboardChange>, PlatformError> {
+        if include_files == self.last_include_files
+            && !sequence_requires_poll(self.last_sequence, Some(self.sequence))
+        {
             return Ok(None);
         }
         self.last_sequence = Some(self.sequence);
-        let Some(payload) = self.current.clone() else {
+        self.last_include_files = include_files;
+        let change = if include_files
+            && let Some(paths) = self.current_files.clone()
+            && !paths.is_empty()
+        {
+            ClipboardChange::Files(paths)
+        } else if let Some(payload) = self.current.clone() {
+            ClipboardChange::Payload(payload)
+        } else {
             return Ok(None);
         };
-        let hash = hash_clipboard_payload(&payload);
+        let hash = match &change {
+            ClipboardChange::Payload(payload) => hash_clipboard_payload(payload),
+            ClipboardChange::Files(paths) => hash_clipboard_files(paths),
+        };
         if self.last_hash == Some(hash) {
             return Ok(None);
         }
         self.last_hash = Some(hash);
-        Ok(Some(payload))
+        Ok(Some(change))
     }
 
     fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
@@ -318,6 +481,16 @@ impl ClipboardBackend for FakeClipboardBackend {
         self.last_sequence = None;
         self.last_hash = Some(hash_clipboard_payload(payload));
         self.current = Some(payload.clone());
+        self.current_files = None;
+        Ok(())
+    }
+
+    fn apply_remote_files(&mut self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.last_sequence = None;
+        self.last_hash = Some(hash_clipboard_files(paths));
+        self.current_files = Some(paths.to_vec());
+        self.current = None;
         Ok(())
     }
 }
@@ -326,7 +499,7 @@ impl ClipboardBackend for FakeClipboardBackend {
 mod tests {
     use driftpad_protocol::ClipboardPayload;
 
-    use super::{ClipboardBackend, FakeClipboardBackend, sequence_requires_poll};
+    use super::{ClipboardBackend, ClipboardChange, FakeClipboardBackend, sequence_requires_poll};
 
     #[test]
     fn sequence_gate_skips_poll_only_when_known_and_unchanged() {
@@ -393,6 +566,40 @@ mod tests {
                 utf8: "user copy".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn clipboard_files_poll_apply_and_echo_suppression() {
+        use std::path::PathBuf;
+        let mut peer_a = FakeClipboardBackend::new();
+        let mut peer_b = FakeClipboardBackend::new();
+        let files = vec![PathBuf::from("/tmp/report.pdf"), PathBuf::from("/tmp/docs")];
+        peer_a.simulate_user_copy_files(files.clone());
+        // Opt-in off: file lists are invisible to payload polling.
+        assert_eq!(peer_a.poll_change().unwrap(), None);
+        // Flipping the opt-in forces a poll despite the unchanged
+        // sequence, so the earlier copy still syncs.
+        assert_eq!(
+            peer_a.poll_change_ex(true).unwrap(),
+            Some(ClipboardChange::Files(files.clone()))
+        );
+        assert_eq!(peer_a.poll_change_ex(true).unwrap(), None);
+        // Receiver applies the local copies; its watcher must not
+        // bounce them back.
+        let received = vec![PathBuf::from(
+            "/home/u/Downloads/Driftpad/clipboard/x/report.pdf",
+        )];
+        peer_b.apply_remote_files(&received).unwrap();
+        assert_eq!(peer_b.poll_change_ex(true).unwrap(), None);
+        assert_eq!(peer_b.current_files(), Some(received.as_slice()));
+        // Copying text after files is a fresh change (unified hash).
+        peer_b.simulate_user_copy(ClipboardPayload::Text {
+            utf8: "after files".to_owned(),
+        });
+        assert!(matches!(
+            peer_b.poll_change_ex(true).unwrap(),
+            Some(ClipboardChange::Payload(_))
+        ));
     }
 
     #[test]

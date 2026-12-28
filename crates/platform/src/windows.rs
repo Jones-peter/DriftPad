@@ -1343,7 +1343,7 @@ impl InputCaptureBackend for WindowsCaptureBackend {
             can_capture_input: true,
             can_inject_input: true,
             can_sync_clipboard: true,
-            can_native_drag: false,
+            can_native_drag: true,
         }
     }
 

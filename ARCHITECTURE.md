@@ -50,6 +50,21 @@ local file sharing platform** — all on the LAN, no account/relay.
   arrangement edit applied from one client to the other clients
   (sender excluded, so no echo). Clipboard is mesh-broadcast; the
   network file shelf relays through the controller as before.
+- Opt-in extras (all off by default, `crates/transfer/src/clipboard_files.rs`,
+  `crates/platform/src/{preview,drag_source}.rs`,
+  `crates/protocol/src/preview.rs`): clipboard file copy/paste and
+  cross-edge file drag share one manifest-authorized batch stream
+  (`C1` preface — receiver checks its own opt-in/cap before bytes,
+  per-file offers must match the manifest, files land in
+  `Downloads/Driftpad/{clipboard,dragged}/` and go on the receiver's
+  clipboard; the controller relays clipboard batches to fellow
+  clients and edge-drag batches across client-to-client seams).
+  Drag source is Windows Explorer/desktop selection via Shell COM at
+  button-down; other platforms receive but cannot start an edge drag,
+  and the receiver never starts a native drag (release, then paste).
+  Preview thumbnails (`P1` preface) are opt-in wallpaper (default) or
+  screen JPEGs, at most 320x180/128 KiB, no faster than every 15 s,
+  origin-stamped, controller-relayed, history in memory only.
 
 ## Crates
 

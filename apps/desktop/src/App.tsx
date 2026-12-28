@@ -14,6 +14,7 @@ import {
   disconnectPeer,
   fetchDiscoveredLanPeers,
   fetchLivePeerMetrics,
+  fetchScreenPreviews,
   fetchPendingPairingRequest,
   estimateSpeedBps,
   fetchUiSnapshot,
@@ -31,6 +32,7 @@ import {
   type DaemonPersistentConfig,
   type DiscoveredLanPeer,
   type LivePeerMetric,
+  type PeerPreviews,
   type PendingPairingRequest,
   type TransferProgressEvent,
   type UiSnapshotData,
@@ -256,6 +258,7 @@ function MainApp() {
   );
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>(radarMock?.discovered ?? []);
   const [liveMetrics, setLiveMetrics] = useState<LivePeerMetric[]>(devMock?.metrics ?? []);
+  const [screenPreviews, setScreenPreviews] = useState<PeerPreviews[]>([]);
   const [transfersPaused, setTransfersPausedState] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     // Dev preview deep-link (?tab=transfers) for screenshots.
@@ -386,6 +389,29 @@ function MainApp() {
     return polledJsonEqual(stripVolatileHealth(prev), stripVolatileHealth(merged))
       ? prev
       : merged;
+  }, []);
+
+  // Preview thumbnails change at most every 15s by design; poll
+  // them on their own slow cadence instead of the 1.5s snapshot
+  // loop (history payloads are comparatively large).
+  useEffect(() => {
+    let active = true;
+    const load = () => {
+      if (document.hidden) return;
+      void fetchScreenPreviews().then((previews) => {
+        if (active) {
+          setScreenPreviews((prev) =>
+            polledJsonEqual(prev, previews) ? prev : previews,
+          );
+        }
+      });
+    };
+    load();
+    const id = window.setInterval(load, 10_000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
@@ -779,6 +805,7 @@ function MainApp() {
             snapshot={snapshot}
             discoveredPeers={discoveredPeers}
             liveMetrics={liveMetrics}
+            screenPreviews={screenPreviews}
             copiedKey={copiedKey}
             onCopy={copyText}
             onConnect={async (num, ip) => {
@@ -842,6 +869,7 @@ function MainApp() {
         {activeTab === "arrange" && (
           <DeskPage
             monitors={snapshot.config.desk_monitors}
+            screenPreviews={screenPreviews}
             connectedPeerIds={liveMetrics
               .filter((m) => m.connected)
               .map((m) => m.peer_id_hex)}

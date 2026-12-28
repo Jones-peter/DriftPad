@@ -28,6 +28,7 @@ import type { ToastKind } from "../components/ui/ToastStack";
 import type {
   DiscoveredLanPeer,
   LivePeerMetric,
+  PeerPreviews,
   UiSnapshotData,
 } from "../daemonClient";
 import { resolveEffectiveMode, type DiscoverMode } from "../discoverMode";
@@ -38,6 +39,8 @@ interface HomePageProps {
   snapshot: UiSnapshotData;
   discoveredPeers: DiscoveredLanPeer[];
   liveMetrics: LivePeerMetric[];
+  /** Opt-in preview thumbnails per connected system. */
+  screenPreviews?: PeerPreviews[];
   copiedKey: string | null;
   onCopy: (key: string, value: string) => void;
   onConnect: (connectionNumber: string, manualIp?: string) => Promise<string>;
@@ -72,6 +75,7 @@ export function HomePage({
   snapshot,
   discoveredPeers,
   liveMetrics,
+  screenPreviews = [],
   copiedKey,
   onCopy,
   onConnect,
@@ -105,6 +109,10 @@ export function HomePage({
         metrics: liveMetrics,
       }),
     [discoveredPeers, snapshot.peers, liveMetrics],
+  );
+  const previewByPeer = useMemo(
+    () => new Map(screenPreviews.map((preview) => [preview.peer_id_hex, preview])),
+    [screenPreviews],
   );
   const connectingPeerKeys = new Set(
     [...connectingKeys]
@@ -543,6 +551,14 @@ export function HomePage({
             <ul className="dp-device-list">
               {controlling.map((peer) => (
                 <li key={peer.peerIdHex} className="dp-device-row dp-device-row--connected">
+                  {previewByPeer.get(peer.peerIdHex) && (
+                    <img
+                      className="dp-device-preview"
+                      src={previewByPeer.get(peer.peerIdHex)?.latest.data_url}
+                      alt={`${peer.name} ${previewByPeer.get(peer.peerIdHex)?.latest.kind ?? "preview"} preview`}
+                      title={`${previewByPeer.get(peer.peerIdHex)?.latest.kind === "screen" ? "Live screen" : "Wallpaper"} preview`}
+                    />
+                  )}
                   <span className="dp-device-text">
                     <strong className="dp-device-name">{peer.name}</strong>
                     <span className="dp-device-status">
@@ -638,12 +654,20 @@ export function HomePage({
                   className={`dp-device-row${peer.status === "connected" ? " dp-device-row--connected" : ""}`}
                 >
                   <span className="dp-device-thumb" aria-hidden="true">
-                    <DeviceIllustration
-                      tone={avatarToneFor(peer.key)}
-                      size={38}
-                      variant={deviceVariantFor(peer.name, peer.key)}
-                      muted={!isOnlineRadarPeer(peer)}
-                    />
+                    {peer.peerIdHex && previewByPeer.get(peer.peerIdHex) ? (
+                      <img
+                        className="dp-device-preview"
+                        src={previewByPeer.get(peer.peerIdHex)?.latest.data_url}
+                        alt=""
+                      />
+                    ) : (
+                      <DeviceIllustration
+                        tone={avatarToneFor(peer.key)}
+                        size={38}
+                        variant={deviceVariantFor(peer.name, peer.key)}
+                        muted={!isOnlineRadarPeer(peer)}
+                      />
+                    )}
                   </span>
 
                   <span className="dp-device-text">
