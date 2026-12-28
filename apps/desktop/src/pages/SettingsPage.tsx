@@ -28,6 +28,7 @@ import {
   checkForGithubUpdate,
   DEFAULT_APP_SETTINGS,
   downloadAndInstallUpdate,
+  installSignedUpdate,
   exportAuditLogJson,
   exportRedactedDiagnostics,
   fetchAutostartEnabled,
@@ -843,6 +844,7 @@ export function SettingsPage({
                         setUpdateError(null);
                         setInstallMessage("Downloading and verifying SHA-256 checksum...");
                         try {
+                          if (await installSignedUpdate()) return;
                           const msg = await downloadAndInstallUpdate(
                             updateResult.installerUrl,
                             updateResult.sha256SumsUrl,

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   checkForGithubUpdate,
   downloadAndInstallUpdate,
+  installSignedUpdate,
   openExternalUrl,
   parseUpdateChannel,
   type UpdateCheckResult,
@@ -69,6 +70,7 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
             if (!result.installerUrl) return;
             setInstalling(true);
             try {
+              if (await installSignedUpdate()) return;
               setMessage(
                 await downloadAndInstallUpdate(
                   result.installerUrl,
