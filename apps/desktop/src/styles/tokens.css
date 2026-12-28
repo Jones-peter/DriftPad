@@ -3464,3 +3464,12 @@ button.dp-radar-tile:focus-visible {
 .dp-ios-nav-btn[aria-current="page"] { background:var(--dp-subtle); color:var(--dp-ink); border-color:transparent; box-shadow:none; }
 .dp-ios-nav-btn:focus-visible { outline:2px solid var(--dp-border); outline-offset:1px; }
 @media (max-width:900px){ .dp-ios-settings{padding:.9rem .85rem 1.4rem;} .dp-page--full{padding:.9rem .85rem 1.4rem;} }
+
+/* Settings: sticky header with reset action */
+.dp-settings-head{position:sticky;top:-1rem;z-index:20;display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;margin:-1rem -0.25rem 0.9rem;padding:1rem 0.25rem 0.7rem;background:color-mix(in srgb,var(--dp-bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--dp-hairline)}
+.dp-settings-head-text{min-width:0}
+.dp-settings-head .dp-page-heading{margin:0}
+.dp-settings-head .dp-settings-subtitle{margin:0.15rem 0 0}
+.dp-settings-head .dp-btn{flex-shrink:0;margin-top:0.15rem}
+@media (max-width:900px){.dp-settings-head{top:-0.9rem;margin-top:-0.9rem;padding-top:0.9rem}}
+.dp-arrange-shortcut-art{align-items:center;justify-content:center;overflow:hidden}.dp-arrange-shortcut-art svg{display:block}

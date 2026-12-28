@@ -40,6 +40,25 @@ export interface AppSettings {
   default_file_access?: boolean;
 }
 
+/** Factory defaults, mirrors AppSettings::default() in the daemon. */
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  corner_dead_zone_dip: 8,
+  natural_scroll: false,
+  pointer_gain_percent: 175,
+  clipboard_direction: "bidirectional",
+  clipboard_max_mb: 32,
+  file_transfer_direction: "bidirectional",
+  max_file_mb: 0,
+  blocked_extensions: [],
+  listen_port: 24800,
+  lan_discovery_enabled: true,
+  auto_reconnect: true,
+  panic_hotkey: "Ctrl+Alt+Shift+Esc",
+  update_channel: "stable",
+  connection_request_notifications: true,
+  default_file_access: true,
+};
+
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
 
 /**
@@ -262,23 +281,7 @@ export function createFallbackSnapshot(): UiSnapshotData {
         },
       ],
       desk_layout_stamp: { updated_at_unix_ms: 0, origin_peer_id_hex: "", seq: 0 },
-      settings: {
-        corner_dead_zone_dip: 8,
-        natural_scroll: false,
-        pointer_gain_percent: 175,
-        clipboard_direction: "bidirectional",
-        clipboard_max_mb: 32,
-        file_transfer_direction: "bidirectional",
-        max_file_mb: 0,
-        blocked_extensions: [],
-        listen_port: 24800,
-        lan_discovery_enabled: true,
-        auto_reconnect: true,
-        panic_hotkey: "Ctrl+Alt+Shift+Esc",
-        update_channel: "stable",
-        connection_request_notifications: true,
-        default_file_access: true,
-      },
+      settings: { ...DEFAULT_APP_SETTINGS, blocked_extensions: [] },
     },
     platform_report: {
       os: "windows",
