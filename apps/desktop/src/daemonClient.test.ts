@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_APP_SETTINGS,
   estimateSpeedBps,
   isSessionRequest,
   isShareAccessAllowed,
   joinRelPath,
   normalizeBrowseResult,
+  normalizeQrPendingRequest,
+  normalizeQrShareInfo,
   normalizeSharedPreview,
   polledJsonEqual,
   parseUpdateChannel,
@@ -207,5 +210,78 @@ describe("polledJsonEqual", () => {
     expect(polledJsonEqual([{ rtt_ms: 3 }], [{ rtt_ms: 4 }])).toBe(false);
     expect(polledJsonEqual(null, { id: 1 })).toBe(false);
     expect(polledJsonEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+  });
+});
+
+describe("QR file-share contract", () => {
+  it("defaults QR sharing on with approval and uploads, PIN optional", () => {
+    expect(DEFAULT_APP_SETTINGS.qr_share_enabled).toBe(true);
+    expect(DEFAULT_APP_SETTINGS.qr_share_expiry_minutes).toBe(10);
+    expect(DEFAULT_APP_SETTINGS.qr_share_pin_required).toBe(false);
+    expect(DEFAULT_APP_SETTINGS.qr_share_approval_required).toBe(true);
+    expect(DEFAULT_APP_SETTINGS.qr_share_upload_enabled).toBe(true);
+  });
+
+  it("normalizes a live share with sessions (snake_case)", () => {
+    const info = normalizeQrShareInfo({
+      url: "http://192.168.1.10:24801/s/token",
+      pin: "482913",
+      expires_at_unix_s: 123,
+      file_count: 2,
+      total_bytes: 10,
+      allow_upload: true,
+      require_approval: true,
+      received_files: ["photo.jpg"],
+      sessions: [
+        {
+          id: "s1",
+          device: "Pixel 8",
+          browser: "Chrome",
+          ip: "192.168.1.57",
+          approved_at_unix_s: 100,
+        },
+        { device: "no id" },
+      ],
+    });
+    expect(info?.pin).toBe("482913");
+    expect(info?.require_approval).toBe(true);
+    expect(info?.allow_upload).toBe(true);
+    expect(info?.received_files).toEqual(["photo.jpg"]);
+    expect(info?.sessions).toHaveLength(1);
+    expect(info?.sessions[0]?.approved_at_unix_s).toBe(100);
+  });
+
+  it("accepts camelCase and older approval/session spellings", () => {
+    const info = normalizeQrShareInfo({
+      url: "http://x/s/t",
+      approvalRequired: true,
+      allowUpload: true,
+      sessions: [{ id: 1, connectedAtUnixS: 42 }],
+    });
+    expect(info?.require_approval).toBe(true);
+    expect(info?.sessions[0]?.approved_at_unix_s).toBe(42);
+  });
+
+  it("a bare reply reads as a plain file share with safe defaults", () => {
+    const info = normalizeQrShareInfo({ url: "http://x/s/t" });
+    expect(info?.pin).toBeNull();
+    expect(info?.require_approval).toBe(false);
+    expect(info?.allow_upload).toBe(false);
+    expect(info?.received_files).toEqual([]);
+    expect(info?.sessions).toEqual([]);
+  });
+
+  it("normalizes a pending request (camelCase)", () => {
+    const req = normalizeQrPendingRequest({
+      id: 7,
+      device: "iPhone",
+      browser: "Safari",
+      ip: "192.168.1.42",
+      requestedAtUnixS: 99,
+      fileCount: 3,
+    });
+    expect(req?.device).toBe("iPhone");
+    expect(req?.requested_at_unix_s).toBe(99);
+    expect(req?.file_count).toBe(3);
   });
 });

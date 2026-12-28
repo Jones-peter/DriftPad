@@ -1,5 +1,6 @@
 //! Driftpad Tauri v2 desktop shell (talks to `driftpadd` over IPC; never on the input hot path).
 
+mod qr_share;
 mod session_bridge;
 mod share_bridge;
 
@@ -31,6 +32,8 @@ struct DesktopBridgeState {
     embedded_state: DaemonIpcState,
     discovered_peers: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
     hub: ServerHub,
+    /// Single active QR-code file share (see `qr_share`).
+    qr_share: qr_share::QrShareState,
 }
 
 impl DesktopBridgeState {
@@ -65,6 +68,7 @@ impl DesktopBridgeState {
             embedded_state,
             discovered_peers: Arc::new(RwLock::new(BTreeMap::new())),
             hub,
+            qr_share: qr_share::QrShareState::default(),
         }
     }
 
@@ -1048,6 +1052,346 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
     }
 }
 
+/// QR audit events → tamper-evident audit log + structured log.
+/// Device/IP/counts only — the event type cannot carry the token,
+/// PIN, or file names/contents.
+fn log_qr_audit_event(audit: &driftpad_daemon::AuditLogger, event: qr_share::QrAuditEvent) {
+    use qr_share::QrAuditEvent;
+    let (name, device, ip, detail) = match event {
+        QrAuditEvent::ShareStarted { file_count } => (
+            "started",
+            String::new(),
+            String::new(),
+            format!("files={file_count}"),
+        ),
+        QrAuditEvent::ApprovalGranted { device, ip } => {
+            ("approval_granted", device, ip, String::new())
+        }
+        QrAuditEvent::Denied { device, ip } => ("denied", device, ip, String::new()),
+        QrAuditEvent::Revoked { device, ip } => ("revoked", device, ip, String::new()),
+        QrAuditEvent::ShareStopped => ("stopped", String::new(), String::new(), String::new()),
+        QrAuditEvent::ShareExpired => ("expired", String::new(), String::new(), String::new()),
+    };
+    let _ = audit.append(AuditEventKind::QrShare {
+        event: name.to_owned(),
+        device: device.clone(),
+        ip: ip.clone(),
+        detail: detail.clone(),
+    });
+    driftpad_daemon::log_line(
+        driftpad_daemon::LogLevel::Info,
+        "desktop.qr_share.audit",
+        &format!("qr {name} device={device} ip={ip} {detail}"),
+    );
+}
+
+/// Resolves the per-share PIN choice: a chosen PIN is validated;
+/// when a PIN is required (Settings `qr_share_pin_required` or the
+/// per-share `require_pin`) but none was chosen, a 6-digit one is
+/// generated. Settings are a floor: `require_pin: false` cannot
+/// weaken a Settings-required PIN.
+fn resolve_qr_pin(
+    settings: &driftpad_daemon::AppSettings,
+    pin: Option<String>,
+    require_pin: Option<bool>,
+) -> Result<Option<String>, String> {
+    match pin {
+        Some(pin) => {
+            qr_share::validate_pin(&pin)?;
+            Ok(Some(pin))
+        }
+        None if settings.qr_share_pin_required || require_pin == Some(true) => {
+            Ok(Some(qr_share::generate_pin()?))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Per-share choices for `start_qr_share`. All optional: omitted
+/// fields fall back to Settings (`qr_share_expiry_minutes`,
+/// `qr_share_pin_required`, `qr_share_approval_required`,
+/// `qr_share_upload_enabled`). Settings floors/ceilings still
+/// apply: a Settings-required PIN/approval cannot be weakened
+/// per share, and uploads stay off when Settings disables them.
+/// Nested keys accept snake_case or camelCase.
+#[derive(Debug, Default, serde::Deserialize)]
+struct StartQrShareOptions {
+    /// Custom 4-8 digit PIN; omitted = generated when required,
+    /// otherwise no PIN gate.
+    #[serde(default)]
+    pin: Option<String>,
+    /// Require a PIN for this share (generated when `pin` omitted).
+    #[serde(default, alias = "requirePin")]
+    require_pin: Option<bool>,
+    /// Let approved devices upload files back.
+    #[serde(default, alias = "allowUpload")]
+    allow_upload: Option<bool>,
+    /// Link lifetime in minutes (clamped to 1..=60).
+    #[serde(default, alias = "expiryMinutes")]
+    expiry_minutes: Option<u32>,
+    /// Require approving each visiting device on this computer.
+    #[serde(default, alias = "requireApproval")]
+    require_approval: Option<bool>,
+}
+
+/// Builds share options from Settings plus the per-share choices.
+fn qr_share_options(
+    app: &AppHandle,
+    audit: driftpad_daemon::AuditLogger,
+    settings: &driftpad_daemon::AppSettings,
+    pin: Option<String>,
+    choices: &StartQrShareOptions,
+    source_name: Option<String>,
+) -> qr_share::QrShareOptions {
+    let app = app.clone();
+    let on_pending: std::sync::Arc<dyn Fn() + Send + Sync> =
+        std::sync::Arc::new(move || show_qr_approval_window(&app));
+    let expiry_minutes = choices
+        .expiry_minutes
+        .unwrap_or(settings.qr_share_expiry_minutes)
+        .clamp(1, 60);
+    qr_share::QrShareOptions {
+        ttl: std::time::Duration::from_secs(u64::from(expiry_minutes) * 60),
+        pin,
+        approval_required: settings.qr_share_approval_required
+            || choices.require_approval == Some(true),
+        allow_upload: choices.allow_upload.unwrap_or(true) && settings.qr_share_upload_enabled,
+        upload_dir: None,
+        on_pending: Some(on_pending),
+        on_event: Some(std::sync::Arc::new(move |event| {
+            log_qr_audit_event(&audit, event);
+        })),
+        source_name,
+        cache_dir: None,
+    }
+}
+
+/// Merges flat legacy `pin`/`allow_upload` arguments into
+/// `options` (options win when both are given).
+fn merge_qr_choices(
+    options: Option<StartQrShareOptions>,
+    pin: Option<String>,
+    allow_upload: Option<bool>,
+) -> StartQrShareOptions {
+    let mut choices = options.unwrap_or_default();
+    if choices.pin.is_none() {
+        choices.pin = pin;
+    }
+    if choices.allow_upload.is_none() {
+        choices.allow_upload = allow_upload;
+    }
+    choices
+}
+
+/// Starts a QR-code file share for the picked `paths` (files
+/// and/or folders): serves them over a token-gated LAN HTTP URL,
+/// replacing any active share. `options` carries the per-share
+/// choices (see [`StartQrShareOptions`]); the flat `pin` /
+/// `allow_upload` arguments are still accepted for older callers
+/// and are overridden by `options` when both are given. The
+/// frontend renders the QR code from the returned `url`.
+#[tauri::command]
+fn start_qr_share(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    paths: Vec<String>,
+    options: Option<StartQrShareOptions>,
+    pin: Option<String>,
+    allow_upload: Option<bool>,
+) -> Result<qr_share::QrShareInfo, String> {
+    let settings = bridge.embedded_state.effective_settings();
+    if !settings.qr_share_enabled {
+        return Err("QR sharing is turned off in Settings.".to_owned());
+    }
+    let choices = merge_qr_choices(options, pin, allow_upload);
+    let pin = resolve_qr_pin(&settings, choices.pin.clone(), choices.require_pin)?;
+    bridge.qr_share.start(
+        &paths,
+        qr_share_options(
+            &app,
+            bridge.embedded_state.audit_logger().clone(),
+            &settings,
+            pin,
+            &choices,
+            None,
+        ),
+    )
+}
+
+/// Starts a QR-code share for one item shared by another
+/// connected system (`owner_peer_id_hex` + `item_id`, the same
+/// identifiers `download_shared_item` uses; `rel_path` omitted =
+/// whole item, `""` = whole folder, `"a/b"` = that file/folder
+/// inside it). This computer generates the QR and approves the
+/// visiting phone (PIN/approval exactly as `start_qr_share`);
+/// only on the first approved download are the bytes fetched
+/// from the owner — direct, or relayed/proxied via the server
+/// hub — into a temp cache (folders as the owner-prepared
+/// `.zip`), then served to the phone. If the owner has gone
+/// offline by then, the phone gets a clean error page and can
+/// retry. Uploads on this share land on this computer, not the
+/// owner. Returns the same `QrShareInfo`, with `source_name` /
+/// `owner_name` set to the owner system.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_qr_share_remote(
+    app: AppHandle,
+    bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: Option<String>,
+    options: Option<StartQrShareOptions>,
+    pin: Option<String>,
+    allow_upload: Option<bool>,
+) -> Result<qr_share::QrShareInfo, String> {
+    let settings = bridge.embedded_state.effective_settings();
+    if !settings.qr_share_enabled {
+        return Err("QR sharing is turned off in Settings.".to_owned());
+    }
+    bridge
+        .hub
+        .shares()
+        .set_trust_store(bridge.embedded_state.trust_store().clone());
+    let item =
+        bridge
+            .hub
+            .shares()
+            .remote_qr_item(&owner_peer_id_hex, &item_id, rel_path.as_deref())?;
+    if item.size_bytes > qr_share::MAX_TOTAL_BYTES {
+        return Err(format!(
+            "That item is larger than the {} GiB QR share limit.",
+            qr_share::MAX_TOTAL_BYTES / (1024 * 1024 * 1024)
+        ));
+    }
+    let choices = merge_qr_choices(options, pin, allow_upload);
+    let pin = resolve_qr_pin(&settings, choices.pin.clone(), choices.require_pin)?;
+    let hub = bridge.hub.shares();
+    let state = bridge.embedded_state.clone();
+    let fetch_app = app.clone();
+    let fetch_rel_path = item.rel_path.clone();
+    let fetch: qr_share::QrRemoteFetch = std::sync::Arc::new(move |dest_dir: &std::path::Path| {
+        let hub = std::sync::Arc::clone(&hub);
+        let app = fetch_app.clone();
+        let state = state.clone();
+        let owner = owner_peer_id_hex.clone();
+        let item_id = item_id.clone();
+        let rel_path = fetch_rel_path.clone();
+        let dest_dir = dest_dir.to_owned();
+        // Blocking fetch on the QR connection thread (never a
+        // Tauri/async worker): owner zip + transfer can take a
+        // while; the phone waits on this one download request.
+        tauri::async_runtime::block_on(async move {
+            hub.fetch_remote_for_qr(
+                &owner,
+                &item_id,
+                rel_path.as_deref(),
+                &dest_dir,
+                qr_share::MAX_TOTAL_BYTES,
+                &app,
+                &state,
+            )
+            .await
+            .map(|(saved_name, _bytes, saved_path)| (saved_path, saved_name))
+        })
+    });
+    let total_bytes = item.size_bytes;
+    bridge.qr_share.start_files(
+        vec![qr_share::SharedFile::remote(
+            item.display_name,
+            item.size_bytes,
+            fetch,
+        )],
+        total_bytes,
+        qr_share_options(
+            &app,
+            bridge.embedded_state.audit_logger().clone(),
+            &settings,
+            pin,
+            &choices,
+            Some(item.owner_name),
+        ),
+    )
+}
+
+/// Stops the active QR-code file share. Returns whether one was live.
+#[tauri::command]
+fn stop_qr_share(bridge: State<'_, DesktopBridgeState>) -> bool {
+    bridge.qr_share.stop()
+}
+
+/// The live QR-code file share (with live received files and
+/// sessions), or `null` when none is running.
+#[tauri::command]
+fn qr_share_status(bridge: State<'_, DesktopBridgeState>) -> Option<qr_share::QrShareInfo> {
+    bridge.qr_share.status()
+}
+
+/// Devices waiting for approval on the live QR share.
+#[tauri::command]
+fn qr_share_pending(bridge: State<'_, DesktopBridgeState>) -> Vec<qr_share::QrPendingRequest> {
+    bridge.qr_share.pending_requests()
+}
+
+/// Approves or denies one pending QR-share device. Approval is
+/// all-or-nothing for the picked files (no permission toggles).
+/// Closing the approval window without answering never
+/// auto-approves: the request stays pending until answered or
+/// the share expires.
+#[tauri::command]
+fn respond_qr_share_request(bridge: State<'_, DesktopBridgeState>, id: u64, approve: bool) -> bool {
+    bridge.qr_share.respond(id, approve)
+}
+
+/// Revokes one live QR session by its opaque id from
+/// `QrShareInfo.sessions`: the device must ask and be approved
+/// again (not denied permanently).
+#[tauri::command]
+fn revoke_qr_session(bridge: State<'_, DesktopBridgeState>, id: String) -> bool {
+    bridge.qr_share.revoke_session(&id)
+}
+
+/// Shows the QR-share approval window: its own always-on-top
+/// Tauri window so a visiting device's request is visible even
+/// when the main window is minimised or hidden to the tray.
+/// Created on demand, reused while open; the window's frontend
+/// closes it once no requests are pending.
+fn show_qr_approval_window(app: &AppHandle) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("qr-approval") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_always_on_top(true);
+            let _ = window.set_focus();
+            return;
+        }
+        match WebviewWindowBuilder::new(
+            &app,
+            "qr-approval",
+            WebviewUrl::App("index.html?qrApproval=1".into()),
+        )
+        .title("DriftPad — QR share request")
+        .inner_size(440.0, 560.0)
+        .resizable(false)
+        .always_on_top(true)
+        .center()
+        .focused(true)
+        .build()
+        {
+            Ok(window) => {
+                let _ = window.set_focus();
+            }
+            Err(err) => {
+                driftpad_daemon::log_line(
+                    driftpad_daemon::LogLevel::Error,
+                    "desktop.qr_share",
+                    &format!("could not open QR approval window: {err}"),
+                );
+            }
+        }
+    });
+}
+
 /// Shows the standalone approval window: its own always-on-top
 /// Tauri window (AnyDesk-style), so a connection request is visible
 /// even when the main window is minimised or hidden to the tray.
@@ -1160,6 +1504,9 @@ pub fn run() -> Result<(), tauri::Error> {
             // Pre-install input hooks now so the keyboard is ready
             // the moment a session connects (no hook-install /
             // watchdog-repair delay after connect).
+            // Crossing-animation window opens from the capture loop
+            // via the hub; wire the app handle before capture starts.
+            warm_hub.set_app_handle(app.handle().clone());
             warm_hub.warm_capture(warm_state);
             // Pairing-consent event emission: the UI polls
             // `get_pending_pairing_request` as a fallback, but the modal
@@ -1464,6 +1811,13 @@ pub fn run() -> Result<(), tauri::Error> {
             export_audit_log_json,
             get_autostart_enabled,
             set_autostart_enabled,
+            start_qr_share,
+            start_qr_share_remote,
+            stop_qr_share,
+            qr_share_status,
+            qr_share_pending,
+            respond_qr_share_request,
+            revoke_qr_session,
         ])
         .run(tauri::generate_context!())
 }

@@ -957,6 +957,7 @@ dependencies = [
  "driftpad-platform",
  "driftpad-protocol",
  "driftpad-transfer",
+ "ring",
  "serde",
  "serde_json",
  "tauri",

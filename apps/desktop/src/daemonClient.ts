@@ -53,6 +53,23 @@ export interface AppSettings {
   screen_preview_source?: "wallpaper" | "screen";
   /** Seconds between preview thumbnails (default 30, min 15). */
   screen_preview_interval_secs?: number;
+  /**
+   * Mascot crossing animation when the cursor drifts to another
+   * system. Persisted natively in the daemon config
+   * (`settings.crossing_animation_enabled`); absent on old
+   * backends = true.
+   */
+  crossing_animation_enabled?: boolean;
+  /** Share files by QR link to any device on the Wi-Fi (default on). */
+  qr_share_enabled?: boolean;
+  /** Minutes a QR share link stays live (default 10, 1–60). */
+  qr_share_expiry_minutes?: number;
+  /** Every QR share must be protected by a PIN (default off). */
+  qr_share_pin_required?: boolean;
+  /** Approve each device before it can use a QR share (default on). */
+  qr_share_approval_required?: boolean;
+  /** Devices on a QR share may upload files back (default on). */
+  qr_share_upload_enabled?: boolean;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -78,6 +95,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   screen_preview_enabled: false,
   screen_preview_source: "wallpaper",
   screen_preview_interval_secs: 30,
+  crossing_animation_enabled: true,
+  qr_share_enabled: true,
+  qr_share_expiry_minutes: 10,
+  qr_share_pin_required: false,
+  qr_share_approval_required: true,
+  qr_share_upload_enabled: true,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -960,6 +983,14 @@ export interface SharedItemInfo {
    * NOT allowed, even though no entry names them.
    */
   access_restricted?: boolean;
+  /**
+   * Own shares only: local path of the shared item, when the
+   * backend reports it. Used to preselect this single item in the
+   * QR share modal; absent = the QR button opens the modal with
+   * the item name and the file must be picked there. Never sent
+   * to other systems.
+   */
+  path?: string;
 }
 
 /**
@@ -1291,5 +1322,323 @@ export async function requestConnectionAttention(): Promise<void> {
     await getCurrentWindow().requestUserAttention(UserAttentionType.Critical);
   } catch {
     // Attention request is advisory; the approval modal still shows.
+  }
+}
+
+/** Human message from a Tauri invoke rejection (often a plain string). */
+function invokeErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
+}
+
+/** One approved device session on the live QR share. */
+export interface QrSessionInfo {
+  id: string | number;
+  device: string;
+  browser: string;
+  ip: string;
+  approved_at_unix_s: number;
+}
+
+/**
+ * A live QR file share: anyone on the same Wi-Fi can open `url`
+ * to download the shared item/files (and upload back when
+ * `allow_upload`). File transfer only.
+ */
+export interface QrShareInfo {
+  url: string;
+  /** PIN the other device must type, or null when the share has none. */
+  pin: string | null;
+  expires_at_unix_s: number;
+  file_count: number;
+  total_bytes: number;
+  /** Devices on this share may upload files back to this computer. */
+  allow_upload: boolean;
+  /** Each new device waits for approval here before it can download. */
+  require_approval: boolean;
+  /** Names of files received from devices on this share so far. */
+  received_files: string[];
+  /** Shared item/file names, when the backend reports them. */
+  file_names?: string[];
+  /**
+   * Owner system name when this share relays another connected
+   * system's item through this computer; absent = this computer.
+   */
+  source_name?: string;
+  /** Approved device sessions; revoke ends one immediately. */
+  sessions: QrSessionInfo[];
+}
+
+/** A device waiting for approval to use the live QR share. */
+export interface QrPendingRequest {
+  id: string | number;
+  device: string;
+  browser: string;
+  ip: string;
+  requested_at_unix_s: number;
+  /** Shared item/file count, when the backend reports it. */
+  file_count?: number;
+}
+
+/** Normalizes one approved-session entry; null when it has no id. */
+export function normalizeQrSession(raw: unknown): QrSessionInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const id = obj.id;
+  if (typeof id !== "string" && typeof id !== "number") return null;
+  if (typeof id === "string" && !id) return null;
+  const str = (value: unknown): string =>
+    typeof value === "string" ? value : "";
+  const approved =
+    obj.approved_at_unix_s ??
+    obj.approvedAtUnixS ??
+    obj.connected_at_unix_s ??
+    obj.connectedAtUnixS;
+  return {
+    id,
+    device: str(obj.device),
+    browser: str(obj.browser),
+    ip: str(obj.ip),
+    approved_at_unix_s:
+      typeof approved === "number" && Number.isFinite(approved) ? approved : 0,
+  };
+}
+
+/**
+ * Normalizes a raw QR-share reply, accepting snake_case or camelCase
+ * field spellings like the other share replies. Returns null when
+ * there is no usable URL (no share running / malformed reply).
+ * Fields absent on older backends default to the safe reading: no
+ * PIN, no approval gate, no uploads, nothing received.
+ */
+export function normalizeQrShareInfo(raw: unknown): QrShareInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const url = obj.url;
+  if (typeof url !== "string" || !url) return null;
+  const num = (value: unknown): number =>
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
+  const bool = (value: unknown, fallback: boolean): boolean =>
+    typeof value === "boolean" ? value : fallback;
+  const pinRaw = obj.pin;
+  const pin =
+    typeof pinRaw === "string" && pinRaw.trim()
+      ? pinRaw.trim()
+      : typeof pinRaw === "number" && Number.isFinite(pinRaw)
+        ? String(pinRaw)
+        : null;
+  const receivedRaw = obj.received_files ?? obj.receivedFiles;
+  const namesRaw = obj.file_names ?? obj.fileNames ?? obj.files ?? obj.names;
+  const sourceRaw =
+    obj.source_name ?? obj.sourceName ?? obj.owner_name ?? obj.ownerName;
+  const fileNames = Array.isArray(namesRaw)
+    ? namesRaw.filter((name): name is string => typeof name === "string")
+    : undefined;
+  return {
+    url,
+    pin,
+    expires_at_unix_s: num(obj.expires_at_unix_s ?? obj.expiresAtUnixS),
+    file_count: num(obj.file_count ?? obj.fileCount),
+    total_bytes: num(obj.total_bytes ?? obj.totalBytes),
+    allow_upload: bool(obj.allow_upload ?? obj.allowUpload, false),
+    require_approval: bool(
+      obj.require_approval ??
+        obj.requireApproval ??
+        obj.approval_required ??
+        obj.approvalRequired,
+      false,
+    ),
+    received_files: Array.isArray(receivedRaw)
+      ? receivedRaw.filter((name): name is string => typeof name === "string")
+      : [],
+    ...(fileNames && fileNames.length > 0 ? { file_names: fileNames } : {}),
+    ...(typeof sourceRaw === "string" && sourceRaw.trim()
+      ? { source_name: sourceRaw.trim() }
+      : {}),
+    sessions: Array.isArray(obj.sessions)
+      ? obj.sessions
+          .map(normalizeQrSession)
+          .filter((session): session is QrSessionInfo => session !== null)
+      : [],
+  };
+}
+
+/** Normalizes one raw pending-request reply; null when it has no id. */
+export function normalizeQrPendingRequest(
+  raw: unknown,
+): QrPendingRequest | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const id = obj.id;
+  if (typeof id !== "string" && typeof id !== "number") return null;
+  if (typeof id === "string" && !id) return null;
+  const str = (value: unknown): string =>
+    typeof value === "string" ? value : "";
+  const requested = obj.requested_at_unix_s ?? obj.requestedAtUnixS;
+  const fileCount =
+    obj.file_count ?? obj.fileCount ?? obj.item_count ?? obj.itemCount;
+  return {
+    id,
+    device: str(obj.device),
+    browser: str(obj.browser),
+    ip: str(obj.ip),
+    requested_at_unix_s:
+      typeof requested === "number" && Number.isFinite(requested)
+        ? requested
+        : 0,
+    ...(typeof fileCount === "number" && Number.isFinite(fileCount)
+      ? { file_count: fileCount }
+      : {}),
+  };
+}
+
+export interface StartQrShareOptions {
+  /** PIN for this share; null/omitted = no PIN (unless settings force one). */
+  pin?: string | null;
+  /** Let devices upload files back; omitted = allowed (settings still apply). */
+  allowUpload?: boolean;
+}
+
+/**
+ * Starts a temporary QR share for `paths`: the backend serves the
+ * files on the local network and returns the link to encode. Throws
+ * with a displayable message when sharing cannot start (including
+ * browser preview, where there is no backend to serve files).
+ */
+export async function startQrShare(
+  paths: string[],
+  options?: StartQrShareOptions,
+): Promise<QrShareInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("QR sharing needs the DriftPad app; it is not available in browser preview.");
+  }
+  let raw: unknown;
+  try {
+    raw = await invoke<unknown>("start_qr_share", {
+      paths,
+      pin: options?.pin ?? null,
+      allowUpload: options?.allowUpload ?? true,
+    });
+  } catch (err) {
+    throw new Error(invokeErrorMessage(err, "Could not start QR sharing."));
+  }
+  const info = normalizeQrShareInfo(raw);
+  if (!info) throw new Error("QR sharing started but returned no link.");
+  return info;
+}
+
+/**
+ * A shared item owned by another connected system, identified the
+ * same way as browse/download: owner peer id hex + item id +
+ * relative path inside a shared folder (null = the whole item,
+ * "" = a folder as ZIP, matching `download_shared_item`).
+ */
+export interface QrRemoteItem {
+  ownerPeerIdHex: string;
+  itemId: string;
+  relPath: string | null;
+  itemName: string;
+  ownerName: string;
+}
+
+/**
+ * Starts a QR share for another connected system's shared item:
+ * downloads are prepared by the owner and relayed through this
+ * computer to the scanning device. Approval happens here.
+ */
+export async function startQrShareRemote(
+  remote: QrRemoteItem,
+  options?: StartQrShareOptions,
+): Promise<QrShareInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("QR sharing needs the DriftPad app; it is not available in browser preview.");
+  }
+  let raw: unknown;
+  try {
+    raw = await invoke<unknown>("start_qr_share_remote", {
+      ownerPeerIdHex: remote.ownerPeerIdHex,
+      itemId: remote.itemId,
+      relPath: remote.relPath,
+      pin: options?.pin ?? null,
+      allowUpload: options?.allowUpload ?? true,
+    });
+  } catch (err) {
+    throw new Error(invokeErrorMessage(err, "Could not start QR sharing."));
+  }
+  const info = normalizeQrShareInfo(raw);
+  if (!info) throw new Error("QR sharing started but returned no link.");
+  return info;
+}
+
+/** Stops the QR share; resolves false when none was running. */
+export async function stopQrShare(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("stop_qr_share");
+  } catch (err) {
+    throw new Error(invokeErrorMessage(err, "Could not stop QR sharing."));
+  }
+}
+
+/** The running QR share, or null when none (or on old backends). */
+export async function fetchQrShareStatus(): Promise<QrShareInfo | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return normalizeQrShareInfo(await invoke<unknown>("qr_share_status"));
+  } catch {
+    return null;
+  }
+}
+
+/** Devices waiting for approval on the live QR share (empty when none). */
+export async function fetchQrPending(): Promise<QrPendingRequest[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const raw = await invoke<unknown>("qr_share_pending");
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { pending?: unknown }).pending)
+        ? (raw as { pending: unknown[] }).pending
+        : [];
+    return list
+      .map(normalizeQrPendingRequest)
+      .filter((req): req is QrPendingRequest => req !== null);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Approves or rejects one pending QR-share device. Approved
+ * devices can download the shared files (and upload back when the
+ * share allows it). Resolves false when the request already
+ * expired or was answered elsewhere.
+ */
+export async function respondQrRequest(
+  id: string | number,
+  approve: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("respond_qr_share_request", {
+      id,
+      approve,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Revokes one approved QR session immediately (its downloads and
+ * uploads stop). Resolves false when the session already ended.
+ */
+export async function revokeQrSession(id: string | number): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("revoke_qr_session", { id });
+  } catch {
+    return false;
   }
 }

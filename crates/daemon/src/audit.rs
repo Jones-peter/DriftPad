@@ -74,6 +74,21 @@ pub enum AuditEventKind {
         /// Outcome (`"verified"`, `"rejected"`, `"aborted"`).
         status: String,
     },
+    /// QR share lifecycle/security event (started, approval granted
+    /// or denied, session revoked, stopped, expired).
+    /// Device/IP/count metadata only — never the share token, PIN,
+    /// or file names/contents.
+    QrShare {
+        /// Event name (`"started"`, `"approval_granted"`, `"denied"`,
+        /// `"revoked"`, `"stopped"`, `"expired"`).
+        event: String,
+        /// Visiting device label, empty for share-level events.
+        device: String,
+        /// Visiting device LAN IP, empty for share-level events.
+        ip: String,
+        /// Non-sensitive detail (e.g. file count).
+        detail: String,
+    },
 }
 
 /// Single tamper-evident audit entry chained via BLAKE3 to the previous record.

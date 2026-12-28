@@ -4,7 +4,9 @@
   "description": "Default capability for the Driftpad desktop window",
   "windows": [
     "main",
-    "approval"
+    "approval",
+    "qr-approval",
+    "crossing"
   ],
   "permissions": [
     "core:default",

@@ -1,6 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppSidebar, type ActiveTab } from "./components/shell/AppSidebar";
-import { MonitorBadgeIcon, ReturnHomeIcon } from "./components/ui/Icons";
+import {
+  ComputerIcon,
+  CopyIcon,
+  CursorSwitchIcon,
+  DeskIcon,
+  HomeIcon,
+  MonitorBadgeIcon,
+  QrIcon,
+  ReturnHomeIcon,
+  SearchIcon,
+  SettingsIcon,
+  TransferIcon,
+} from "./components/ui/Icons";
+import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { CrossingOverlay } from "./components/CrossingOverlay";
+import { QrShareModal } from "./components/QrShareModal";
+import { QrApprovalWindow } from "./components/QrApprovalWindow";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
@@ -36,6 +52,7 @@ import {
   type PendingPairingRequest,
   type TransferProgressEvent,
   type UiSnapshotData,
+  type QrRemoteItem,
 } from "./daemonClient";
 import { DeskPage } from "./pages/DeskPage";
 import { HomePage } from "./pages/HomePage";
@@ -231,6 +248,24 @@ export function App() {
   if (overlayParams?.get("approval") === "1") {
     return <ApprovalWindow />;
   }
+  // Standalone QR-share approval window (?qrApproval=1), opened by
+  // the backend when a device scans the QR share and waits.
+  if (
+    overlayParams?.get("qrApproval") === "1" ||
+    devPreviewFlag("qrApprovalMock")
+  ) {
+    return <QrApprovalWindow />;
+  }
+  // Standalone crossing-animation window (?crossing=1&dir=right&name=Peer)
+  if (overlayParams?.get("crossing") === "1") {
+    return (
+      <CrossingOverlay
+        direction={overlayParams.get("dir")}
+        peerName={overlayParams.get("name")}
+        still={devPreviewFlag("still")}
+      />
+    );
+  }
   const overlayIdentifyNum = overlayParams?.get("identify");
   if (overlayIdentifyNum) {
     const overlayName = overlayParams?.get("name") ?? "Driftpad";
@@ -270,6 +305,48 @@ function MainApp() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>(() => devTransfersMock());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  // Command palette (Ctrl+K / Cmd+K); ?palette=1 auto-opens it in dev
+  // so it can be screenshotted with the radar mock.
+  const [paletteOpen, setPaletteOpen] = useState(() => devPreviewFlag("palette"));
+  const [qrShareOpen, setQrShareOpen] = useState(
+    () => devPreviewFlag("qrMock") || devPreviewFlag("qrSetupMock"),
+  );
+  // Files chosen in Transfers' share-choice popup, prefilled into
+  // the QR modal; empty when opened from the palette / header.
+  const [qrSharePaths, setQrSharePaths] = useState<string[]>([]);
+  // A My-shares item preselected by its QR button when its local
+  // path is not available to the UI (name only; pick it in setup).
+  const [qrPreselectedName, setQrPreselectedName] = useState<
+    string | undefined
+  >(undefined);
+  const [qrRemoteItem, setQrRemoteItem] = useState<QrRemoteItem | undefined>(
+    undefined,
+  );
+  const openQrShare = useCallback(
+    (paths?: string[], preselectedName?: string) => {
+      setQrSharePaths(paths ?? []);
+      setQrPreselectedName(preselectedName);
+      setQrRemoteItem(undefined);
+      setQrShareOpen(true);
+    },
+    [],
+  );
+  const openQrShareRemote = useCallback((remote: QrRemoteItem) => {
+    setQrSharePaths([]);
+    setQrPreselectedName(undefined);
+    setQrRemoteItem(remote);
+    setQrShareOpen(true);
+  }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (!e.repeat) setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const [pendingPairing, setPendingPairing] = useState<PendingPairingRequest | null>(() =>
     devPreviewFlag("pairingMock")
       ? {
@@ -607,18 +684,20 @@ function MainApp() {
     };
   }, [pushToast, mergeSnapshot, devMock]);
 
-  const copyText = (key: string, value: string) => {
+  const copyText = async (key: string, value: string): Promise<boolean> => {
     if (typeof navigator === "undefined" || !navigator.clipboard) {
       pushToast("warn", "Copy unavailable", value);
-      return;
+      return false;
     }
-    void navigator.clipboard
-      .writeText(value)
-      .then(() => {
-        setCopiedKey(key);
-        window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
-      })
-      .catch(() => pushToast("warn", "Copy failed", value));
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+      return true;
+    } catch {
+      pushToast("warn", "Copy failed", value);
+      return false;
+    }
   };
 
   const triggerIdentify = () => {
@@ -698,6 +777,62 @@ function MainApp() {
     [discoveredPeers, snapshot.peers, liveMetrics],
   );
 
+  // Shared by the pages and the command palette so both paths
+  // behave (and toast) identically.
+  const handleConnect = async (num: string, ip?: string) => {
+    const msg = await connectByConnectionNumber(num, ip);
+    await refreshSnapshot();
+    setLiveMetrics(await fetchLivePeerMetrics());
+    return msg;
+  };
+  const handleDisconnectPeer = async (peerIdHex: string) => {
+    try {
+      await disconnectPeer(peerIdHex);
+      await refreshSnapshot();
+      setLiveMetrics(await fetchLivePeerMetrics());
+      pushToast("info", "Disconnected");
+    } catch (err) {
+      pushToast(
+        "error",
+        "Disconnect failed",
+        err instanceof Error ? err.message : "The action did not complete.",
+      );
+      throw err;
+    }
+  };
+  const handleReturnLocal = () => {
+    void panicRelease()
+      .then(() =>
+        pushToast(
+          "info",
+          "Control returned locally",
+          "All remote keys and buttons were released.",
+        ),
+      )
+      .catch((err: unknown) =>
+        pushToast(
+          "error",
+          "Return local failed",
+          err instanceof Error ? err.message : "Could not release remote control.",
+        ),
+      );
+  };
+  const handleToggleTransfersPause = async () => {
+    const next = !transfersPaused;
+    setTransfersPausedState(next);
+    try {
+      await setTransfersPaused(next);
+      pushToast("info", next ? "Transfers paused" : "Transfers resumed");
+    } catch (err) {
+      setTransfersPausedState(!next);
+      pushToast(
+        "error",
+        next ? "Could not pause transfers" : "Could not resume transfers",
+        err instanceof Error ? err.message : "The action did not complete.",
+      );
+    }
+  };
+
   if (isLoading) {
     return <SplashScreen />;
   }
@@ -716,6 +851,150 @@ function MainApp() {
       : []),
   ];
 
+  const crossingAnimationEnabled =
+    snapshot.config.settings.crossing_animation_enabled ?? true;
+  const connectedDigits = new Set(
+    liveMetrics
+      .filter((m) => m.connected)
+      .map((m) => peerIdHexToConnectionNumber(m.peer_id_hex).replace(/\D/g, ""))
+      .filter(Boolean),
+  );
+  const connectedSessionPeers = [
+    ...new Map(
+      [
+        ...session.controlling.map((peer) => ({ peer, hint: "Controlling" })),
+        ...session.controlledBy.map((peer) => ({ peer, hint: "Controlled by" })),
+      ]
+        .filter(({ peer }) => peer.connected)
+        .map((entry) => [entry.peer.peerIdHex, entry] as const),
+    ).values(),
+  ];
+  const paletteActions: PaletteAction[] = [
+    {
+      id: "go-home",
+      title: "Go to Home",
+      keywords: "radar devices connect",
+      icon: <HomeIcon size={15} />,
+      run: () => setActiveTab("home"),
+    },
+    {
+      id: "go-arrange",
+      title: "Go to Arrange Desk",
+      keywords: "monitors layout screens position",
+      icon: <DeskIcon size={15} />,
+      run: () => setActiveTab("arrange"),
+    },
+    {
+      id: "go-transfers",
+      title: "Go to Transfers",
+      keywords: "files shares downloads",
+      icon: <TransferIcon size={15} />,
+      run: () => setActiveTab("transfers"),
+    },
+    {
+      id: "go-settings",
+      title: "Go to Settings",
+      keywords: "preferences options",
+      icon: <SettingsIcon size={15} />,
+      run: () => setActiveTab("settings"),
+    },
+    {
+      id: "identify",
+      title: "Identify screens",
+      hint: "Show screen numbers",
+      keywords: "flash numbers displays",
+      icon: <MonitorBadgeIcon size={15} />,
+      run: triggerIdentify,
+    },
+    {
+      id: "return-local",
+      title: "Return control to this computer",
+      hint: snapshot.config.settings.panic_hotkey,
+      keywords: "panic release local cursor keyboard",
+      icon: <ReturnHomeIcon size={15} />,
+      run: handleReturnLocal,
+    },
+    {
+      id: "toggle-transfers-pause",
+      title: transfersPaused ? "Resume transfers" : "Pause transfers",
+      keywords: "files download upload hold",
+      icon: <TransferIcon size={15} />,
+      run: () => void handleToggleTransfersPause(),
+    },
+    {
+      id: "share-qr",
+      title: "Share files by QR",
+      keywords: "phone wifi link download send",
+      icon: <QrIcon size={15} />,
+      run: () => openQrShare(),
+    },
+    ...discoveredPeers.map((peer): PaletteAction => {
+      const alreadyConnected = connectedDigits.has(peer.connection_digits);
+      return {
+        id: `connect-${peer.connection_digits}`,
+        title: `Connect to ${peer.display_name}`,
+        hint: alreadyConnected
+          ? "Connected"
+          : peer.busy
+            ? "Busy"
+            : peer.connection_number,
+        keywords: `device ${peer.lan_address}`,
+        icon: <ComputerIcon size={15} />,
+        disabled: alreadyConnected || Boolean(peer.busy),
+        run: () => {
+          void handleConnect(peer.connection_number, peer.lan_address)
+            .then((msg) => pushToast("ok", "Connected", msg))
+            .catch((err: unknown) =>
+              pushToast(
+                "error",
+                "Connection failed",
+                err instanceof Error ? err.message : "Could not reach remote computer.",
+              ),
+            );
+        },
+      };
+    }),
+    ...connectedSessionPeers.map(({ peer, hint }): PaletteAction => ({
+      id: `disconnect-${peer.peerIdHex}`,
+      title: `Disconnect ${peer.name}`,
+      hint,
+      keywords: "device session end",
+      icon: <ComputerIcon size={15} />,
+      // handleDisconnectPeer already toasts on failure.
+      run: () => void handleDisconnectPeer(peer.peerIdHex).catch(() => {}),
+    })),
+    {
+      id: "toggle-crossing-animation",
+      title: crossingAnimationEnabled
+        ? "Turn off crossing animation"
+        : "Turn on crossing animation",
+      hint: crossingAnimationEnabled ? "On" : "Off",
+      keywords: "mascot slide drift screen edge",
+      icon: <CursorSwitchIcon size={15} />,
+      run: () =>
+        updateConfig((cfg) => ({
+          ...cfg,
+          settings: {
+            ...cfg.settings,
+            crossing_animation_enabled: !crossingAnimationEnabled,
+          },
+        })),
+    },
+    {
+      id: "copy-connection-number",
+      title: "Copy connection number",
+      hint: snapshot.connection_number,
+      keywords: "my number share pair",
+      icon: <CopyIcon size={15} />,
+      run: () => {
+        void copyText("conn", snapshot.connection_number).then((ok) => {
+          if (ok) pushToast("info", "Connection number copied", snapshot.connection_number);
+        });
+      },
+    },
+  ];
+  const paletteShortcutHint =
+    typeof navigator !== "undefined" && /mac/i.test(navigator.platform) ? "⌘K" : "Ctrl K";
 
   return (
     <div className="dp-shell">
@@ -749,6 +1028,17 @@ function MainApp() {
         <div className="dp-topbar-actions">
           <button
             type="button"
+            className="dp-palette-trigger"
+            title={`Search actions (${paletteShortcutHint})`}
+            aria-label={`Search actions (${paletteShortcutHint})`}
+            onClick={() => setPaletteOpen(true)}
+          >
+            <SearchIcon size={13} />
+            <span>Search actions</span>
+            <kbd className="dp-kbd">{paletteShortcutHint}</kbd>
+          </button>
+          <button
+            type="button"
             className="dp-toolbar-btn"
             title="Show screen numbers on every connected display"
             onClick={triggerIdentify}
@@ -760,23 +1050,7 @@ function MainApp() {
             type="button"
             className="dp-toolbar-btn"
             title={`Return cursor and keyboard to this computer (${snapshot.config.settings.panic_hotkey})`}
-            onClick={() => {
-              void panicRelease()
-                .then(() =>
-                  pushToast(
-                    "info",
-                    "Control returned locally",
-                    "All remote keys and buttons were released.",
-                  ),
-                )
-                .catch((err: unknown) =>
-                  pushToast(
-                    "error",
-                    "Return local failed",
-                    err instanceof Error ? err.message : "Could not release remote control.",
-                  ),
-                );
-            }}
+            onClick={handleReturnLocal}
           >
             <ReturnHomeIcon size={14} />
             <span>{t("action.panicRelease")}</span>
@@ -795,6 +1069,31 @@ function MainApp() {
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
+      <CommandPalette
+        open={paletteOpen}
+        actions={paletteActions}
+        onClose={() => setPaletteOpen(false)}
+      />
+      {qrShareOpen && (
+        <QrShareModal
+          onClose={() => setQrShareOpen(false)}
+          onToast={pushToast}
+          initialPaths={qrSharePaths}
+          preselectedName={qrPreselectedName}
+          remoteItem={qrRemoteItem}
+          settings={{
+            pinRequired:
+              snapshot.config.settings.qr_share_pin_required ?? false,
+            uploadEnabled:
+              snapshot.config.settings.qr_share_upload_enabled ?? true,
+            expiryMinutes:
+              snapshot.config.settings.qr_share_expiry_minutes ?? 10,
+            approvalRequired:
+              snapshot.config.settings.qr_share_approval_required ?? true,
+          }}
+        />
+      )}
+
       {/* Approval requests open in their own always-on-top window
           (backend-managed), so they show even when this window is
           minimised or hidden to the tray. */}
@@ -808,28 +1107,9 @@ function MainApp() {
             screenPreviews={screenPreviews}
             copiedKey={copiedKey}
             onCopy={copyText}
-            onConnect={async (num, ip) => {
-              const msg = await connectByConnectionNumber(num, ip);
-              await refreshSnapshot();
-              setLiveMetrics(await fetchLivePeerMetrics());
-              return msg;
-            }}
+            onConnect={handleConnect}
             onArrange={() => setActiveTab("arrange")}
-            onDisconnectPeer={async (peerIdHex) => {
-              try {
-                await disconnectPeer(peerIdHex);
-                await refreshSnapshot();
-                setLiveMetrics(await fetchLivePeerMetrics());
-                pushToast("info", "Disconnected");
-              } catch (err) {
-                pushToast(
-                  "error",
-                  "Disconnect failed",
-                  err instanceof Error ? err.message : "The action did not complete.",
-                );
-                throw err;
-              }
-            }}
+            onDisconnectPeer={handleDisconnectPeer}
             onRevokePeer={async (peerIdHex) => {
               try {
                 await revokePeer(peerIdHex);
@@ -891,21 +1171,10 @@ function MainApp() {
             transfers={transfers}
             transfersPaused={transfersPaused}
             onSendPaths={(peerIdHex, paths) => sendPathsToPeer(peerIdHex, paths)}
-            onTogglePauseAll={async () => {
-              const next = !transfersPaused;
-              setTransfersPausedState(next);
-              try {
-                await setTransfersPaused(next);
-                pushToast("info", next ? "Transfers paused" : "Transfers resumed");
-              } catch (err) {
-                setTransfersPausedState(!next);
-                pushToast(
-                  "error",
-                  next ? "Could not pause transfers" : "Could not resume transfers",
-                  err instanceof Error ? err.message : "The action did not complete.",
-                );
-              }
-            }}
+            onTogglePauseAll={handleToggleTransfersPause}
+            onShareQr={openQrShare}
+            onShareQrRemote={openQrShareRemote}
+            qrShareEnabled={snapshot.config.settings.qr_share_enabled ?? true}
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />
