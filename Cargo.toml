@@ -37,11 +37,14 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 blake3 = "1"
 bytes = "1"
 dirs = "6"
-getrandom = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 mdns-sd = { version = "0.23", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+# Already in the tree via rustls/quinn/rcgen (0.17.14 in Cargo.lock); used
+# directly for QR-share token/PIN entropy, so no new native RNG
+# dependency is added to the desktop binary.
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 spake2 = "0.4"

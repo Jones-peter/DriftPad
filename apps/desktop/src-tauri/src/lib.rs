@@ -1052,237 +1052,23 @@ async fn export_audit_log_json(bridge: State<'_, DesktopBridgeState>) -> Result<
     }
 }
 
-/// Native mobile-input sink: lazily creates the platform
-/// injection backend on first event (never at app start), caches
-/// an unavailable verdict, and maps validated QR input events to
-/// HID usages. Unsupported platforms surface a clear error to
-/// the phone; nothing here panics.
-struct NativeQrInputSink {
-    backend: std::sync::Mutex<NativeSinkState>,
-}
-
-enum NativeSinkState {
-    Uninitialized,
-    Ready(Box<dyn driftpad_platform::InputInjectionBackend + Send>),
-    Unavailable(String),
-}
-
-impl NativeQrInputSink {
-    fn new() -> Self {
-        Self {
-            backend: std::sync::Mutex::new(NativeSinkState::Uninitialized),
-        }
-    }
-
-    fn with_backend<T>(
-        &self,
-        action: impl FnOnce(
-            &mut (dyn driftpad_platform::InputInjectionBackend + Send),
-        ) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut guard = self
-            .backend
-            .lock()
-            .map_err(|_| "Input control is unavailable on this computer.".to_owned())?;
-        if matches!(*guard, NativeSinkState::Uninitialized) {
-            *guard = match driftpad_platform::native_input_injection() {
-                Ok(backend) => NativeSinkState::Ready(backend),
-                Err(err) => NativeSinkState::Unavailable(format!(
-                    "Input control is not available on this computer: {err}"
-                )),
-            };
-        }
-        match &mut *guard {
-            NativeSinkState::Ready(backend) => action(backend.as_mut()),
-            NativeSinkState::Unavailable(message) => Err(message.clone()),
-            NativeSinkState::Uninitialized => {
-                Err("Input control is unavailable on this computer.".to_owned())
-            }
-        }
-    }
-}
-
-/// Press+release one HID usage, with Shift held when needed.
-/// Release always runs so a failed press cannot stick a key.
-fn tap_key(
-    backend: &mut (dyn driftpad_platform::InputInjectionBackend + Send),
-    usage: u16,
-    shift: bool,
-) -> Result<(), String> {
-    const LEFT_SHIFT: u16 = 0xE1;
-    let map = |err: driftpad_platform::PlatformError| {
-        format!("Input control failed on this computer: {err}")
-    };
-    if shift {
-        backend
-            .inject_key(driftpad_protocol::HidUsage(LEFT_SHIFT), true)
-            .map_err(map)?;
-    }
-    let pressed = backend.inject_key(driftpad_protocol::HidUsage(usage), true);
-    let released = backend.inject_key(driftpad_protocol::HidUsage(usage), false);
-    if shift {
-        let _ = backend.inject_key(driftpad_protocol::HidUsage(LEFT_SHIFT), false);
-    }
-    pressed.and(released).map_err(map)
-}
-
-/// Best-effort ASCII → (HID usage, needs Shift), US layout.
-/// Uppercase and shifted symbols use Shift; anything unmapped
-/// (non-ASCII) is skipped by the caller.
-fn ascii_hid(ch: char) -> Option<(u16, bool)> {
-    Some(match ch {
-        'a'..='z' => (0x04 + (ch as u16 - 'a' as u16), false),
-        'A'..='Z' => (0x04 + (ch as u16 - 'A' as u16), true),
-        '1'..='9' => (0x1E + (ch as u16 - '1' as u16), false),
-        '0' => (0x27, false),
-        '!' => (0x1E, true),
-        '@' => (0x1F, true),
-        '#' => (0x20, true),
-        '$' => (0x21, true),
-        '%' => (0x22, true),
-        '^' => (0x23, true),
-        '&' => (0x24, true),
-        '*' => (0x25, true),
-        '(' => (0x26, true),
-        ')' => (0x27, true),
-        ' ' => (0x2C, false),
-        '-' => (0x2D, false),
-        '_' => (0x2D, true),
-        '=' => (0x2E, false),
-        '+' => (0x2E, true),
-        '[' => (0x2F, false),
-        '{' => (0x2F, true),
-        ']' => (0x30, false),
-        '}' => (0x30, true),
-        '\\' => (0x31, false),
-        '|' => (0x31, true),
-        ';' => (0x33, false),
-        ':' => (0x33, true),
-        '\'' => (0x34, false),
-        '"' => (0x34, true),
-        '`' => (0x35, false),
-        '~' => (0x35, true),
-        ',' => (0x36, false),
-        '<' => (0x36, true),
-        '.' => (0x37, false),
-        '>' => (0x37, true),
-        '/' => (0x38, false),
-        '?' => (0x38, true),
-        '\n' | '\r' => (0x28, false),
-        '\t' => (0x2B, false),
-        _ => return None,
-    })
-}
-
-/// Whitelisted special key → HID usage.
-fn special_key_hid(key: qr_share::QrSpecialKey) -> u16 {
-    use qr_share::QrSpecialKey::{
-        ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Backspace, Enter, Escape, F5, KeyB, PageDown,
-        PageUp, Tab,
-    };
-    match key {
-        Enter => 0x28,
-        Escape => 0x29,
-        Backspace => 0x2A,
-        Tab => 0x2B,
-        F5 => 0x3E,
-        PageUp => 0x4B,
-        PageDown => 0x4E,
-        ArrowRight => 0x4F,
-        ArrowLeft => 0x50,
-        ArrowDown => 0x51,
-        ArrowUp => 0x52,
-        KeyB => 0x05,
-    }
-}
-
-impl qr_share::QrInputSink for NativeQrInputSink {
-    fn input(&self, event: &qr_share::QrInputEvent) -> Result<(), String> {
-        use qr_share::{QrInputEvent, QrMouseButton};
-        self.with_backend(|backend| {
-            let map = |err: driftpad_platform::PlatformError| {
-                format!("Input control failed on this computer: {err}")
-            };
-            match event {
-                QrInputEvent::Move { dx, dy } => {
-                    backend.move_cursor_delta(*dx, *dy).map(|_| ()).map_err(map)
-                }
-                QrInputEvent::Click { button } => {
-                    // Platform button numbering: 0 = left, 1 = right.
-                    let button = match button {
-                        QrMouseButton::Left => 0,
-                        QrMouseButton::Right => 1,
-                    };
-                    let pressed = backend.inject_button(button, true);
-                    let released = backend.inject_button(button, false);
-                    pressed.and(released).map_err(map)
-                }
-                // Wheel units are 120 per notch on Windows; the
-                // phone sends small tick counts (positive = up).
-                QrInputEvent::Scroll { dx, dy } => backend
-                    .inject_scroll(dx.saturating_mul(120), dy.saturating_mul(120))
-                    .map_err(map),
-                QrInputEvent::Text(text) => {
-                    for ch in text.chars() {
-                        if let Some((usage, shift)) = ascii_hid(ch) {
-                            tap_key(backend, usage, shift)?;
-                        }
-                    }
-                    Ok(())
-                }
-                QrInputEvent::Key(key) => tap_key(backend, special_key_hid(*key), false),
-            }
-        })
-    }
-
-    fn release_all(&self) -> Result<(), String> {
-        // Only touch the backend if input was ever used: stopping
-        // a share must not initialize injection on its own.
-        let mut guard = self
-            .backend
-            .lock()
-            .map_err(|_| "Input control is unavailable on this computer.".to_owned())?;
-        match &mut *guard {
-            NativeSinkState::Ready(backend) => backend
-                .release_all()
-                .map_err(|err| format!("Input control failed on this computer: {err}")),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// QR audit events → tamper-evident audit log + structured log.
-/// Device/IP/permissions only — the event type cannot carry the
-/// token, PIN, file names/contents, or typed input.
+/// Device/IP/counts only — the event type cannot carry the token,
+/// PIN, or file names/contents.
 fn log_qr_audit_event(audit: &driftpad_daemon::AuditLogger, event: qr_share::QrAuditEvent) {
     use qr_share::QrAuditEvent;
     let (name, device, ip, detail) = match event {
-        QrAuditEvent::ShareStarted {
-            bucket,
-            file_count,
-            public_file_count,
-        } => (
+        QrAuditEvent::ShareStarted { file_count } => (
             "started",
             String::new(),
             String::new(),
-            format!("bucket={bucket} files={file_count} public_files={public_file_count}"),
+            format!("files={file_count}"),
         ),
-        QrAuditEvent::ApprovalGranted {
-            device,
-            ip,
-            permissions,
-        } => (
-            "approval_granted",
-            device,
-            ip,
-            format!(
-                "file_sharing={} public_files={} input_device={}",
-                permissions.file_sharing, permissions.public_files, permissions.input_device
-            ),
-        ),
+        QrAuditEvent::ApprovalGranted { device, ip } => {
+            ("approval_granted", device, ip, String::new())
+        }
         QrAuditEvent::Denied { device, ip } => ("denied", device, ip, String::new()),
         QrAuditEvent::Revoked { device, ip } => ("revoked", device, ip, String::new()),
-        QrAuditEvent::InputEnabled { device, ip } => ("input_enabled", device, ip, String::new()),
         QrAuditEvent::ShareStopped => ("stopped", String::new(), String::new(), String::new()),
         QrAuditEvent::ShareExpired => ("expired", String::new(), String::new(), String::new()),
     };
@@ -1299,87 +1085,126 @@ fn log_qr_audit_event(audit: &driftpad_daemon::AuditLogger, event: qr_share::QrA
     );
 }
 
-/// Resolves the per-share PIN choice against Settings (a chosen
-/// PIN is validated; a required-but-unchosen one is generated).
+/// Resolves the per-share PIN choice: a chosen PIN is validated;
+/// when a PIN is required (Settings `qr_share_pin_required` or the
+/// per-share `require_pin`) but none was chosen, a 6-digit one is
+/// generated. Settings are a floor: `require_pin: false` cannot
+/// weaken a Settings-required PIN.
 fn resolve_qr_pin(
     settings: &driftpad_daemon::AppSettings,
     pin: Option<String>,
+    require_pin: Option<bool>,
 ) -> Result<Option<String>, String> {
     match pin {
         Some(pin) => {
             qr_share::validate_pin(&pin)?;
             Ok(Some(pin))
         }
-        None if settings.qr_share_pin_required => Ok(Some(qr_share::generate_pin()?)),
+        None if settings.qr_share_pin_required || require_pin == Some(true) => {
+            Ok(Some(qr_share::generate_pin()?))
+        }
         None => Ok(None),
     }
 }
 
-/// Builds share options from Settings. Mobile input defaults off
-/// everywhere: the ceiling is `qr_mobile_input_enabled` (default
-/// false) and the default grant is `qr_default_input_device`
-/// (default false), so input needs both Settings opt-in and a
-/// host grant for the device.
+/// Per-share choices for `start_qr_share`. All optional: omitted
+/// fields fall back to Settings (`qr_share_expiry_minutes`,
+/// `qr_share_pin_required`, `qr_share_approval_required`,
+/// `qr_share_upload_enabled`). Settings floors/ceilings still
+/// apply: a Settings-required PIN/approval cannot be weakened
+/// per share, and uploads stay off when Settings disables them.
+/// Nested keys accept snake_case or camelCase.
+#[derive(Debug, Default, serde::Deserialize)]
+struct StartQrShareOptions {
+    /// Custom 4-8 digit PIN; omitted = generated when required,
+    /// otherwise no PIN gate.
+    #[serde(default)]
+    pin: Option<String>,
+    /// Require a PIN for this share (generated when `pin` omitted).
+    #[serde(default, alias = "requirePin")]
+    require_pin: Option<bool>,
+    /// Let approved devices upload files back.
+    #[serde(default, alias = "allowUpload")]
+    allow_upload: Option<bool>,
+    /// Link lifetime in minutes (clamped to 1..=60).
+    #[serde(default, alias = "expiryMinutes")]
+    expiry_minutes: Option<u32>,
+    /// Require approving each visiting device on this computer.
+    #[serde(default, alias = "requireApproval")]
+    require_approval: Option<bool>,
+}
+
+/// Builds share options from Settings plus the per-share choices.
 fn qr_share_options(
     app: &AppHandle,
     audit: driftpad_daemon::AuditLogger,
     settings: &driftpad_daemon::AppSettings,
     pin: Option<String>,
-    allow_upload: bool,
-    bucket: bool,
+    choices: &StartQrShareOptions,
+    source_name: Option<String>,
 ) -> qr_share::QrShareOptions {
     let app = app.clone();
     let on_pending: std::sync::Arc<dyn Fn() + Send + Sync> =
         std::sync::Arc::new(move || show_qr_approval_window(&app));
-    let allow_input = settings.qr_mobile_input_enabled;
+    let expiry_minutes = choices
+        .expiry_minutes
+        .unwrap_or(settings.qr_share_expiry_minutes)
+        .clamp(1, 60);
     qr_share::QrShareOptions {
-        ttl: std::time::Duration::from_secs(
-            u64::from(settings.qr_share_expiry_minutes.clamp(1, 60)) * 60,
-        ),
+        ttl: std::time::Duration::from_secs(u64::from(expiry_minutes) * 60),
         pin,
-        approval_required: settings.qr_share_approval_required,
-        allow_upload: allow_upload && settings.qr_share_upload_enabled,
+        approval_required: settings.qr_share_approval_required
+            || choices.require_approval == Some(true),
+        allow_upload: choices.allow_upload.unwrap_or(true) && settings.qr_share_upload_enabled,
         upload_dir: None,
         on_pending: Some(on_pending),
-        bucket,
-        allow_input,
-        default_permissions: qr_share::QrPermissions {
-            file_sharing: true,
-            public_files: settings.qr_default_public_files,
-            input_device: settings.qr_default_input_device,
-        },
-        input_sink: allow_input.then(|| {
-            std::sync::Arc::new(NativeQrInputSink::new())
-                as std::sync::Arc<dyn qr_share::QrInputSink>
-        }),
         on_event: Some(std::sync::Arc::new(move |event| {
             log_qr_audit_event(&audit, event);
         })),
+        source_name,
+        cache_dir: None,
     }
 }
 
-/// Starts a QR-code file share: serves `paths` (files and/or
-/// folders) over a token-gated LAN HTTP URL (replacing any active
-/// share). Settings decide whether QR sharing is on, how long the
-/// link lives, whether a PIN is required (a 6-digit one is
-/// generated when required but not chosen), whether each visiting
-/// device needs approval, and whether uploads back are allowed at
-/// all; `pin`/`allow_upload` are the per-share choices. Files are
-/// non-public (`file_sharing` permission, `bucket: false`). The
+/// Merges flat legacy `pin`/`allow_upload` arguments into
+/// `options` (options win when both are given).
+fn merge_qr_choices(
+    options: Option<StartQrShareOptions>,
+    pin: Option<String>,
+    allow_upload: Option<bool>,
+) -> StartQrShareOptions {
+    let mut choices = options.unwrap_or_default();
+    if choices.pin.is_none() {
+        choices.pin = pin;
+    }
+    if choices.allow_upload.is_none() {
+        choices.allow_upload = allow_upload;
+    }
+    choices
+}
+
+/// Starts a QR-code file share for the picked `paths` (files
+/// and/or folders): serves them over a token-gated LAN HTTP URL,
+/// replacing any active share. `options` carries the per-share
+/// choices (see [`StartQrShareOptions`]); the flat `pin` /
+/// `allow_upload` arguments are still accepted for older callers
+/// and are overridden by `options` when both are given. The
 /// frontend renders the QR code from the returned `url`.
 #[tauri::command]
 fn start_qr_share(
     app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
     paths: Vec<String>,
+    options: Option<StartQrShareOptions>,
     pin: Option<String>,
-    allow_upload: bool,
+    allow_upload: Option<bool>,
 ) -> Result<qr_share::QrShareInfo, String> {
     let settings = bridge.embedded_state.effective_settings();
     if !settings.qr_share_enabled {
         return Err("QR sharing is turned off in Settings.".to_owned());
     }
-    let pin = resolve_qr_pin(&settings, pin)?;
+    let choices = merge_qr_choices(options, pin, allow_upload);
+    let pin = resolve_qr_pin(&settings, choices.pin.clone(), choices.require_pin)?;
     bridge.qr_share.start(
         &paths,
         qr_share_options(
@@ -1387,71 +1212,105 @@ fn start_qr_share(
             bridge.embedded_state.audit_logger().clone(),
             &settings,
             pin,
-            allow_upload,
-            false,
+            &choices,
+            None,
         ),
     )
 }
 
-/// Starts a public-bucket QR share: gathers ONLY the shared items
-/// currently marked public into one QR (a snapshot — marking or
-/// unmarking items afterwards does not change the live share).
-/// Files are public, so downloads need the `public_files`
-/// permission and are read-only; upload still needs the separate
-/// `file_sharing` permission. Errors when QR sharing or the
-/// public bucket is off in Settings, or nothing is marked public.
+/// Starts a QR-code share for one item shared by another
+/// connected system (`owner_peer_id_hex` + `item_id`, the same
+/// identifiers `download_shared_item` uses; `rel_path` omitted =
+/// whole item, `""` = whole folder, `"a/b"` = that file/folder
+/// inside it). This computer generates the QR and approves the
+/// visiting phone (PIN/approval exactly as `start_qr_share`);
+/// only on the first approved download are the bytes fetched
+/// from the owner — direct, or relayed/proxied via the server
+/// hub — into a temp cache (folders as the owner-prepared
+/// `.zip`), then served to the phone. If the owner has gone
+/// offline by then, the phone gets a clean error page and can
+/// retry. Uploads on this share land on this computer, not the
+/// owner. Returns the same `QrShareInfo`, with `source_name` /
+/// `owner_name` set to the owner system.
 #[tauri::command]
-async fn start_qr_bucket_share(
+#[allow(clippy::too_many_arguments)]
+fn start_qr_share_remote(
     app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
+    owner_peer_id_hex: String,
+    item_id: String,
+    rel_path: Option<String>,
+    options: Option<StartQrShareOptions>,
     pin: Option<String>,
-    allow_upload: bool,
+    allow_upload: Option<bool>,
 ) -> Result<qr_share::QrShareInfo, String> {
     let settings = bridge.embedded_state.effective_settings();
     if !settings.qr_share_enabled {
         return Err("QR sharing is turned off in Settings.".to_owned());
     }
-    if !settings.qr_public_bucket_enabled {
-        return Err("The public bucket is turned off in Settings.".to_owned());
-    }
-    let paths: Vec<String> = bridge
+    bridge
         .hub
         .shares()
-        .public_item_paths()
-        .await
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    if paths.is_empty() {
-        return Err(
-            "No public files yet. Mark a shared item public, then start the bucket share."
-                .to_owned(),
-        );
+        .set_trust_store(bridge.embedded_state.trust_store().clone());
+    let item =
+        bridge
+            .hub
+            .shares()
+            .remote_qr_item(&owner_peer_id_hex, &item_id, rel_path.as_deref())?;
+    if item.size_bytes > qr_share::MAX_TOTAL_BYTES {
+        return Err(format!(
+            "That item is larger than the {} GiB QR share limit.",
+            qr_share::MAX_TOTAL_BYTES / (1024 * 1024 * 1024)
+        ));
     }
-    let pin = resolve_qr_pin(&settings, pin)?;
-    bridge.qr_share.start(
-        &paths,
+    let choices = merge_qr_choices(options, pin, allow_upload);
+    let pin = resolve_qr_pin(&settings, choices.pin.clone(), choices.require_pin)?;
+    let hub = bridge.hub.shares();
+    let state = bridge.embedded_state.clone();
+    let fetch_app = app.clone();
+    let fetch_rel_path = item.rel_path.clone();
+    let fetch: qr_share::QrRemoteFetch = std::sync::Arc::new(move |dest_dir: &std::path::Path| {
+        let hub = std::sync::Arc::clone(&hub);
+        let app = fetch_app.clone();
+        let state = state.clone();
+        let owner = owner_peer_id_hex.clone();
+        let item_id = item_id.clone();
+        let rel_path = fetch_rel_path.clone();
+        let dest_dir = dest_dir.to_owned();
+        // Blocking fetch on the QR connection thread (never a
+        // Tauri/async worker): owner zip + transfer can take a
+        // while; the phone waits on this one download request.
+        tauri::async_runtime::block_on(async move {
+            hub.fetch_remote_for_qr(
+                &owner,
+                &item_id,
+                rel_path.as_deref(),
+                &dest_dir,
+                qr_share::MAX_TOTAL_BYTES,
+                &app,
+                &state,
+            )
+            .await
+            .map(|(saved_name, _bytes, saved_path)| (saved_path, saved_name))
+        })
+    });
+    let total_bytes = item.size_bytes;
+    bridge.qr_share.start_files(
+        vec![qr_share::SharedFile::remote(
+            item.display_name,
+            item.size_bytes,
+            fetch,
+        )],
+        total_bytes,
         qr_share_options(
             &app,
             bridge.embedded_state.audit_logger().clone(),
             &settings,
             pin,
-            allow_upload,
-            true,
+            &choices,
+            Some(item.owner_name),
         ),
     )
-}
-
-/// Marks/unmarks one of my shared items public for the QR bucket
-/// (local only, never announced to peers). Returns whether the
-/// item exists.
-#[tauri::command]
-async fn set_share_public(
-    bridge: State<'_, DesktopBridgeState>,
-    item_id: String,
-    public: bool,
-) -> Result<bool, String> {
-    Ok(bridge.hub.shares().set_share_public(&item_id, public).await)
 }
 
 /// Stops the active QR-code file share. Returns whether one was live.
@@ -1460,8 +1319,8 @@ fn stop_qr_share(bridge: State<'_, DesktopBridgeState>) -> bool {
     bridge.qr_share.stop()
 }
 
-/// The live QR-code file share (with live received/pending
-/// counts), or `null` when none is running.
+/// The live QR-code file share (with live received files and
+/// sessions), or `null` when none is running.
 #[tauri::command]
 fn qr_share_status(bridge: State<'_, DesktopBridgeState>) -> Option<qr_share::QrShareInfo> {
     bridge.qr_share.status()
@@ -1473,26 +1332,19 @@ fn qr_share_pending(bridge: State<'_, DesktopBridgeState>) -> Vec<qr_share::QrPe
     bridge.qr_share.pending_requests()
 }
 
-/// Approves or denies one pending QR-share device. On approval,
-/// `permissions` are the host's toggles, clamped server-side
-/// (public files only on a bucket share, input only under the
-/// Settings ceiling); omitted = the share's clamped defaults.
+/// Approves or denies one pending QR-share device. Approval is
+/// all-or-nothing for the picked files (no permission toggles).
 /// Closing the approval window without answering never
 /// auto-approves: the request stays pending until answered or
 /// the share expires.
 #[tauri::command]
-fn respond_qr_share_request(
-    bridge: State<'_, DesktopBridgeState>,
-    id: u64,
-    approve: bool,
-    permissions: Option<qr_share::QrPermissions>,
-) -> bool {
-    bridge.qr_share.respond(id, approve, permissions)
+fn respond_qr_share_request(bridge: State<'_, DesktopBridgeState>, id: u64, approve: bool) -> bool {
+    bridge.qr_share.respond(id, approve)
 }
 
 /// Revokes one live QR session by its opaque id from
 /// `QrShareInfo.sessions`: the device must ask and be approved
-/// again (not denied permanently), and held input is released.
+/// again (not denied permanently).
 #[tauri::command]
 fn revoke_qr_session(bridge: State<'_, DesktopBridgeState>, id: String) -> bool {
     bridge.qr_share.revoke_session(&id)
@@ -1960,8 +1812,7 @@ pub fn run() -> Result<(), tauri::Error> {
             get_autostart_enabled,
             set_autostart_enabled,
             start_qr_share,
-            start_qr_bucket_share,
-            set_share_public,
+            start_qr_share_remote,
             stop_qr_share,
             qr_share_status,
             qr_share_pending,
@@ -1982,41 +1833,5 @@ mod autostart_tests {
         assert!(launch_agent_plist(exe).contains("/opt/DriftPad/driftpad-desktop"));
         assert!(launch_agent_plist(exe).contains("org.driftpad.desktop"));
         assert!(linux_desktop_entry(exe).contains("Exec=\"/opt/DriftPad/driftpad-desktop\""));
-    }
-}
-
-#[cfg(test)]
-mod qr_input_mapping_tests {
-    use super::{ascii_hid, special_key_hid};
-    use crate::qr_share::QrSpecialKey;
-
-    #[test]
-    fn ascii_maps_with_shift_for_uppercase_and_symbols() {
-        assert_eq!(ascii_hid('a'), Some((0x04, false)));
-        assert_eq!(ascii_hid('z'), Some((0x1D, false)));
-        assert_eq!(ascii_hid('A'), Some((0x04, true)));
-        assert_eq!(ascii_hid('1'), Some((0x1E, false)));
-        assert_eq!(ascii_hid('!'), Some((0x1E, true)));
-        assert_eq!(ascii_hid('0'), Some((0x27, false)));
-        assert_eq!(ascii_hid(')'), Some((0x27, true)));
-        assert_eq!(ascii_hid(' '), Some((0x2C, false)));
-        assert_eq!(ascii_hid('?'), Some((0x38, true)));
-        assert_eq!(ascii_hid('\n'), Some((0x28, false)));
-        // Non-ASCII is skipped, never guessed.
-        assert_eq!(ascii_hid('é'), None);
-        assert_eq!(ascii_hid('🙂'), None);
-    }
-
-    #[test]
-    fn special_keys_map_to_hid_usages() {
-        assert_eq!(special_key_hid(QrSpecialKey::Enter), 0x28);
-        assert_eq!(special_key_hid(QrSpecialKey::Escape), 0x29);
-        assert_eq!(special_key_hid(QrSpecialKey::Backspace), 0x2A);
-        assert_eq!(special_key_hid(QrSpecialKey::Tab), 0x2B);
-        assert_eq!(special_key_hid(QrSpecialKey::ArrowUp), 0x52);
-        assert_eq!(special_key_hid(QrSpecialKey::PageUp), 0x4B);
-        assert_eq!(special_key_hid(QrSpecialKey::PageDown), 0x4E);
-        assert_eq!(special_key_hid(QrSpecialKey::F5), 0x3E);
-        assert_eq!(special_key_hid(QrSpecialKey::KeyB), 0x05);
     }
 }

@@ -8,6 +8,8 @@ import {
   DownloadIcon,
   CloseIcon,
   QrIcon,
+  CopyIcon,
+  CheckIcon,
   SearchIcon,
   TransferIcon,
 } from "../components/ui/Icons";
@@ -22,6 +24,7 @@ import {
   PREVIEW_MAX_TEXT_BYTES,
   browseSharedItem,
   downloadSharedItem,
+  fetchQrShareStatus,
   fetchShareState,
   isShareAccessAllowed,
   joinRelPath,
@@ -30,14 +33,18 @@ import {
   pickFilesForTransfer,
   pickFolderForShare,
   previewSharedItem,
+  revokeQrSession,
   setShareAccess,
-  setSharePublic,
   sharePaths,
+  stopQrShare,
   sharedPreviewKind,
   subscribeSharesChanged,
   subscribeWindowFileDrop,
   unshareItem,
   type LivePeerMetric,
+  type QrRemoteItem,
+  type QrSessionInfo,
+  type QrShareInfo,
   type SharedBrowseEntry,
   type SharedBrowseResult,
   type SharedItemInfo,
@@ -76,13 +83,15 @@ interface TransfersPageProps {
    * Opens the Share-by-QR modal (owned by App, also in the palette),
    * prefilled with `paths` when chosen via the share-choice popup.
    */
-  onShareQr: (paths?: string[]) => void;
-  /** Opens the QR modal in public-bucket mode (owned by App). */
-  onShareQrBucket?: (publicCount: number) => void;
-  /** False when QR sharing is off in Settings (choice popup explains). */
+  onShareQr: (paths?: string[], preselectedName?: string) => void;
+  /**
+   * Opens the QR modal for another connected system's shared item:
+   * downloads are prepared by that owner and relayed through this
+   * computer; approval happens here.
+   */
+  onShareQrRemote?: (remote: QrRemoteItem) => void;
+  /** False when QR sharing is off in Settings (QR buttons explain). */
   qrShareEnabled?: boolean;
-  /** False when the public bucket QR is off in Settings. */
-  qrPublicBucketEnabled?: boolean;
   onGoHome: () => void;
   onToast: (kind: ToastKind, title: string, message?: string) => void;
 }
@@ -104,7 +113,7 @@ type FmNav =
       relPath: string;
     };
 
-type TransfersTab = "systems" | "shares" | "downloads";
+type TransfersTab = "systems" | "shares" | "qr" | "downloads";
 
 interface BrowseLevel {
   status: "loading" | "ready" | "error";
@@ -191,14 +200,14 @@ function devShareMock(): ShareState | null {
     mine: [
       {
         id: "mock-share-1", name: "release-builds", size_bytes: 184_000_000, is_dir: true, file_count: 12,
-        public: true,
+        path: "release-builds",
         access_restricted: true,
         access: [
           { peer_id_hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90", peer_name: "Home PC", allowed: true },
           { peer_id_hex: "f0e1d2c3b4a5968778695a4b3c2d1e0f", peer_name: "Studio Laptop", allowed: false },
         ],
       },
-      { id: "mock-share-2", name: "brand-kit.fig", size_bytes: 9_400_000, is_dir: false, file_count: 1, public: false },
+      { id: "mock-share-2", name: "brand-kit.fig", size_bytes: 9_400_000, is_dir: false, file_count: 1, path: "brand-kit.fig" },
     ],
     history: [
       { file_name: "invoice-q4.pdf", peer_name: "Home PC", direction: "download", bytes: 312_000, finished_at_unix_s: 1766740000, status: "completed" },
@@ -278,7 +287,46 @@ function devBrowseMock(itemId: string, relPath: string): SharedBrowseResult | nu
 function initialTab(): TransfersTab {
   if (!import.meta.env.DEV || typeof window === "undefined") return "systems";
   const tab = new URLSearchParams(window.location.search).get("fmTab");
-  return tab === "shares" || tab === "downloads" ? tab : "systems";
+  return tab === "shares" || tab === "qr" || tab === "downloads"
+    ? tab
+    : "systems";
+}
+
+/**
+ * Dev-only live QR share for the QR shares tab (?qrSharesMock=1,
+ * with ?tab=transfers&fmTab=qr). Without it the tab polls the real
+ * status, which is empty in browser preview — the empty state.
+ */
+function devQrShareMock(): QrShareInfo | null {
+  if (!devFlag("qrSharesMock")) return null;
+  return {
+    url: "http://192.168.1.10:24801/s/demo-token",
+    pin: "482913",
+    expires_at_unix_s: Math.floor(Date.now() / 1000) + 8 * 60 + 5,
+    file_count: 1,
+    total_bytes: 9_400_000,
+    allow_upload: true,
+    require_approval: true,
+    received_files: ["photo-from-phone.jpg"],
+    file_names: ["brand-kit.fig"],
+    source_name: "Home PC",
+    sessions: [
+      {
+        id: "mock-session-pixel",
+        device: "Pixel 8",
+        browser: "Chrome",
+        ip: "192.168.1.57",
+        approved_at_unix_s: Math.floor(Date.now() / 1000) - 140,
+      },
+    ],
+  };
+}
+
+function qrCountdownLabel(remainingS: number): string {
+  if (remainingS <= 0) return "Expired";
+  const m = Math.floor(remainingS / 60);
+  const sec = remainingS % 60;
+  return `Expires in ${m}:${String(sec).padStart(2, "0")}`;
 }
 
 function initialNav(): FmNav {
@@ -302,7 +350,9 @@ function initialNav(): FmNav {
  * click a system to see its shared files/folders, click a folder to
  * browse inside it level by level (lazy), download any file or any
  * folder as ZIP,  My shares: own shared items with
- * per-system access toggles. Downloads: transfer activity/history.
+ * per-system access toggles and a per-item QR button. QR shares:
+ * the live QR file share, its approved sessions and revoke/stop.
+ * Downloads: transfer activity/history.
  */
 export function TransfersPage({
   session,
@@ -312,9 +362,8 @@ export function TransfersPage({
   transfersPaused,
   onTogglePauseAll,
   onShareQr,
-  onShareQrBucket,
+  onShareQrRemote,
   qrShareEnabled = true,
-  qrPublicBucketEnabled = true,
   onGoHome,
   onToast,
 }: TransfersPageProps) {
@@ -379,10 +428,54 @@ export function TransfersPage({
   );
   const [accessOverrides, setAccessOverrides] = useState<Record<string, boolean>>({});
   const [accessBusyKeys, setAccessBusyKeys] = useState<ReadonlySet<string>>(new Set());
-  // Public-bucket marking: optimistic overrides + in-flight ids,
-  // same pattern as the per-system access toggles.
-  const [publicOverrides, setPublicOverrides] = useState<Record<string, boolean>>({});
-  const [publicBusyIds, setPublicBusyIds] = useState<ReadonlySet<string>>(new Set());
+  // QR shares tab: live QR share status, polled while the tab is
+  // open; countdown ticks every second.
+  const [qrInfo, setQrInfo] = useState<QrShareInfo | null>(() =>
+    devQrShareMock(),
+  );
+  const [qrNowS, setQrNowS] = useState(() => Math.floor(Date.now() / 1000));
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrRevokingIds, setQrRevokingIds] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const [qrCopied, setQrCopied] = useState(false);
+  // Label of the last remote item opened by QR here, shown as the
+  // QR shares tab source when the status carries no source name.
+  const [qrSourceLabel, setQrSourceLabel] = useState<string | undefined>(
+    undefined,
+  );
+
+  useEffect(() => {
+    if (tab !== "qr" || devQrShareMock()) return;
+    let active = true;
+    const poll = () => {
+      void fetchQrShareStatus().then((status) => {
+        if (active) {
+          setQrInfo((prev) =>
+            prev && status && polledJsonEqual(prev, status) ? prev : status,
+          );
+        }
+      });
+    };
+    poll();
+    const id = window.setInterval(poll, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    if (tab !== "qr" || !qrInfo) return;
+    setQrNowS(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(
+      () => setQrNowS(Math.floor(Date.now() / 1000)),
+      1000,
+    );
+    return () => window.clearInterval(id);
+    // Re-arm when a share starts/stops, not on every status poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, qrInfo?.url]);
   const [filter, setFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [unsharingIds, setUnsharingIds] = useState<ReadonlySet<string>>(new Set());
@@ -927,6 +1020,31 @@ export function TransfersPage({
     </button>
   );
 
+  /** QR button relaying another system's item through this computer. */
+  const qrRemoteButton = (remote: QrRemoteItem) => (
+    <button
+      type="button"
+      className="dp-icon-btn"
+      disabled={!qrShareEnabled || !onShareQrRemote}
+      title={
+        qrShareEnabled
+          ? `Share ${remote.itemName} from ${remote.ownerName} by QR`
+          : "QR sharing is off in Settings"
+      }
+      aria-label={
+        qrShareEnabled
+          ? `Share ${remote.itemName} from ${remote.ownerName} by QR`
+          : `Share ${remote.itemName} by QR (QR sharing is off in Settings)`
+      }
+      onClick={() => {
+        setQrSourceLabel(`${remote.itemName} · from ${remote.ownerName}`);
+        onShareQrRemote?.(remote);
+      }}
+    >
+      <QrIcon size={15} />
+    </button>
+  );
+
   /** One shared item row in a system's list (remote or own). */
   const sharedItemRow = (item: SharedItemInfo, ownerHex: string | null, systemName: string) => {
     const downloading = ownerHex !== null && itemDownloading(ownerHex, item.id);
@@ -955,6 +1073,14 @@ export function TransfersPage({
         )}
         <span className="dp-net-item-actions">
           {progressBadge(progress, downloading)}
+          {ownerHex !== null &&
+            qrRemoteButton({
+              ownerPeerIdHex: ownerHex,
+              itemId: item.id,
+              relPath: item.is_dir ? "" : null,
+              itemName: item.name,
+              ownerName: systemName,
+            })}
           {!item.is_dir &&
             previewButton(ownerHex, item.id, item.name, null, item.size_bytes)}
           {ownerHex === null ? (
@@ -1019,6 +1145,14 @@ export function TransfersPage({
         )}
         <span className="dp-net-item-actions">
           {progressBadge(progress, downloading)}
+          {ownerHex !== null &&
+            qrRemoteButton({
+              ownerPeerIdHex: ownerHex,
+              itemId: folderNav.item.id,
+              relPath: childRelPath,
+              itemName: entry.name,
+              ownerName: folderNav.systemName,
+            })}
           {!entry.is_dir &&
             previewButton(ownerHex, folderNav.item.id, entry.name, childRelPath, entry.size_bytes)}
           {ownerHex !== null && (
@@ -1320,58 +1454,75 @@ export function TransfersPage({
     }
   };
 
-  /** Public-bucket marking for one own item (optimistic override wins). */
-  const isPublicItem = (item: SharedItemInfo) =>
-    publicOverrides[item.id] ?? item.public ?? false;
+  const qrHint = qrShareEnabled
+    ? "The QR button on any item shares just that item by QR."
+    : "QR sharing is off in Settings — QR buttons are disabled.";
 
-  const publicCount = (shareState?.mine ?? []).filter(isPublicItem).length;
-  const bucketSettingOff = !qrShareEnabled || !qrPublicBucketEnabled;
-  const bucketDisabled = bucketSettingOff || publicCount === 0 || !onShareQrBucket;
-  const bucketHint = !qrShareEnabled
-    ? "QR sharing is off in Settings."
-    : !qrPublicBucketEnabled
-      ? "Public bucket QR is off in Settings."
-      : publicCount === 0
-        ? "Mark an item Public in its Access panel to use the bucket QR."
-        : `${publicCount} public item${publicCount === 1 ? "" : "s"} · read-only downloads by QR.`;
-
-  const handlePublicToggle = async (item: SharedItemInfo, next: boolean) => {
-    setPublicOverrides((prev) => ({ ...prev, [item.id]: next }));
-    setPublicBusyIds((prev) => new Set(prev).add(item.id));
-    const clearOverride = () =>
-      setPublicOverrides((prev) => {
-        const copy = { ...prev };
-        delete copy[item.id];
-        return copy;
-      });
+  const handleRevokeQrSession = async (session: QrSessionInfo) => {
+    const key = String(session.id);
+    setQrRevokingIds((prev) => new Set(prev).add(key));
     try {
-      const applied = await setSharePublic(item.id, next);
-      if (!applied) throw new Error("That item is no longer shared.");
-      await refreshShares();
-      // Dev mock state is rebuilt per refresh, so keep the override
-      // there; real state now carries the backend truth.
-      if (!devShareMock()) clearOverride();
-      onToast(
-        "ok",
-        next ? "Marked Public" : "Removed from public bucket",
-        next
-          ? `${item.name} now appears in the public bucket QR (read-only).`
-          : `${item.name} no longer appears in the public bucket QR.`,
-      );
-    } catch (err) {
-      clearOverride();
-      onToast(
-        "error",
-        "Could not update public marking",
-        errorMessage(err, "The public bucket change was not applied."),
-      );
+      const done = devQrShareMock() ? true : await revokeQrSession(session.id);
+      if (done) {
+        setQrInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                sessions: prev.sessions.filter(
+                  (entry) => String(entry.id) !== key,
+                ),
+              }
+            : prev,
+        );
+        onToast(
+          "info",
+          "Session revoked",
+          `${session.device || "The device"} can no longer use this QR share.`,
+        );
+      } else {
+        setQrInfo(await fetchQrShareStatus());
+        onToast("warn", "Session already ended", "That device is no longer connected.");
+      }
     } finally {
-      setPublicBusyIds((prev) => {
-        const copy = new Set(prev);
-        copy.delete(item.id);
-        return copy;
+      setQrRevokingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
       });
     }
+  };
+
+  const handleStopQrShare = async () => {
+    if (qrBusy) return;
+    setQrBusy(true);
+    try {
+      if (!devQrShareMock()) await stopQrShare();
+      setQrInfo(null);
+      onToast("info", "QR share stopped", "The download link no longer works.");
+    } catch (err) {
+      onToast(
+        "error",
+        "Could not stop QR sharing",
+        errorMessage(err, "The QR share is still live."),
+      );
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const copyQrLink = () => {
+    if (!qrInfo) return;
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      onToast("warn", "Copy unavailable", qrInfo.url);
+      return;
+    }
+    void navigator.clipboard
+      .writeText(qrInfo.url)
+      .then(() => {
+        setQrCopied(true);
+        window.setTimeout(() => setQrCopied(false), 1500);
+      })
+      .catch(() => onToast("warn", "Copy failed", qrInfo.url));
   };
 
   /**
@@ -1465,7 +1616,7 @@ export function TransfersPage({
         {shareBar}
         <div className="dp-fm-toolbar">
           {filterInput(t("transfers.searchShared"))}
-          <span className="dp-fm-toolbar-hint">{bucketHint}</span>
+          <span className="dp-fm-toolbar-hint">{qrHint}</span>
         </div>
         {allItems.length === 0 ? (
           mascotEmpty(
@@ -1499,8 +1650,7 @@ export function TransfersPage({
                         <strong>{item.name}</strong>
                         <span>
                           {itemMeta(item)}
-                          {isPublicItem(item) && " · Public bucket"}
-                          {roster.length > 0 &&
+                                                    {roster.length > 0 &&
                             ` · ${allowedCount}/${roster.length} systems can access`}
                         </span>
                       </button>
@@ -1509,13 +1659,34 @@ export function TransfersPage({
                         <strong>{item.name}</strong>
                         <span>
                           {itemMeta(item)}
-                          {isPublicItem(item) && " · Public bucket"}
-                          {roster.length > 0 &&
+                                                    {roster.length > 0 &&
                             ` · ${allowedCount}/${roster.length} systems can access`}
                         </span>
                       </span>
                     )}
                     <span className="dp-net-item-actions">
+                      <button
+                        type="button"
+                        className="dp-icon-btn"
+                        disabled={!qrShareEnabled}
+                        title={
+                          qrShareEnabled
+                            ? `Share ${item.name} by QR`
+                            : "QR sharing is off in Settings"
+                        }
+                        aria-label={
+                          qrShareEnabled
+                            ? `Share ${item.name} by QR`
+                            : `Share ${item.name} by QR (QR sharing is off in Settings)`
+                        }
+                        onClick={() =>
+                          item.path
+                            ? onShareQr([item.path])
+                            : onShareQr(undefined, item.name)
+                        }
+                      >
+                        <QrIcon size={15} />
+                      </button>
                       {!item.is_dir &&
                         previewButton(null, item.id, item.name, null, item.size_bytes)}
                       <ActionButton
@@ -1539,31 +1710,6 @@ export function TransfersPage({
                   </div>
                   {expanded && (
                     <div className="dp-share-access" id={`dp-share-access-${item.id}`}>
-                      <div className="dp-share-access-row dp-share-public-row">
-                        <span className="dp-net-system-icon" aria-hidden="true">
-                          <QrIcon size={14} />
-                        </span>
-                        <span className="dp-net-item-text">
-                          <strong>Public bucket</strong>
-                          <span>
-                            {isPublicItem(item)
-                              ? "Shown in the public bucket QR as a read-only download."
-                              : "Show in the public bucket QR for phones on this Wi-Fi (read-only download)."}{" "}
-                            This is only for the bucket QR — it does not change
-                            access for connected systems below.
-                            {bucketSettingOff &&
-                              " The bucket QR is currently off in Settings; the marking is kept."}
-                          </span>
-                        </span>
-                        <ToggleSwitch
-                          label={`Public bucket: ${item.name}`}
-                          disabled={publicBusyIds.has(item.id)}
-                          checked={isPublicItem(item)}
-                          onChange={(next) =>
-                            void handlePublicToggle(item, next)
-                          }
-                        />
-                      </div>
                       <p className="dp-share-access-hint">{t("transfers.accessHint")}</p>
                       {roster.length === 0 ? (
                         <p className="dp-net-empty">{t("transfers.noConnectedForAccess")}</p>
@@ -1724,6 +1870,134 @@ export function TransfersPage({
     );
   };
 
+  const renderQrShares = () => {
+    if (!qrInfo) {
+      return (
+        <div className="dp-fm-empty">
+          <Mascot pose="transfer" size={MASCOT_SIZE.empty} />
+          <p>
+            No QR share is live. Use the QR button on any item in My
+            shares to share just that item, or Share by QR above to pick
+            files.
+          </p>
+          <ActionButton
+            size="sm"
+            disabled={!qrShareEnabled}
+            title={qrShareEnabled ? undefined : "QR sharing is off in Settings"}
+            onClick={() => switchTab("shares")}
+          >
+            <QrIcon size={13} />
+            <span>Go to My shares</span>
+          </ActionButton>
+        </div>
+      );
+    }
+    const remainingS = qrInfo.expires_at_unix_s - qrNowS;
+    const expired = remainingS <= 0;
+    const names = qrInfo.file_names ?? [];
+    return (
+      <div className="dp-qr-tab">
+        <div className="dp-qr-tab-card">
+          <span className="dp-net-item-icon" aria-hidden="true">
+            <QrIcon size={15} />
+          </span>
+          <span className="dp-net-item-text">
+            <strong>
+              {names.length > 0
+                ? names.join(", ")
+                : `${qrInfo.file_count} file${qrInfo.file_count === 1 ? "" : "s"}`}
+            </strong>
+            <span>
+              {qrInfo.file_count} file{qrInfo.file_count === 1 ? "" : "s"} ·{" "}
+              {formatBytes(qrInfo.total_bytes)} ·{" "}
+              <span className={expired ? "dp-qr-expired" : undefined}>
+                {qrCountdownLabel(remainingS)}
+              </span>
+              {qrInfo.pin ? ` · PIN ${qrInfo.pin}` : " · No PIN"}
+              {qrInfo.require_approval ? " · Approval required" : ""}
+              {qrInfo.allow_upload ? " · Uploads allowed" : ""}
+              {" · "}
+              {qrInfo.source_name
+                ? `From ${qrInfo.source_name}, relayed through this computer`
+                : (qrSourceLabel ?? "From this computer")}
+            </span>
+          </span>
+          <span className="dp-net-item-actions">
+            <ActionButton size="sm" variant="danger" disabled={qrBusy} onClick={() => void handleStopQrShare()}>
+              {qrBusy ? "Stopping…" : "Stop share"}
+            </ActionButton>
+          </span>
+        </div>
+        <div className="dp-qr-link dp-qr-tab-link">
+          <span className="dp-mono" title={qrInfo.url}>
+            {qrInfo.url}
+          </span>
+          <ActionButton size="sm" onClick={copyQrLink} disabled={expired}>
+            {qrCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+            <span>{qrCopied ? "Copied" : "Copy link"}</span>
+          </ActionButton>
+        </div>
+        {qrInfo.sessions.length > 0 ? (
+          <>
+            <p className="dp-qr-section-label">Approved devices</p>
+            <div className="dp-fm-list">
+              {qrInfo.sessions.map((session) => {
+                const detail = [
+                  session.browser,
+                  session.ip,
+                  session.approved_at_unix_s
+                    ? `Approved ${new Date(session.approved_at_unix_s * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                const revoking = qrRevokingIds.has(String(session.id));
+                return (
+                  <div className="dp-net-item" key={String(session.id)}>
+                    <span className="dp-net-item-text">
+                      <strong>{session.device || "Unknown device"}</strong>
+                      {detail && <span className="dp-mono">{detail}</span>}
+                    </span>
+                    <span className="dp-net-item-actions">
+                      <ActionButton
+                        size="sm"
+                        variant="danger"
+                        disabled={revoking}
+                        aria-label={`Revoke ${session.device || "device"} session`}
+                        onClick={() => void handleRevokeQrSession(session)}
+                      >
+                        {revoking ? "Revoking…" : "Revoke"}
+                      </ActionButton>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <p className="dp-net-empty">
+            {qrInfo.require_approval
+              ? "No devices approved yet — new devices will ask for your approval before downloading."
+              : "No devices have opened this share yet."}
+          </p>
+        )}
+        {qrInfo.received_files.length > 0 && (
+          <>
+            <p className="dp-qr-section-label">Received from devices</p>
+            <ul className="dp-qr-files dp-qr-received-list">
+              {qrInfo.received_files.map((name, i) => (
+                <li key={`${name}-${i}`}>
+                  <CheckIcon size={13} />
+                  <span title={name}>{name}</span>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+    );
+  };
+
   // Backend history, minus entries already shown as this session's
   // finished transfers (same name/size/outcome, consumed one each).
   const historyEntries = (() => {
@@ -1746,21 +2020,14 @@ export function TransfersPage({
           <h2 className="dp-page-heading">{t("transfers.title")}</h2>
         </div>
         <div className="dp-row-right">
-          <ActionButton size="sm" onClick={() => onShareQr()}>
-            <QrIcon size={13} />
-            <span>Share by QR</span>
-          </ActionButton>
           <ActionButton
             size="sm"
-            disabled={bucketDisabled}
-            title={bucketHint}
-            aria-label={`Public bucket QR. ${bucketHint}`}
-            onClick={() => onShareQrBucket?.(publicCount)}
+            disabled={!qrShareEnabled}
+            title={qrShareEnabled ? undefined : "QR sharing is off in Settings"}
+            onClick={() => onShareQr()}
           >
             <QrIcon size={13} />
-            <span>
-              Public bucket QR{publicCount > 0 ? ` (${publicCount})` : ""}
-            </span>
+            <span>Share by QR</span>
           </ActionButton>
           <ActionButton
             size="sm"
@@ -1793,6 +2060,7 @@ export function TransfersPage({
           options={[
             { value: "systems", label: t("transfers.tabSystems") },
             { value: "shares", label: t("transfers.tabMyShares") },
+            { value: "qr", label: "QR shares" },
             { value: "downloads", label: t("transfers.tabDownloads") },
           ]}
         />
@@ -1852,7 +2120,28 @@ export function TransfersPage({
         </section>
       )}
 
-      {/* ---- Tab 3: downloads / transfer history ---- */}
+      {/* ---- Tab 3: QR shares (live QR file share) ---- */}
+      {tab === "qr" && (
+        <section
+          className="dp-net"
+          role="tabpanel"
+          id="dp-fm-panel-qr"
+          aria-labelledby="dp-fm-tab-qr"
+          aria-label="QR shares"
+        >
+          <div className="dp-net-head">
+            <h3>Shared via QR</h3>
+            <span>
+              {qrInfo
+                ? `${qrInfo.sessions.length} approved session${qrInfo.sessions.length === 1 ? "" : "s"}`
+                : "No live share"}
+            </span>
+          </div>
+          {renderQrShares()}
+        </section>
+      )}
+
+      {/* ---- Tab 4: downloads / transfer history ---- */}
       {tab === "downloads" && (
       <section
         className="dp-net"

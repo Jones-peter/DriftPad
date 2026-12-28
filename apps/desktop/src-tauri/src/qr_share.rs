@@ -20,21 +20,21 @@
 //! approval together are the access control, so the URL must be
 //! treated like a password while live.
 //!
-//! Permissions are per session and host-granted: `file_sharing`
-//! (non-public downloads + upload), `public_files` (public-bucket
-//! downloads, read-only — never upload) and `input_device`
-//! (phone touchpad/keyboard/presentation remote). Mobile input is
-//! off by default everywhere: it needs the Settings ceiling
-//! (`allow_input`) plus a host grant for that device, is rate
-//! limited per session, and dies with the session — stopping or
-//! expiring the share (or revoking the session) releases any held
-//! keys/buttons through the input sink. A bucket share is a
-//! snapshot: it gathers the items marked public at start time;
-//! marking/unmarking items afterwards does not change a live
-//! share. Lifecycle events go to the `on_event` audit callback
+//! Approval is all-or-nothing for the picked files: an approved
+//! session can download them and, when the share allows it, upload
+//! files back. Lifecycle events go to the `on_event` audit callback
 //! (never the token, PIN, or file contents).
+//!
+//! A share can instead point at one item shared by another
+//! connected system (remote QR): this computer still generates the
+//! QR and approves the visitor, and only on the first approved
+//! download does it fetch the file (owner-prepared `.zip` for a
+//! folder) from the owner into a per-share temp cache, then serve
+//! it to the phone. Uploads on a remote share land on this
+//! computer, never on the owner. The cache is removed when the
+//! share stops, expires, or is replaced.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -43,12 +43,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Default share lifetime when options do not say otherwise.
 const DEFAULT_SHARE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Total size cap across all files in one share.
-const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// File-count cap for one share (keeps the landing page sane).
 const MAX_FILES: usize = 100;
 /// Request-head cap; anything larger is not a browser we serve.
@@ -61,58 +61,8 @@ const MAX_UPLOAD_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// PIN form body cap (a PIN is at most 8 digits).
 const MAX_PIN_BODY_BYTES: u64 = 4096;
-/// Input form body cap (a capped text send fits easily).
-const MAX_INPUT_BODY_BYTES: u64 = 4096;
-/// Per-session mobile-input rate limit (events per second).
-const MAX_INPUT_EVENTS_PER_SEC: usize = 120;
-/// Mobile-input text cap, in chars.
-const MAX_INPUT_TEXT_CHARS: usize = 200;
-/// Cursor/scroll delta clamp for one mobile-input event.
-const MAX_INPUT_DELTA: i32 = 500;
-/// Scroll tick clamp for one mobile-input event.
-const MAX_INPUT_SCROLL: i32 = 20;
 /// Session cookie name (path-scoped to one share's token).
 const SESSION_COOKIE: &str = "driftpad_qr_session";
-
-/// Per-session permissions the host grants a QR visitor.
-/// `file_sharing`: non-public downloads + upload. `public_files`:
-/// public-bucket downloads (read-only; upload is never granted by
-/// this). `input_device`: phone touchpad/keyboard/presentation
-/// remote. The frontend sends these back in
-/// `respond_qr_share_request`; the server clamps them (see
-/// [`QrPermissions::clamped`]) so a tampered client cannot exceed
-/// what the share allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct QrPermissions {
-    pub file_sharing: bool,
-    pub public_files: bool,
-    pub input_device: bool,
-}
-
-impl Default for QrPermissions {
-    /// File sharing on, public files and input off: input in
-    /// particular is never on unless the host grants it.
-    fn default() -> Self {
-        Self {
-            file_sharing: true,
-            public_files: false,
-            input_device: false,
-        }
-    }
-}
-
-impl QrPermissions {
-    /// Server-side ceiling clamp: public files only on a bucket
-    /// share, input only when the Settings ceiling allows it.
-    #[must_use]
-    pub(crate) fn clamped(self, bucket: bool, allow_input: bool) -> Self {
-        Self {
-            file_sharing: self.file_sharing,
-            public_files: self.public_files && bucket,
-            input_device: self.input_device && allow_input,
-        }
-    }
-}
 
 /// One live approved QR session, for the host UI. `id` is a short
 /// opaque handle for `revoke_qr_session` — deliberately NOT the
@@ -124,8 +74,8 @@ pub(crate) struct QrSessionInfo {
     pub device: String,
     pub browser: String,
     pub ip: String,
-    pub permissions: QrPermissions,
-    pub connected_at_unix_s: u64,
+    /// Unix seconds when this session was approved/issued.
+    pub approved_at_unix_s: u64,
 }
 
 /// What the frontend needs to render the QR code and countdown.
@@ -142,28 +92,18 @@ pub(crate) struct QrShareInfo {
     /// The PIN visitors must enter, when one is set (shown next to
     /// the QR code so the user can tell the visitor).
     pub pin: Option<String>,
-    /// Whether visitors must enter a PIN.
-    pub requires_pin: bool,
     /// Whether each visiting device needs approval on this computer.
-    pub approval_required: bool,
+    pub require_approval: bool,
     /// Whether approved visitors may upload files back.
     pub allow_upload: bool,
     /// Names of files received via upload so far (live).
     pub received_files: Vec<String>,
-    /// Devices currently waiting for approval (live).
-    pub pending_count: usize,
-    /// `true` for a public-bucket share (snapshot of the items
-    /// marked public when it started).
-    pub bucket: bool,
-    /// Files in the share marked public (bucket downloads).
-    pub public_file_count: usize,
-    /// Input ceiling for this share (Settings
-    /// `qr_mobile_input_enabled` at start): the approval popup
-    /// only offers the input toggle when this is `true`.
-    pub allow_input: bool,
-    /// Permissions toggles start from in the approval popup, and
-    /// what approval-off sessions get (already clamped).
-    pub default_permissions: QrPermissions,
+    /// Owner system label for a remote-item share (`None` for a
+    /// share of this computer's own picked files).
+    pub source_name: Option<String>,
+    /// Same label as `source_name`, under the owner naming the
+    /// Transfers UI uses.
+    pub owner_name: Option<String>,
     /// Live approved sessions (for display + revoke).
     pub sessions: Vec<QrSessionInfo>,
 }
@@ -181,98 +121,17 @@ pub(crate) struct QrPendingRequest {
     pub ip: String,
     /// Unix seconds when the device asked.
     pub requested_at_unix_s: u64,
-    /// Toggle starting point for this request (clamped defaults).
-    pub default_permissions: QrPermissions,
-    /// Whether the public-files toggle may be offered (bucket
-    /// share). The server clamps regardless.
-    pub allow_public_files: bool,
-    /// Whether the input-device toggle may be offered (Settings
-    /// ceiling). The server clamps regardless.
-    pub allow_input: bool,
-}
-
-/// Mouse button for a mobile-input click.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QrMouseButton {
-    Left,
-    Right,
-}
-
-/// Whitelisted special keys for mobile input (keyboard row +
-/// presentation remote). Anything else is rejected at parse time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QrSpecialKey {
-    Enter,
-    Backspace,
-    Escape,
-    Tab,
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    /// Presentation: previous slide.
-    PageUp,
-    /// Presentation: next slide.
-    PageDown,
-    /// Presentation: start slideshow.
-    F5,
-    /// Presentation: black screen (`B` in slideshow apps).
-    KeyB,
-}
-
-/// One validated mobile-input event from an approved phone.
-/// Deltas are already clamped and text already capped by
-/// `parse_input_form`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum QrInputEvent {
-    Move { dx: i32, dy: i32 },
-    Click { button: QrMouseButton },
-    Scroll { dx: i32, dy: i32 },
-    Text(String),
-    Key(QrSpecialKey),
-}
-
-/// Where validated mobile-input events go. Implemented in
-/// `lib.rs` over the native injection backend; tests use a
-/// recording fake. `Err` is shown to the phone as-is, so messages
-/// must be plain and safe (no paths/tokens).
-pub(crate) trait QrInputSink: Send + Sync {
-    fn input(&self, event: &QrInputEvent) -> Result<(), String>;
-    /// Release any held keys/buttons (share stopped/expired,
-    /// session revoked). Default: nothing held.
-    fn release_all(&self) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// Audit-worthy QR lifecycle event for the `on_event` callback.
-/// Carries device/IP/permissions only — never the token, PIN,
-/// file names/contents, or typed text.
+/// Carries device/IP/counts only — never the token, PIN, or file
+/// names/contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QrAuditEvent {
-    ShareStarted {
-        bucket: bool,
-        file_count: usize,
-        public_file_count: usize,
-    },
-    ApprovalGranted {
-        device: String,
-        ip: String,
-        permissions: QrPermissions,
-    },
-    Denied {
-        device: String,
-        ip: String,
-    },
-    Revoked {
-        device: String,
-        ip: String,
-    },
-    /// A session with input permission became live.
-    InputEnabled {
-        device: String,
-        ip: String,
-    },
+    ShareStarted { file_count: usize },
+    ApprovalGranted { device: String, ip: String },
+    Denied { device: String, ip: String },
+    Revoked { device: String, ip: String },
     ShareStopped,
     ShareExpired,
 }
@@ -295,22 +154,14 @@ pub(crate) struct QrShareOptions {
     /// Called when a new approval request appears (the command
     /// supplies one that opens the approval window).
     pub on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Public-bucket share: every file is marked public and
-    /// downloads need the `public_files` permission. Regular
-    /// shares pass `false` (files non-public, `file_sharing`).
-    pub bucket: bool,
-    /// Input ceiling from Settings (`qr_mobile_input_enabled`).
-    /// `false` (the default) means no session can get
-    /// `input_device`, whatever the host toggles.
-    pub allow_input: bool,
-    /// Toggle starting point / approval-off grant, clamped
-    /// against `bucket`/`allow_input` at start.
-    pub default_permissions: QrPermissions,
-    /// Mobile-input destination; `None` = input unavailable on
-    /// this computer (the phone gets a clear error, no panic).
-    pub input_sink: Option<Arc<dyn QrInputSink>>,
     /// Audit callback for lifecycle events (see [`QrAuditEvent`]).
     pub on_event: Option<Arc<dyn Fn(QrAuditEvent) + Send + Sync>>,
+    /// Owner system label for a remote-item share.
+    pub source_name: Option<String>,
+    /// Temp cache for fetched remote files; `None` = a per-share
+    /// folder under the OS temp dir. Removed on stop/expiry.
+    /// Tests point this at a temp folder.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for QrShareOptions {
@@ -322,11 +173,9 @@ impl std::fmt::Debug for QrShareOptions {
             .field("allow_upload", &self.allow_upload)
             .field("upload_dir", &self.upload_dir)
             .field("on_pending", &self.on_pending.is_some())
-            .field("bucket", &self.bucket)
-            .field("allow_input", &self.allow_input)
-            .field("default_permissions", &self.default_permissions)
-            .field("input_sink", &self.input_sink.is_some())
             .field("on_event", &self.on_event.is_some())
+            .field("source_name", &self.source_name)
+            .field("cache_dir", &self.cache_dir)
             .finish()
     }
 }
@@ -340,11 +189,9 @@ impl Default for QrShareOptions {
             allow_upload: true,
             upload_dir: None,
             on_pending: None,
-            bucket: false,
-            allow_input: false,
-            default_permissions: QrPermissions::default(),
-            input_sink: None,
             on_event: None,
+            source_name: None,
+            cache_dir: None,
         }
     }
 }
@@ -361,6 +208,16 @@ pub(crate) fn validate_pin(pin: &str) -> Result<(), String> {
     }
 }
 
+/// Fills `bytes` with OS entropy via `ring`'s `SystemRandom` — the
+/// same CSPRNG the rustls ring provider in `driftpad-net` uses for
+/// pairing nonces/codes, and already linked into this binary via
+/// rustls/quinn, so token/PIN entropy adds no new native
+/// dependency (or load-time DLL entrypoint) to the desktop binary.
+fn fill_random(bytes: &mut [u8]) -> Result<(), ()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    SystemRandom::new().fill(bytes).map_err(|_| ())
+}
+
 /// Generates a random 6-digit PIN (leading zeros kept).
 ///
 /// # Errors
@@ -368,8 +225,7 @@ pub(crate) fn validate_pin(pin: &str) -> Result<(), String> {
 pub(crate) fn generate_pin() -> Result<String, String> {
     loop {
         let mut bytes = [0u8; 4];
-        getrandom::fill(&mut bytes)
-            .map_err(|err| format!("could not generate a share PIN: {err}"))?;
+        fill_random(&mut bytes).map_err(|()| "could not generate a share PIN".to_owned())?;
         let value = u32::from_le_bytes(bytes);
         // Rejection-sample to avoid modulo bias.
         if value < 4_294_000_000 {
@@ -378,15 +234,61 @@ pub(crate) fn generate_pin() -> Result<String, String> {
     }
 }
 
+/// Fetches one remote shared item into `dest_dir` (blocking; runs
+/// on a connection thread after PIN + approval) and returns the
+/// fetched file's path plus its real saved name (a folder arrives
+/// as the owner's `<folder>.zip`). Errors are shown to the phone
+/// as-is, so they must be plain and safe (no paths/tokens).
+pub(crate) type QrRemoteFetch =
+    Arc<dyn Fn(&Path) -> Result<(PathBuf, String), String> + Send + Sync>;
+
+#[derive(Clone)]
+enum QrFileSource {
+    /// A file on this computer, validated at start.
+    Local(PathBuf),
+    /// An item on another connected system, fetched on first
+    /// approved download and cached for the share's lifetime.
+    Remote(QrRemoteFetch),
+}
+
+impl std::fmt::Debug for QrFileSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local(path) => f.debug_tuple("Local").field(path).finish(),
+            Self::Remote(_) => f.write_str("Remote(..)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct SharedFile {
-    path: PathBuf,
+pub(crate) struct SharedFile {
     /// Display name; folder files keep `folder/sub/file.txt` form.
     name: String,
+    /// Size in bytes; `0` = unknown until fetched (remote folder).
     size: u64,
-    /// Public-bucket file: download needs `public_files`
-    /// (read-only). Non-public needs `file_sharing`.
-    public: bool,
+    source: QrFileSource,
+}
+
+impl SharedFile {
+    pub(crate) fn local(path: PathBuf, name: String, size: u64) -> Self {
+        Self {
+            name,
+            size,
+            source: QrFileSource::Local(path),
+        }
+    }
+
+    pub(crate) fn remote(name: String, size: u64, fetch: QrRemoteFetch) -> Self {
+        Self {
+            name,
+            size,
+            source: QrFileSource::Remote(fetch),
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self.source, QrFileSource::Remote(_))
+    }
 }
 
 /// Server-side session, bound to the visitor it was issued to.
@@ -399,10 +301,7 @@ struct Session {
     public_id: String,
     device: String,
     browser: String,
-    permissions: QrPermissions,
-    connected_at_unix_s: u64,
-    /// Recent mobile-input event times (rate limit window).
-    input_times: VecDeque<Instant>,
+    approved_at_unix_s: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,8 +311,6 @@ enum RequestState {
     /// status poll collects its cookie.
     Approved {
         session_id: Option<String>,
-        /// Host-granted permissions, clamped at respond time.
-        permissions: QrPermissions,
     },
 }
 
@@ -441,6 +338,8 @@ struct RuntimeInner {
     /// Bytes received plus in-flight reservations.
     received_bytes: u64,
     next_request_id: u64,
+    /// Fetched remote files by index: `(cache path, saved name)`.
+    remote_cache: HashMap<usize, (PathBuf, String)>,
 }
 
 /// Everything the connection threads need for one share.
@@ -455,15 +354,15 @@ struct ShareRuntime {
     allow_upload: bool,
     upload_dir: PathBuf,
     on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
-    bucket: bool,
-    allow_input: bool,
-    /// Clamped at start; approval-off sessions get exactly this.
-    default_permissions: QrPermissions,
-    input_sink: Option<Arc<dyn QrInputSink>>,
     on_event: Option<Arc<dyn Fn(QrAuditEvent) + Send + Sync>>,
-    /// Set once the terminal audit event (stopped/expired) and
-    /// input release have fired, so stop/expiry/replace paths
-    /// cannot double-fire.
+    source_name: Option<String>,
+    /// Per-share temp cache for fetched remote files.
+    cache_dir: PathBuf,
+    /// Serializes remote fetches so two phones (or a retry) never
+    /// fetch the same item twice at once.
+    fetch_lock: Mutex<()>,
+    /// Set once the terminal audit event (stopped/expired) has
+    /// fired, so stop/expiry/replace paths cannot double-fire.
     terminal_sent: AtomicBool,
     inner: Mutex<RuntimeInner>,
 }
@@ -476,8 +375,6 @@ impl std::fmt::Debug for ShareRuntime {
             .field("requires_pin", &self.pin.is_some())
             .field("approval_required", &self.approval_required)
             .field("allow_upload", &self.allow_upload)
-            .field("bucket", &self.bucket)
-            .field("allow_input", &self.allow_input)
             .finish_non_exhaustive()
     }
 }
@@ -494,16 +391,16 @@ impl ShareRuntime {
     }
 
     /// Terminal transition (stopped by host/replaced, or
-    /// expired): release held input and audit exactly once.
-    /// Sessions die with the runtime either way, so mobile input
-    /// auto-offs here.
+    /// expired): audit exactly once. Sessions die with the
+    /// runtime either way.
     fn finish_terminal(&self, expired: bool) {
         if self.terminal_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(sink) = &self.input_sink {
-            let _ = sink.release_all();
-        }
+        // Best effort: a download still streaming from the cache
+        // may keep a file busy (Windows); the OS temp cleaner gets
+        // any remainder.
+        let _ = std::fs::remove_dir_all(&self.cache_dir);
         self.emit(if expired {
             QrAuditEvent::ShareExpired
         } else {
@@ -521,7 +418,7 @@ struct ActiveShare {
 
 impl ActiveShare {
     fn info(&self) -> QrShareInfo {
-        let (received_files, pending_count, sessions) = self
+        let (received_files, sessions) = self
             .runtime
             .inner
             .lock()
@@ -534,20 +431,11 @@ impl ActiveShare {
                         device: session.device.clone(),
                         browser: session.browser.clone(),
                         ip: session.ip.clone(),
-                        permissions: session.permissions,
-                        connected_at_unix_s: session.connected_at_unix_s,
+                        approved_at_unix_s: session.approved_at_unix_s,
                     })
                     .collect();
-                sessions.sort_by_key(|session| session.connected_at_unix_s);
-                (
-                    inner.received_files.clone(),
-                    inner
-                        .requests
-                        .iter()
-                        .filter(|r| r.state == RequestState::Pending)
-                        .count(),
-                    sessions,
-                )
+                sessions.sort_by_key(|session| session.approved_at_unix_s);
+                (inner.received_files.clone(), sessions)
             })
             .unwrap_or_default();
         QrShareInfo {
@@ -556,15 +444,11 @@ impl ActiveShare {
             file_count: self.runtime.files.len(),
             total_bytes: self.total_bytes,
             pin: self.runtime.pin.clone(),
-            requires_pin: self.runtime.pin.is_some(),
-            approval_required: self.runtime.approval_required,
+            require_approval: self.runtime.approval_required,
             allow_upload: self.runtime.allow_upload,
             received_files,
-            pending_count,
-            bucket: self.runtime.bucket,
-            public_file_count: self.runtime.files.iter().filter(|f| f.public).count(),
-            allow_input: self.runtime.allow_input,
-            default_permissions: self.runtime.default_permissions,
+            source_name: self.runtime.source_name.clone(),
+            owner_name: self.runtime.source_name.clone(),
             sessions,
         }
     }
@@ -592,10 +476,39 @@ impl QrShareState {
         paths: &[String],
         options: QrShareOptions,
     ) -> Result<QrShareInfo, String> {
+        let (files, total_bytes) = validate_paths(paths, MAX_TOTAL_BYTES)?;
+        self.start_files(files, total_bytes, options)
+    }
+
+    /// Starts a share over already-resolved `files` (local picked
+    /// files, or one remote item fetched lazily on first approved
+    /// download). Same replacement/expiry/approval rules as
+    /// [`Self::start`].
+    ///
+    /// # Errors
+    /// Human-readable reason: no files, caps exceeded, a bad PIN,
+    /// entropy or bind failure.
+    pub(crate) fn start_files(
+        &self,
+        files: Vec<SharedFile>,
+        total_bytes: u64,
+        options: QrShareOptions,
+    ) -> Result<QrShareInfo, String> {
         if let Some(pin) = &options.pin {
             validate_pin(pin)?;
         }
-        let (files, total_bytes) = validate_paths(paths, MAX_TOTAL_BYTES, options.bucket)?;
+        if files.is_empty() {
+            return Err("Choose at least one file or folder to share.".to_owned());
+        }
+        if files.len() > MAX_FILES {
+            return Err(format!("Share at most {MAX_FILES} files at a time."));
+        }
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "Shared files total more than {} GiB; share fewer or smaller files.",
+                MAX_TOTAL_BYTES / (1024 * 1024 * 1024)
+            ));
+        }
         let token = generate_token()?;
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|err| format!("could not open a LAN port for the QR share: {err}"))?;
@@ -619,13 +532,15 @@ impl QrShareState {
             allow_upload: options.allow_upload,
             upload_dir: options.upload_dir.unwrap_or_else(default_upload_dir),
             on_pending: options.on_pending,
-            bucket: options.bucket,
-            allow_input: options.allow_input,
-            default_permissions: options
-                .default_permissions
-                .clamped(options.bucket, options.allow_input),
-            input_sink: options.input_sink,
             on_event: options.on_event,
+            source_name: options.source_name,
+            cache_dir: options.cache_dir.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "driftpad-qr-cache-{}",
+                    generate_token().unwrap_or_default()
+                ))
+            }),
+            fetch_lock: Mutex::new(()),
             terminal_sent: AtomicBool::new(false),
             inner: Mutex::new(RuntimeInner::default()),
         });
@@ -648,9 +563,7 @@ impl QrShareState {
             old.runtime.finish_terminal(false);
         }
         runtime.emit(QrAuditEvent::ShareStarted {
-            bucket: runtime.bucket,
             file_count: runtime.files.len(),
-            public_file_count: runtime.files.iter().filter(|f| f.public).count(),
         });
         std::thread::Builder::new()
             .name("driftpad-qr-share".to_owned())
@@ -679,7 +592,7 @@ impl QrShareState {
         }
     }
 
-    /// The live share's info (with live received/pending counts),
+    /// The live share's info (with live received files/sessions),
     /// or `None` when none is running (an expired share is cleaned
     /// up and reported as `None`).
     pub(crate) fn status(&self) -> Option<QrShareInfo> {
@@ -714,26 +627,15 @@ impl QrShareState {
                 browser: r.browser.clone(),
                 ip: r.ip.clone(),
                 requested_at_unix_s: r.requested_at_unix_s,
-                default_permissions: runtime.default_permissions,
-                allow_public_files: runtime.bucket,
-                allow_input: runtime.allow_input,
             })
             .collect()
     }
 
-    /// Approves or denies one pending request. On approval the
-    /// host's `permissions` toggles are clamped server-side
-    /// (public files only on a bucket share, input only under the
-    /// Settings ceiling); `None` grants the share's clamped
-    /// defaults. Denied devices get no new request for the rest
-    /// of the share. Returns whether a pending request with `id`
-    /// was found.
-    pub(crate) fn respond(
-        &self,
-        id: u64,
-        approve: bool,
-        permissions: Option<QrPermissions>,
-    ) -> bool {
+    /// Approves or denies one pending request. Approval is
+    /// all-or-nothing for the picked files. Denied devices get no
+    /// new request for the rest of the share. Returns whether a
+    /// pending request with `id` was found.
+    pub(crate) fn respond(&self, id: u64, approve: bool) -> bool {
         let Some(runtime) = self.live_runtime() else {
             return false;
         };
@@ -749,18 +651,11 @@ impl QrShareState {
                 return false;
             };
             if approve {
-                let granted = permissions
-                    .unwrap_or(runtime.default_permissions)
-                    .clamped(runtime.bucket, runtime.allow_input);
                 let event = QrAuditEvent::ApprovalGranted {
                     device: inner.requests[index].device.clone(),
                     ip: inner.requests[index].ip.clone(),
-                    permissions: granted,
                 };
-                inner.requests[index].state = RequestState::Approved {
-                    session_id: None,
-                    permissions: granted,
-                };
+                inner.requests[index].state = RequestState::Approved { session_id: None };
                 event
             } else {
                 let request = inner.requests.remove(index);
@@ -779,8 +674,7 @@ impl QrShareState {
     /// Revokes one live session by its opaque host-facing id
     /// ([`QrSessionInfo::id`]): the session and its approval
     /// request are removed, so the device must ask and be
-    /// approved again (it is NOT denied permanently). Held input
-    /// is released when the session had input permission.
+    /// approved again (it is NOT denied permanently).
     /// Returns whether such a session existed.
     pub(crate) fn revoke_session(&self, id: &str) -> bool {
         let Some(runtime) = self.live_runtime() else {
@@ -804,18 +698,12 @@ impl QrShareState {
                     &request.state,
                     RequestState::Approved {
                         session_id: Some(existing),
-                        ..
                     } if existing == &session_id
                 )
             });
             session
         };
         if let Some(session) = revoked {
-            if session.permissions.input_device
-                && let Some(sink) = &runtime.input_sink
-            {
-                let _ = sink.release_all();
-            }
             runtime.emit(QrAuditEvent::Revoked {
                 device: session.device,
                 ip: session.ip,
@@ -861,8 +749,7 @@ fn now_unix_s() -> u64 {
 /// and session ids).
 fn generate_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| format!("could not generate a secure share token: {err}"))?;
+    fill_random(&mut bytes).map_err(|()| "could not generate a secure share token".to_owned())?;
     let mut token = String::with_capacity(32);
     for byte in bytes {
         let _ = write!(token, "{byte:02x}");
@@ -878,7 +765,6 @@ fn generate_token() -> Result<String, String> {
 fn validate_paths(
     paths: &[String],
     max_total_bytes: u64,
-    public: bool,
 ) -> Result<(Vec<SharedFile>, u64), String> {
     if paths.is_empty() {
         return Err("Choose at least one file or folder to share.".to_owned());
@@ -904,7 +790,6 @@ fn validate_paths(
                 canonical,
                 name,
                 metadata.len(),
-                public,
             )?;
         } else if metadata.is_dir() {
             let before = files.len();
@@ -914,7 +799,6 @@ fn validate_paths(
                 &mut files,
                 &mut total_bytes,
                 max_total_bytes,
-                public,
             )?;
             if files.len() == before {
                 return Err(format!("Folder is empty: {raw}"));
@@ -926,7 +810,6 @@ fn validate_paths(
     Ok((files, total_bytes))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_shared_file(
     files: &mut Vec<SharedFile>,
     total_bytes: &mut u64,
@@ -934,7 +817,6 @@ fn push_shared_file(
     path: PathBuf,
     name: String,
     size: u64,
-    public: bool,
 ) -> Result<(), String> {
     if files.len() >= MAX_FILES {
         return Err(format!("Share at most {MAX_FILES} files at a time."));
@@ -946,12 +828,7 @@ fn push_shared_file(
             max_total_bytes / (1024 * 1024 * 1024)
         ));
     }
-    files.push(SharedFile {
-        path,
-        name,
-        size,
-        public,
-    });
+    files.push(SharedFile::local(path, name, size));
     Ok(())
 }
 
@@ -964,7 +841,6 @@ fn collect_folder(
     files: &mut Vec<SharedFile>,
     total_bytes: &mut u64,
     max_total_bytes: u64,
-    public: bool,
 ) -> Result<(), String> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|err| format!("Could not read folder {}: {err}", dir.display()))?
@@ -981,14 +857,7 @@ fn collect_folder(
         let name = entry.file_name().to_string_lossy().into_owned();
         let display = format!("{display_prefix}/{name}");
         if file_type.is_dir() {
-            collect_folder(
-                &entry.path(),
-                &display,
-                files,
-                total_bytes,
-                max_total_bytes,
-                public,
-            )?;
+            collect_folder(&entry.path(), &display, files, total_bytes, max_total_bytes)?;
         } else if file_type.is_file() {
             let size = entry
                 .metadata()
@@ -1001,7 +870,6 @@ fn collect_folder(
                 entry.path(),
                 display,
                 size,
-                public,
             )?;
         }
     }
@@ -1071,7 +939,6 @@ enum Route<'a> {
     Pin { token: &'a str },
     Status { token: &'a str },
     Upload { token: &'a str },
-    Input { token: &'a str },
 }
 
 impl Route<'_> {
@@ -1081,21 +948,20 @@ impl Route<'_> {
             | Route::File { token, .. }
             | Route::Pin { token }
             | Route::Status { token }
-            | Route::Upload { token }
-            | Route::Input { token } => token,
+            | Route::Upload { token } => token,
         }
     }
 
     fn method(&self) -> &'static str {
         match self {
             Route::Landing { .. } | Route::File { .. } | Route::Status { .. } => "GET",
-            Route::Pin { .. } | Route::Upload { .. } | Route::Input { .. } => "POST",
+            Route::Pin { .. } | Route::Upload { .. } => "POST",
         }
     }
 }
 
 /// Parses `/s/<token>` plus `/f/<index>`, `/pin`, `/status`,
-/// `/upload`, `/input` (query stripped). Anything else — extra segments,
+/// `/upload` (query stripped). Anything else — extra segments,
 /// `..`, non-numeric index — is not a route and 404s.
 fn parse_route(target: &str) -> Option<Route<'_>> {
     let path = target.split(['?', '#']).next()?;
@@ -1109,7 +975,6 @@ fn parse_route(target: &str) -> Option<Route<'_>> {
         (Some("pin"), None, None) => Some(Route::Pin { token }),
         (Some("status"), None, None) => Some(Route::Status { token }),
         (Some("upload"), None, None) => Some(Route::Upload { token }),
-        (Some("input"), None, None) => Some(Route::Input { token }),
         (Some("f"), Some(index), None) => {
             if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -1259,70 +1124,52 @@ fn page_shell(title: &str, body: &str) -> String {
          .spin{{width:38px;height:38px;border:4px solid #cce5e1;border-top-color:#0f766e;border-radius:50%;margin:16px auto;animation:s 1s linear infinite}}\
          @keyframes s{{to{{transform:rotate(360deg)}}}}ul{{list-style:none;padding:0;margin:8px 0}}\
          li{{font-size:14px;padding:4px 0;word-break:break-all}}.note{{color:#6b8a85;font-size:13px;margin-top:18px}}\
-         .pad{{height:190px;border:1.5px dashed #8fb8b2;border-radius:14px;background:#eef6f5;display:flex;align-items:center;justify-content:center;color:#52706b;font-size:14px;touch-action:none;user-select:none;-webkit-user-select:none}}\
-         .row{{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}}.row .btn{{flex:1;padding:12px 8px}}         .btn.ghost{{background:#e6f0ee;color:#115e59}}input.text{{width:100%;padding:12px;border:1.5px solid #b9d4d0;border-radius:12px;font-size:16px;margin:8px 0}}\
          </style></head><body><main>\
          <header>{LOGO_SVG}<h1>DriftPad file share</h1></header>{body}</main></body></html>"
     )
 }
 
-/// Approved visitor page, sections gated by the session's
-/// permissions: `file_sharing` shows non-public downloads plus
-/// upload, `public_files` shows public-bucket downloads
-/// (read-only), `input_device` shows the touchpad/keyboard/
-/// presentation remote. The file route enforces the same split
-/// server-side; hiding a section is never the only check.
+/// Approved visitor page: the picked files plus, when allowed,
+/// the upload section. The file/upload routes re-check the
+/// session server-side; this page is never the only check.
 fn landing_html(
     token: &str,
     files: &[SharedFile],
     allow_upload: bool,
     expires_at_unix_s: u64,
-    permissions: QrPermissions,
+    source_name: Option<&str>,
 ) -> String {
-    let cards = |public: bool| {
-        let mut items = String::new();
-        for (index, file) in files.iter().enumerate().filter(|(_, f)| f.public == public) {
-            let _ = write!(
-                items,
-                "<div class=\"card file\"><div><div class=\"name\">{}</div>\
-                 <div class=\"size\">{}</div></div>\
-                 <a class=\"btn\" href=\"/s/{token}/f/{index}\" download>Download</a></div>",
-                html_escape(&file.name),
-                human_size(file.size),
-            );
-        }
-        items
-    };
     let mut sections = String::new();
-    if permissions.file_sharing {
-        let items = cards(false);
-        if !items.is_empty() {
-            let _ = write!(
-                sections,
-                "<h2>Shared files</h2><p class=\"sub\">Tap Download to save a file to this device.</p>{items}"
-            );
-        }
-        if allow_upload {
-            sections.push_str(&UPLOAD_SECTION.replace("__TOKEN__", token));
-        }
-    }
-    if permissions.public_files {
-        let items = cards(true);
-        if !items.is_empty() {
-            let _ = write!(
-                sections,
-                "<h2>Public files</h2><p class=\"sub\">Tap Download to save a file to this device.</p>{items}"
-            );
-        }
-    }
-    if permissions.input_device {
-        sections.push_str(&INPUT_SECTION.replace("__TOKEN__", token));
-    }
-    if sections.is_empty() {
-        sections.push_str(
-            "<div class=\"card center\"><p class=\"sub\">Nothing is shared with this device yet. \
-             Ask the DriftPad computer to allow file sharing, public files, or input.</p></div>",
+    let mut items = String::new();
+    for (index, file) in files.iter().enumerate() {
+        let _ = write!(
+            items,
+            "<div class=\"card file\"><div><div class=\"name\">{}</div>\
+             <div class=\"size\">{}</div></div>\
+             <a class=\"btn\" href=\"/s/{token}/f/{index}\" download>Download</a></div>",
+            html_escape(&file.name),
+            if file.is_remote() && file.size == 0 {
+                "Prepared when you download".to_owned()
+            } else {
+                human_size(file.size)
+            },
         );
+    }
+    if !items.is_empty() {
+        let intro = match source_name {
+            Some(owner) => format!(
+                "Shared from {}. Tap Download to save it to this device; the first download may take a moment while it is prepared.",
+                html_escape(owner)
+            ),
+            None => "Tap Download to save a file to this device.".to_owned(),
+        };
+        let _ = write!(
+            sections,
+            "<h2>Shared files</h2><p class=\"sub\">{intro}</p>{items}"
+        );
+    }
+    if allow_upload {
+        sections.push_str(&UPLOAD_SECTION.replace("__TOKEN__", token));
     }
     let remaining_min = expires_at_unix_s
         .saturating_sub(now_unix_s())
@@ -1364,97 +1211,6 @@ document.getElementById("up-btn").addEventListener("click",function(){
   }
   next(0);
 });
-</script>"#;
-
-/// Touchpad + keyboard + presentation remote, shown only to
-/// sessions with `input_device`. Every control POSTs form-encoded
-/// to `/input`; the server re-checks the permission per event.
-const INPUT_SECTION: &str = r#"<h2>Control this computer</h2><div class="card">
-<div class="pad" id="in-pad">Drag to move · tap to click · two fingers to scroll</div>
-<div class="row">
-<button class="btn" type="button" data-click="left">Left click</button>
-<button class="btn ghost" type="button" data-click="right">Right click</button>
-</div>
-<div class="row">
-<button class="btn ghost" type="button" data-scroll="3">Scroll up</button>
-<button class="btn ghost" type="button" data-scroll="-3">Scroll down</button>
-</div>
-<input class="text" id="in-text" type="text" maxlength="200" placeholder="Type text to send" autocomplete="off">
-<div class="row"><button class="btn" type="button" id="in-send">Send text</button></div>
-<div class="row">
-<button class="btn ghost" type="button" data-key="enter">Enter</button>
-<button class="btn ghost" type="button" data-key="backspace">⌫</button>
-<button class="btn ghost" type="button" data-key="escape">Esc</button>
-<button class="btn ghost" type="button" data-key="tab">Tab</button>
-</div>
-<div class="row">
-<button class="btn ghost" type="button" data-key="left">←</button>
-<button class="btn ghost" type="button" data-key="up">↑</button>
-<button class="btn ghost" type="button" data-key="down">↓</button>
-<button class="btn ghost" type="button" data-key="right">→</button>
-</div>
-<p class="err" id="in-err"></p></div>
-<h2>Presentation</h2><div class="card">
-<div class="row">
-<button class="btn ghost" type="button" data-key="pageup">‹ Prev slide</button>
-<button class="btn" type="button" data-key="pagedown">Next slide ›</button>
-</div>
-<div class="row">
-<button class="btn ghost" type="button" data-key="f5">Start (F5)</button>
-<button class="btn ghost" type="button" data-key="escape">End (Esc)</button>
-<button class="btn ghost" type="button" data-key="b">Black screen</button>
-</div></div>
-<script>
-var inToken="__TOKEN__";
-function sendInput(params){
-  var body=new URLSearchParams(params).toString();
-  fetch("/s/"+inToken+"/input",{method:"POST",credentials:"same-origin",
-    headers:{"Content-Type":"application/x-www-form-urlencoded"},body:body})
-    .then(function(r){
-      if(!r.ok){r.text().then(function(t){
-        document.getElementById("in-err").textContent=t||("Input failed ("+r.status+")");
-      });}else{document.getElementById("in-err").textContent="";}
-    })
-    .catch(function(){document.getElementById("in-err").textContent="Input failed: no connection.";});
-}
-document.querySelectorAll("[data-click]").forEach(function(b){
-  b.addEventListener("click",function(){sendInput({type:"click",button:b.dataset.click});});
-});
-document.querySelectorAll("[data-scroll]").forEach(function(b){
-  b.addEventListener("click",function(){sendInput({type:"scroll",dy:b.dataset.scroll});});
-});
-document.querySelectorAll("[data-key]").forEach(function(b){
-  b.addEventListener("click",function(){sendInput({type:"key",key:b.dataset.key});});
-});
-document.getElementById("in-send").addEventListener("click",function(){
-  var input=document.getElementById("in-text");
-  if(input.value){sendInput({type:"text",text:input.value});input.value="";}
-});
-var pad=document.getElementById("in-pad"),last=null,startAt=0,moved=0,scrollAcc=0;
-pad.addEventListener("touchstart",function(e){
-  e.preventDefault();
-  var t=e.touches[0];last={x:t.clientX,y:t.clientY};
-  startAt=Date.now();moved=0;scrollAcc=0;
-},{passive:false});
-pad.addEventListener("touchmove",function(e){
-  e.preventDefault();
-  if(!last){return;}
-  var t=e.touches[0],dx=t.clientX-last.x,dy=t.clientY-last.y;
-  last={x:t.clientX,y:t.clientY};moved+=Math.abs(dx)+Math.abs(dy);
-  if(e.touches.length>=2){
-    scrollAcc+=dy;
-    if(Math.abs(scrollAcc)>=24){
-      sendInput({type:"scroll",dy:String(scrollAcc>0?1:-1)});scrollAcc=0;
-    }
-  }else if(dx||dy){
-    sendInput({type:"move",dx:String(Math.round(dx*1.6)),dy:String(Math.round(dy*1.6))});
-  }
-},{passive:false});
-pad.addEventListener("touchend",function(e){
-  e.preventDefault();
-  if(Date.now()-startAt<250&&moved<12){sendInput({type:"click",button:"left"});}
-  last=null;
-},{passive:false});
 </script>"#;
 
 /// PIN entry page. `error` shows one generic message (never says
@@ -1577,8 +1333,8 @@ fn accept_loop(listener: TcpListener, runtime: &Arc<ShareRuntime>) {
         }
     }
     // Listener drops here: the port closes on stop/expiry.
-    // Expiry (not host stop) is audited and held input released
-    // even if nobody polls status again.
+    // Expiry (not host stop) is audited even if nobody polls
+    // status again.
     runtime.finish_terminal(Instant::now() >= runtime.expires_at);
 }
 
@@ -1609,14 +1365,8 @@ struct Visitor {
 
 /// Outcome of admitting a visitor past the PIN gate.
 enum Admit {
-    /// Issue/re-issue this session cookie and show the page for
-    /// these permissions. `input_started` = this admission created
-    /// a live input session (audit it once, outside the lock).
-    Session {
-        session_id: String,
-        permissions: QrPermissions,
-        input_started: bool,
-    },
+    /// Issue/re-issue this session cookie and show the files page.
+    Session { session_id: String },
     /// Waiting on approval; `created` = a new request appeared
     /// (fire the approval-window callback).
     Pending { created: bool },
@@ -1672,33 +1422,26 @@ fn handle_connection(mut stream: TcpStream, runtime: &ShareRuntime) {
         Route::Pin { .. } => handle_pin(&mut stream, runtime, request, &visitor),
         Route::Status { .. } => handle_status(&mut stream, runtime, &request, &visitor),
         Route::File { index, .. } => {
-            let Some(permissions) = session_permissions(runtime, &request, &visitor) else {
+            if !has_valid_session(runtime, &request, &visitor) {
                 respond_text(&mut stream, "401 Unauthorized", "Session required");
                 return;
-            };
-            match runtime.files.get(index) {
-                // Public files are read-only downloads under
-                // `public_files`; non-public need `file_sharing`.
-                // Neither permission substitutes for the other.
-                Some(file)
-                    if if file.public {
-                        permissions.public_files
-                    } else {
-                        permissions.file_sharing
-                    } =>
-                {
-                    serve_file(&mut stream, file);
+            }
+            if index >= runtime.files.len() {
+                respond_text(&mut stream, "404 Not Found", "Not found");
+                return;
+            }
+            match resolve_file(runtime, index) {
+                Ok((path, name, size)) => serve_file(&mut stream, &path, &name, size),
+                Err(message) => {
+                    // Owner offline / unshared / fetch failed: a
+                    // clean page, and a later retry can succeed
+                    // (failures are never cached).
+                    let body = message_html("Download unavailable", &message);
+                    respond_html(&mut stream, "503 Service Unavailable", &body, None);
                 }
-                Some(_) => respond_text(
-                    &mut stream,
-                    "403 Forbidden",
-                    "This device does not have permission for that file",
-                ),
-                None => respond_text(&mut stream, "404 Not Found", "Not found"),
             }
         }
         Route::Upload { .. } => handle_upload(&mut stream, runtime, request, &visitor),
-        Route::Input { .. } => handle_input(&mut stream, runtime, request, &visitor),
     }
 }
 
@@ -1708,8 +1451,8 @@ fn handle_landing(
     request: &Request,
     visitor: &Visitor,
 ) {
-    if let Some(permissions) = session_permissions(runtime, request, visitor) {
-        respond_files_page(stream, runtime, None, permissions);
+    if has_valid_session(runtime, request, visitor) {
+        respond_files_page(stream, runtime, None);
         return;
     }
     if is_denied(runtime, visitor) {
@@ -1796,13 +1539,7 @@ fn handle_status(
     }
     // An approved request collects its session cookie here.
     match collect_approved_session(runtime, visitor) {
-        Some((session_id, input_started)) => {
-            if input_started {
-                runtime.emit(QrAuditEvent::InputEnabled {
-                    device: visitor.device.clone(),
-                    ip: visitor.ip.clone(),
-                });
-            }
+        Some(session_id) => {
             let cookie = session_cookie(runtime, &session_id);
             respond_json(stream, "200 OK", "{\"state\":\"approved\"}", Some(&cookie));
         }
@@ -1814,19 +1551,9 @@ fn handle_status(
 /// renders the right page: files + cookie, waiting, or denied.
 fn admit_and_respond(stream: &mut TcpStream, runtime: &ShareRuntime, visitor: &Visitor) {
     match admit(runtime, visitor) {
-        Admit::Session {
-            session_id,
-            permissions,
-            input_started,
-        } => {
-            if input_started {
-                runtime.emit(QrAuditEvent::InputEnabled {
-                    device: visitor.device.clone(),
-                    ip: visitor.ip.clone(),
-                });
-            }
+        Admit::Session { session_id } => {
             let cookie = session_cookie(runtime, &session_id);
-            respond_files_page(stream, runtime, Some(&cookie), permissions);
+            respond_files_page(stream, runtime, Some(&cookie));
         }
         Admit::Pending { created } => {
             if created && let Some(on_pending) = &runtime.on_pending {
@@ -1858,17 +1585,10 @@ fn admit(runtime: &ShareRuntime, visitor: &Visitor) -> Admit {
     {
         return match &inner.requests[index].state {
             RequestState::Pending => Admit::Pending { created: false },
-            RequestState::Approved { permissions, .. } => {
-                let permissions = *permissions;
-                match issue_session(&mut inner, index, visitor) {
-                    Some((session_id, created)) => Admit::Session {
-                        session_id,
-                        permissions,
-                        input_started: created && permissions.input_device,
-                    },
-                    None => Admit::Denied,
-                }
-            }
+            RequestState::Approved { .. } => match issue_session(&mut inner, index, visitor) {
+                Some(session_id) => Admit::Session { session_id },
+                None => Admit::Denied,
+            },
         };
     }
     if runtime.approval_required {
@@ -1885,73 +1605,49 @@ fn admit(runtime: &ShareRuntime, visitor: &Visitor) -> Admit {
         });
         Admit::Pending { created: true }
     } else {
-        // Approval off: the session gets the share's clamped
-        // default permissions — never more.
-        let permissions = runtime.default_permissions;
-        match new_session(&mut inner, visitor, permissions) {
-            Some(session_id) => Admit::Session {
-                session_id,
-                permissions,
-                input_started: permissions.input_device,
-            },
+        // Approval off: issue a session immediately.
+        match new_session(&mut inner, visitor) {
+            Some(session_id) => Admit::Session { session_id },
             None => Admit::Denied,
         }
     }
 }
 
 /// If this visitor's request was approved, returns its session id
-/// (creating the session on first collect) plus whether this
-/// collect created a live input session.
-fn collect_approved_session(runtime: &ShareRuntime, visitor: &Visitor) -> Option<(String, bool)> {
+/// (creating the session on first collect).
+fn collect_approved_session(runtime: &ShareRuntime, visitor: &Visitor) -> Option<String> {
     let mut inner = runtime.inner.lock().ok()?;
     let index = inner.requests.iter().position(|r| {
         r.ip == visitor.ip
             && r.ua_hash == visitor.ua_hash
             && matches!(r.state, RequestState::Approved { .. })
     })?;
-    let input = matches!(
-        &inner.requests[index].state,
-        RequestState::Approved { permissions, .. } if permissions.input_device
-    );
-    let (session_id, created) = issue_session(&mut inner, index, visitor)?;
-    Some((session_id, created && input))
+    issue_session(&mut inner, index, visitor)
 }
 
-/// Returns the approved request's session (and whether it was
-/// newly created), binding it on first use; a stored session that
-/// no longer exists (or is bound elsewhere) is replaced. The
-/// session carries the permissions granted at respond time.
-fn issue_session(
-    inner: &mut RuntimeInner,
-    index: usize,
-    visitor: &Visitor,
-) -> Option<(String, bool)> {
+/// Returns the approved request's session, binding it on first
+/// use; a stored session that no longer exists (or is bound
+/// elsewhere) is replaced.
+fn issue_session(inner: &mut RuntimeInner, index: usize, visitor: &Visitor) -> Option<String> {
     let RequestState::Approved {
         session_id: existing,
-        permissions,
     } = &inner.requests[index].state
     else {
         return None;
     };
-    let permissions = *permissions;
     if let Some(existing) = existing
         && session_valid(inner, existing, &visitor.ip, visitor.ua_hash)
     {
-        return Some((existing.clone(), false));
+        return Some(existing.clone());
     }
-    let session_id = new_session(inner, visitor, permissions)?;
+    let session_id = new_session(inner, visitor)?;
     inner.requests[index].state = RequestState::Approved {
         session_id: Some(session_id.clone()),
-        permissions,
     };
-    Some((session_id, true))
+    Some(session_id)
 }
 
-fn new_session(
-    inner: &mut RuntimeInner,
-    visitor: &Visitor,
-    permissions: QrPermissions,
-) -> Option<String> {
+fn new_session(inner: &mut RuntimeInner, visitor: &Visitor) -> Option<String> {
     let session_id = generate_token().ok()?;
     // Short opaque host-facing id (revoke handle), unique among
     // live sessions; unrelated to the cookie value.
@@ -1973,9 +1669,7 @@ fn new_session(
             public_id,
             device: visitor.device.clone(),
             browser: visitor.browser.clone(),
-            permissions,
-            connected_at_unix_s: now_unix_s(),
-            input_times: VecDeque::new(),
+            approved_at_unix_s: now_unix_s(),
         },
     );
     Some(session_id)
@@ -1990,21 +1684,16 @@ fn session_valid(inner: &RuntimeInner, session_id: &str, ip: &str, ua_hash: u64)
         .is_some_and(|s| s.ip == ip && s.ua_hash == ua_hash)
 }
 
+/// Whether the request's cookie resolves to a session bound to
+/// this IP + UA.
 fn has_valid_session(runtime: &ShareRuntime, request: &Request, visitor: &Visitor) -> bool {
-    session_permissions(runtime, request, visitor).is_some()
-}
-
-/// The permissions of the request's session, when the cookie
-/// resolves to a session bound to this IP + UA.
-fn session_permissions(
-    runtime: &ShareRuntime,
-    request: &Request,
-    visitor: &Visitor,
-) -> Option<QrPermissions> {
-    let session_id = cookie_value(request, SESSION_COOKIE)?;
-    let inner = runtime.inner.lock().ok()?;
-    let session = inner.sessions.get(&session_id)?;
-    (session.ip == visitor.ip && session.ua_hash == visitor.ua_hash).then_some(session.permissions)
+    let Some(session_id) = cookie_value(request, SESSION_COOKIE) else {
+        return false;
+    };
+    runtime
+        .inner
+        .lock()
+        .is_ok_and(|inner| session_valid(&inner, &session_id, &visitor.ip, visitor.ua_hash))
 }
 
 fn cookie_value(request: &Request, name: &str) -> Option<String> {
@@ -2047,18 +1736,13 @@ fn session_cookie(runtime: &ShareRuntime, session_id: &str) -> String {
     )
 }
 
-fn respond_files_page(
-    stream: &mut TcpStream,
-    runtime: &ShareRuntime,
-    cookie: Option<&str>,
-    permissions: QrPermissions,
-) {
+fn respond_files_page(stream: &mut TcpStream, runtime: &ShareRuntime, cookie: Option<&str>) {
     let body = landing_html(
         &runtime.token,
         &runtime.files,
         runtime.allow_upload,
         runtime.expires_at_unix_s,
-        permissions,
+        runtime.source_name.as_deref(),
     );
     respond_html(stream, "200 OK", &body, cookie);
 }
@@ -2097,171 +1781,6 @@ fn respond_redirect(stream: &mut TcpStream, runtime: &ShareRuntime, cookie: Opti
     );
 }
 
-/// Mobile-input endpoint: form-encoded POST, approved session
-/// with `input_device` required, per-session rate limit, then
-/// the validated event goes to the sink. Unsupported platform /
-/// missing sink is a clear 503 to the phone, never a panic.
-fn handle_input(
-    stream: &mut TcpStream,
-    runtime: &ShareRuntime,
-    request: Request,
-    visitor: &Visitor,
-) {
-    let Some(session_id) = cookie_value(&request, SESSION_COOKIE) else {
-        respond_text(stream, "401 Unauthorized", "Session required");
-        return;
-    };
-    // Permission + rate check under one lock, bound to IP + UA
-    // like every other session use.
-    let verdict = runtime.inner.lock().map(|mut inner| {
-        let Some(session) = inner.sessions.get_mut(&session_id) else {
-            return Err(("401 Unauthorized", "Session required"));
-        };
-        if session.ip != visitor.ip || session.ua_hash != visitor.ua_hash {
-            return Err(("401 Unauthorized", "Session required"));
-        }
-        if !session.permissions.input_device {
-            return Err((
-                "403 Forbidden",
-                "Input control is not allowed for this device",
-            ));
-        }
-        if !check_input_rate(session, Instant::now()) {
-            return Err(("429 Too Many Requests", "Input is too fast; slow down"));
-        }
-        Ok(())
-    });
-    match verdict {
-        Ok(Ok(())) => {}
-        Ok(Err((status, message))) => {
-            respond_text(stream, status, message);
-            return;
-        }
-        Err(_) => {
-            respond_text(stream, "500 Internal Server Error", "Input unavailable");
-            return;
-        }
-    }
-    let Some(body) = read_small_body(stream, &request, MAX_INPUT_BODY_BYTES) else {
-        return; // read_small_body already responded
-    };
-    let event = match parse_input_form(&String::from_utf8_lossy(&body)) {
-        Ok(event) => event,
-        Err(message) => {
-            respond_text(stream, "400 Bad Request", &message);
-            return;
-        }
-    };
-    let Some(sink) = &runtime.input_sink else {
-        respond_text(
-            stream,
-            "503 Service Unavailable",
-            "Input control is not available on this computer.",
-        );
-        return;
-    };
-    match sink.input(&event) {
-        Ok(()) => respond_json(stream, "200 OK", "{\"ok\":true}", None),
-        Err(message) => respond_text(stream, "503 Service Unavailable", &message),
-    }
-}
-
-/// Sliding-window rate limit: at most
-/// [`MAX_INPUT_EVENTS_PER_SEC`] events in any 1-second window
-/// per session. Records the event when allowed.
-fn check_input_rate(session: &mut Session, now: Instant) -> bool {
-    while session
-        .input_times
-        .front()
-        .is_some_and(|oldest| now.duration_since(*oldest) >= Duration::from_secs(1))
-    {
-        session.input_times.pop_front();
-    }
-    if session.input_times.len() >= MAX_INPUT_EVENTS_PER_SEC {
-        return false;
-    }
-    session.input_times.push_back(now);
-    true
-}
-
-/// Parses one form-encoded mobile-input event:
-/// `type=move&dx=&dy=`, `type=click&button=left|right`,
-/// `type=scroll&dx=&dy=`, `type=text&text=`,
-/// `type=key&key=enter|backspace|escape|tab|up|down|left|right|
-/// pageup|pagedown|f5|b`. Deltas clamp, text caps at
-/// [`MAX_INPUT_TEXT_CHARS`] chars, everything else is rejected.
-///
-/// # Errors
-/// Plain message for the phone.
-fn parse_input_form(body: &str) -> Result<QrInputEvent, String> {
-    let field = |key: &str| {
-        body.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (percent_decode(k) == key).then(|| percent_decode(v))
-        })
-    };
-    let delta = |key: &str, clamp: i32| -> Result<i32, String> {
-        match field(key) {
-            None => Ok(0),
-            Some(raw) => raw
-                .trim()
-                .parse::<i32>()
-                .map(|value| value.clamp(-clamp, clamp))
-                .map_err(|_| format!("Bad {key} value.")),
-        }
-    };
-    match field("type").as_deref() {
-        Some("move") => Ok(QrInputEvent::Move {
-            dx: delta("dx", MAX_INPUT_DELTA)?,
-            dy: delta("dy", MAX_INPUT_DELTA)?,
-        }),
-        Some("scroll") => Ok(QrInputEvent::Scroll {
-            dx: delta("dx", MAX_INPUT_SCROLL)?,
-            dy: delta("dy", MAX_INPUT_SCROLL)?,
-        }),
-        Some("click") => match field("button").as_deref() {
-            Some("left") => Ok(QrInputEvent::Click {
-                button: QrMouseButton::Left,
-            }),
-            Some("right") => Ok(QrInputEvent::Click {
-                button: QrMouseButton::Right,
-            }),
-            _ => Err("Unknown mouse button.".to_owned()),
-        },
-        Some("text") => {
-            let text: String = field("text")
-                .unwrap_or_default()
-                .chars()
-                .take(MAX_INPUT_TEXT_CHARS)
-                .collect();
-            if text.is_empty() {
-                Err("No text to send.".to_owned())
-            } else {
-                Ok(QrInputEvent::Text(text))
-            }
-        }
-        Some("key") => {
-            let key = match field("key").as_deref() {
-                Some("enter") => QrSpecialKey::Enter,
-                Some("backspace") => QrSpecialKey::Backspace,
-                Some("escape" | "esc") => QrSpecialKey::Escape,
-                Some("tab") => QrSpecialKey::Tab,
-                Some("up") => QrSpecialKey::ArrowUp,
-                Some("down") => QrSpecialKey::ArrowDown,
-                Some("left") => QrSpecialKey::ArrowLeft,
-                Some("right") => QrSpecialKey::ArrowRight,
-                Some("pageup") => QrSpecialKey::PageUp,
-                Some("pagedown") => QrSpecialKey::PageDown,
-                Some("f5") => QrSpecialKey::F5,
-                Some("b") => QrSpecialKey::KeyB,
-                _ => return Err("That key is not allowed.".to_owned()),
-            };
-            Ok(QrInputEvent::Key(key))
-        }
-        _ => Err("Unknown input type.".to_owned()),
-    }
-}
-
 /// Upload endpoint: raw file body, streamed to disk. Requires an
 /// approved session, an explicit Content-Length (chunked is
 /// refused with 411), and respects per-file/total caps.
@@ -2279,18 +1798,8 @@ fn handle_upload(
         );
         return;
     }
-    let Some(permissions) = session_permissions(runtime, &request, visitor) else {
+    if !has_valid_session(runtime, &request, visitor) {
         respond_text(stream, "401 Unauthorized", "Session required");
-        return;
-    };
-    // Upload is part of file sharing only: a public-files-only
-    // session is read-only and can never upload.
-    if !permissions.file_sharing {
-        respond_text(
-            stream,
-            "403 Forbidden",
-            "Uploads need file-sharing permission for this device",
-        );
         return;
     }
     if request.header("transfer-encoding").is_some() {
@@ -2635,15 +2144,84 @@ fn respond_json(stream: &mut TcpStream, status: &str, body: &str, cookie: Option
     }
 }
 
-fn serve_file(stream: &mut TcpStream, file: &SharedFile) {
-    let Ok(mut handle) = std::fs::File::open(&file.path) else {
+/// Resolves one share index to a servable local file:
+/// `(path, download name, size hint)`. Remote items are fetched
+/// from their owner on first use (serialized, then cached for the
+/// share's lifetime); a fetch failure is returned for a clean
+/// error page and is not cached, so a retry after the owner
+/// reconnects can succeed.
+fn resolve_file(runtime: &ShareRuntime, index: usize) -> Result<(PathBuf, String, u64), String> {
+    let file = &runtime.files[index];
+    let fetch = match &file.source {
+        QrFileSource::Local(path) => return Ok((path.clone(), file.name.clone(), file.size)),
+        QrFileSource::Remote(fetch) => Arc::clone(fetch),
+    };
+    let cached = |runtime: &ShareRuntime| {
+        runtime
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.remote_cache.get(&index).cloned())
+    };
+    if let Some((path, name)) = cached(runtime) {
+        let size = std::fs::metadata(&path).map_or(file.size, |m| m.len());
+        return Ok((path, name, size));
+    }
+    let _fetch_guard = runtime
+        .fetch_lock
+        .lock()
+        .map_err(|_| "Download is unavailable right now. Try again.".to_owned())?;
+    if let Some((path, name)) = cached(runtime) {
+        let size = std::fs::metadata(&path).map_or(file.size, |m| m.len());
+        return Ok((path, name, size));
+    }
+    if !runtime.is_live() {
+        return Err("This share has expired. Ask for a new QR code.".to_owned());
+    }
+    std::fs::create_dir_all(&runtime.cache_dir)
+        .map_err(|err| format!("Could not prepare the download: {err}"))?;
+    let (path, name) = fetch(&runtime.cache_dir)?;
+    // The fetch is internal plumbing, but never serve outside the
+    // per-share cache whatever it returned.
+    let canonical_cache = runtime
+        .cache_dir
+        .canonicalize()
+        .map_err(|err| format!("Could not prepare the download: {err}"))?;
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|_| "The sharing system sent no file. Try again.".to_owned())?;
+    if !canonical_path.starts_with(&canonical_cache) {
+        return Err("The sharing system sent an invalid file.".to_owned());
+    }
+    let size = std::fs::metadata(&canonical_path).map_or(0, |m| m.len());
+    if size > MAX_TOTAL_BYTES {
+        let _ = std::fs::remove_file(&canonical_path);
+        return Err(format!(
+            "That item is larger than the {} GiB QR share limit.",
+            MAX_TOTAL_BYTES / (1024 * 1024 * 1024)
+        ));
+    }
+    if !runtime.is_live() {
+        let _ = std::fs::remove_dir_all(&runtime.cache_dir);
+        return Err("This share has expired. Ask for a new QR code.".to_owned());
+    }
+    if let Ok(mut inner) = runtime.inner.lock() {
+        inner
+            .remote_cache
+            .insert(index, (canonical_path.clone(), name.clone()));
+    }
+    Ok((canonical_path, name, size))
+}
+
+fn serve_file(stream: &mut TcpStream, path: &Path, name: &str, size_hint: u64) {
+    let Ok(mut handle) = std::fs::File::open(path) else {
         respond_text(stream, "404 Not Found", "Not found");
         return;
     };
     // Length from the opened file (not the start-time size) so the
     // header matches what is streamed even if it changed since.
-    let size = handle.metadata().map_or(file.size, |m| m.len());
-    let disposition = content_disposition(&file.name);
+    let size = handle.metadata().map_or(size_hint, |m| m.len());
+    let disposition = content_disposition(name);
     if !write_headers(
         stream,
         "200 OK",
@@ -2664,11 +2242,10 @@ fn serve_file(stream: &mut TcpStream, file: &SharedFile) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        QrAuditEvent, QrInputEvent, QrInputSink, QrMouseButton, QrPermissions, QrShareOptions,
-        QrShareState, QrSpecialKey, Route, RuntimeInner, Session, SharedFile, check_input_rate,
+        QrAuditEvent, QrShareOptions, QrShareState, Route, RuntimeInner, Session, SharedFile,
         constant_time_eq, content_disposition, generate_pin, generate_token, html_escape,
-        landing_html, parse_input_form, parse_route, parse_user_agent, sanitize_filename,
-        session_valid, ua_hash, validate_paths, validate_pin,
+        landing_html, parse_route, parse_user_agent, sanitize_filename, session_valid, ua_hash,
+        validate_paths, validate_pin,
     };
     use std::io::{Read, Write};
     use std::path::PathBuf;
@@ -2702,11 +2279,9 @@ mod tests {
             allow_upload: true,
             upload_dir: Some(temp_dir(&format!("{tag}-uploads"))),
             on_pending: None,
-            bucket: false,
-            allow_input: false,
-            default_permissions: QrPermissions::default(),
-            input_sink: None,
             on_event: None,
+            source_name: None,
+            cache_dir: None,
         }
     }
 
@@ -2798,10 +2373,6 @@ mod tests {
             parse_route("/s/tok/upload?name=a.txt"),
             Some(Route::Upload { token: "tok" })
         );
-        assert_eq!(
-            parse_route("/s/tok/input"),
-            Some(Route::Input { token: "tok" })
-        );
         for bad in [
             "/",
             "/s/",
@@ -2811,6 +2382,7 @@ mod tests {
             "/s/tok/f/0/../../etc/passwd",
             "/s/tok/extra",
             "/s/tok/pin/extra",
+            "/s/tok/input",
             "/etc/passwd",
             "s/tok",
         ] {
@@ -2860,18 +2432,17 @@ mod tests {
 
     #[test]
     fn validate_paths_rejects_empty_missing_empty_folder_and_over_cap() {
-        assert!(validate_paths(&[], 1024, false).is_err());
-        assert!(validate_paths(&["/definitely/not/here.bin".to_owned()], 1024, false).is_err());
+        assert!(validate_paths(&[], 1024).is_err());
+        assert!(validate_paths(&["/definitely/not/here.bin".to_owned()], 1024).is_err());
         let empty = temp_dir("empty-folder");
-        assert!(validate_paths(&[empty.to_string_lossy().into_owned()], 1024, false).is_err());
+        assert!(validate_paths(&[empty.to_string_lossy().into_owned()], 1024).is_err());
         let path = temp_file("cap", "big.bin", &[0u8; 64]);
         let raw = path.to_string_lossy().into_owned();
-        assert!(validate_paths(std::slice::from_ref(&raw), 32, false).is_err());
-        let (files, total) = validate_paths(&[raw], 1024, true).unwrap();
+        assert!(validate_paths(std::slice::from_ref(&raw), 32).is_err());
+        let (files, total) = validate_paths(&[raw], 1024).unwrap();
         assert_eq!(total, 64);
         assert_eq!(files[0].name, "big.bin");
         assert_eq!(files[0].size, 64);
-        assert!(files[0].public);
     }
 
     #[test]
@@ -2884,7 +2455,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", folder.join("link.txt")).unwrap();
         let (files, total) =
-            validate_paths(&[folder.to_string_lossy().into_owned()], 1024, false).unwrap();
+            validate_paths(&[folder.to_string_lossy().into_owned()], 1024).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["photos/a.txt", "photos/sub/b.txt"]);
         assert_eq!(total, 5);
@@ -2892,63 +2463,19 @@ mod tests {
 
     #[test]
     fn landing_html_escapes_names_links_by_index_and_gates_upload() {
-        let files = vec![SharedFile {
-            path: PathBuf::from("/tmp/x"),
-            name: "<script>\"a\"&'b'.txt".to_owned(),
-            size: 2048,
-            public: false,
-        }];
-        let html = landing_html(
-            "tok123",
-            &files,
-            true,
-            super::now_unix_s() + 600,
-            QrPermissions::default(),
-        );
+        let files = vec![SharedFile::local(
+            PathBuf::from("/tmp/x"),
+            "<script>\"a\"&'b'.txt".to_owned(),
+            2048,
+        )];
+        let html = landing_html("tok123", &files, true, super::now_unix_s() + 600, None);
         assert!(html.contains("&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;.txt"));
         assert!(!html.contains("<script>\"a\""));
         assert!(html.contains("href=\"/s/tok123/f/0\""));
         assert!(html.contains("2.0 KiB"));
         assert!(html.contains("Send files back"));
-        let no_upload = landing_html(
-            "tok123",
-            &files,
-            false,
-            super::now_unix_s() + 600,
-            QrPermissions::default(),
-        );
+        let no_upload = landing_html("tok123", &files, false, super::now_unix_s() + 600, None);
         assert!(!no_upload.contains("Send files back"));
-        // No permissions: no file cards, no upload, no input pad.
-        let none = landing_html(
-            "tok123",
-            &files,
-            true,
-            super::now_unix_s() + 600,
-            QrPermissions {
-                file_sharing: false,
-                public_files: false,
-                input_device: false,
-            },
-        );
-        assert!(!none.contains("/f/0") && !none.contains("Send files back"));
-        assert!(!none.contains("Control this computer"));
-        assert!(none.contains("Nothing is shared"));
-        // Input permission shows touchpad + presentation remote.
-        let input = landing_html(
-            "tok123",
-            &files,
-            true,
-            super::now_unix_s() + 600,
-            QrPermissions {
-                file_sharing: false,
-                public_files: false,
-                input_device: true,
-            },
-        );
-        assert!(input.contains("Control this computer"));
-        assert!(input.contains("Presentation"));
-        assert!(input.contains("data-key=\"pagedown\""));
-        assert!(!input.contains("/f/0"));
         assert_eq!(html_escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&#39;");
     }
 
@@ -2973,9 +2500,7 @@ mod tests {
                 public_id: "abcd1234".to_owned(),
                 device: "iPhone".to_owned(),
                 browser: "Safari".to_owned(),
-                permissions: QrPermissions::default(),
-                connected_at_unix_s: 1,
-                input_times: std::collections::VecDeque::new(),
+                approved_at_unix_s: 1,
             },
         );
         assert!(session_valid(
@@ -3017,11 +2542,9 @@ mod tests {
             .unwrap();
         assert_eq!(info.file_count, 1);
         assert_eq!(info.total_bytes, 8);
-        assert!(!info.requires_pin && info.pin.is_none());
-        assert!(!info.approval_required && info.allow_upload);
-        assert!(info.received_files.is_empty() && info.pending_count == 0);
-        assert!(!info.bucket && info.public_file_count == 0 && !info.allow_input);
-        assert_eq!(info.default_permissions, QrPermissions::default());
+        assert!(info.pin.is_none());
+        assert!(!info.require_approval && info.allow_upload);
+        assert!(info.received_files.is_empty());
         assert!(info.sessions.is_empty());
         assert!(info.expires_at_unix_s > super::now_unix_s());
         assert_eq!(state.status(), Some(info.clone()));
@@ -3117,7 +2640,7 @@ mod tests {
         let info = state
             .start(&[path.to_string_lossy().into_owned()], opts)
             .unwrap();
-        assert!(info.requires_pin);
+        assert!(info.pin.is_some());
         assert_eq!(info.pin.as_deref(), Some("2468"));
         let (port, share_path) = port_and_path(&info.url);
 
@@ -3181,7 +2704,7 @@ mod tests {
         let info = state
             .start(&[path.to_string_lossy().into_owned()], opts)
             .unwrap();
-        assert!(info.approval_required);
+        assert!(info.require_approval);
         let (port, share_path) = port_and_path(&info.url);
 
         let landing = http_get(port, &share_path, None, IPHONE_UA);
@@ -3196,18 +2719,16 @@ mod tests {
         assert_eq!(pending[0].device, "iPhone");
         assert_eq!(pending[0].browser, "Safari");
         assert_eq!(pending[0].ip, "127.0.0.1");
-        assert_eq!(pending[0].default_permissions, QrPermissions::default());
-        assert!(!pending[0].allow_public_files && !pending[0].allow_input);
         assert_eq!(callbacks.load(Ordering::SeqCst), 1);
-        assert_eq!(state.status().unwrap().pending_count, 1);
+        assert_eq!(state.pending_requests().len(), 1);
 
         let status = http_get(port, &format!("{share_path}/status"), None, IPHONE_UA);
         assert!(status.contains("\"pending\""), "{status}");
         let direct = http_get(port, &format!("{share_path}/f/0"), None, IPHONE_UA);
         assert!(direct.starts_with("HTTP/1.1 401"), "{direct}");
 
-        assert!(state.respond(pending[0].id, true, None));
-        assert!(!state.respond(pending[0].id, true, None)); // already answered
+        assert!(state.respond(pending[0].id, true));
+        assert!(!state.respond(pending[0].id, true)); // already answered
         assert!(state.pending_requests().is_empty());
 
         let status = http_get(port, &format!("{share_path}/status"), None, IPHONE_UA);
@@ -3234,7 +2755,7 @@ mod tests {
         let _ = http_get(port, &share_path, None, IPHONE_UA);
         let pending = state.pending_requests();
         assert_eq!(pending.len(), 1);
-        assert!(state.respond(pending[0].id, false, None));
+        assert!(state.respond(pending[0].id, false));
 
         let status = http_get(port, &format!("{share_path}/status"), None, IPHONE_UA);
         assert!(status.contains("\"denied\""), "{status}");
@@ -3243,7 +2764,7 @@ mod tests {
         assert!(landing.contains("declined"));
         // No new pending request from the denied device.
         assert!(state.pending_requests().is_empty());
-        assert_eq!(state.status().unwrap().pending_count, 0);
+        assert!(state.pending_requests().is_empty());
         assert!(state.stop());
     }
 
@@ -3377,23 +2898,6 @@ mod tests {
         assert!(!state.stop());
         let _ = info;
     }
-    #[derive(Default)]
-    struct RecordingSink {
-        events: Mutex<Vec<QrInputEvent>>,
-        releases: AtomicUsize,
-    }
-
-    impl QrInputSink for RecordingSink {
-        fn input(&self, event: &QrInputEvent) -> Result<(), String> {
-            self.events.lock().unwrap().push(event.clone());
-            Ok(())
-        }
-        fn release_all(&self) -> Result<(), String> {
-            self.releases.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     fn http_post_form(port: u16, path: &str, cookie: Option<&str>, body: &str) -> String {
         let cookie = cookie.map_or(String::new(), |c| format!("Cookie: {c}\r\n"));
         http(
@@ -3408,112 +2912,12 @@ mod tests {
     }
 
     #[test]
-    fn permissions_clamp_to_bucket_and_input_ceilings() {
-        let all = QrPermissions {
-            file_sharing: true,
-            public_files: true,
-            input_device: true,
-        };
-        assert_eq!(all.clamped(true, true), all);
-        assert_eq!(
-            all.clamped(false, false),
-            QrPermissions {
-                file_sharing: true,
-                public_files: false,
-                input_device: false,
-            }
-        );
-        assert!(!QrPermissions::default().input_device);
-        assert!(!QrPermissions::default().public_files);
-    }
-
-    #[test]
-    fn parse_input_form_clamps_caps_and_whitelists() {
-        assert_eq!(
-            parse_input_form("type=move&dx=99999&dy=-99999").unwrap(),
-            QrInputEvent::Move { dx: 500, dy: -500 }
-        );
-        assert_eq!(
-            parse_input_form("type=scroll&dy=99").unwrap(),
-            QrInputEvent::Scroll { dx: 0, dy: 20 }
-        );
-        assert_eq!(
-            parse_input_form("type=click&button=right").unwrap(),
-            QrInputEvent::Click {
-                button: QrMouseButton::Right
-            }
-        );
-        let long = format!("type=text&text={}", "a".repeat(250));
-        match parse_input_form(&long).unwrap() {
-            QrInputEvent::Text(text) => assert_eq!(text.chars().count(), 200),
-            other => panic!("expected text, got {other:?}"),
-        }
-        assert_eq!(
-            parse_input_form("type=text&text=hi+there%21").unwrap(),
-            QrInputEvent::Text("hi there!".to_owned())
-        );
-        for (body, key) in [
-            ("type=key&key=enter", QrSpecialKey::Enter),
-            ("type=key&key=backspace", QrSpecialKey::Backspace),
-            ("type=key&key=escape", QrSpecialKey::Escape),
-            ("type=key&key=tab", QrSpecialKey::Tab),
-            ("type=key&key=up", QrSpecialKey::ArrowUp),
-            ("type=key&key=pageup", QrSpecialKey::PageUp),
-            ("type=key&key=pagedown", QrSpecialKey::PageDown),
-            ("type=key&key=f5", QrSpecialKey::F5),
-            ("type=key&key=b", QrSpecialKey::KeyB),
-        ] {
-            assert_eq!(parse_input_form(body).unwrap(), QrInputEvent::Key(key));
-        }
-        for bad in [
-            "type=key&key=ctrl",
-            "type=key&key=f4",
-            "type=click&button=middle",
-            "type=text&text=",
-            "type=move&dx=abc",
-            "type=teleport",
-            "",
-        ] {
-            assert!(parse_input_form(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn input_rate_limit_is_per_session_window() {
-        let mut session = Session {
-            ip: "127.0.0.1".to_owned(),
-            ua_hash: 1,
-            public_id: "abcd1234".to_owned(),
-            device: "iPhone".to_owned(),
-            browser: "Safari".to_owned(),
-            permissions: QrPermissions::default(),
-            connected_at_unix_s: 1,
-            input_times: std::collections::VecDeque::new(),
-        };
-        let now = std::time::Instant::now();
-        for _ in 0..120 {
-            assert!(check_input_rate(&mut session, now));
-        }
-        assert!(!check_input_rate(&mut session, now));
-        // Window slides: a second later events flow again.
-        assert!(check_input_rate(
-            &mut session,
-            now + Duration::from_millis(1001)
-        ));
-    }
-
-    #[test]
-    fn bucket_approval_clamps_grants_and_revoke_reasks() {
-        let path = temp_file("bucket", "public.txt", b"public data");
+    fn revoke_session_reasks_and_audits() {
+        let path = temp_file("revoke", "a.txt", b"data");
         let state = QrShareState::default();
         let audit = Arc::new(Mutex::new(Vec::new()));
-        let mut opts = options("bucket");
-        opts.bucket = true;
+        let mut opts = options("revoke");
         opts.approval_required = true;
-        // Input ceiling OFF: host toggle must be clamped away.
-        opts.allow_input = false;
-        let sink = Arc::new(RecordingSink::default());
-        opts.input_sink = Some(sink.clone());
         let audit_log = Arc::clone(&audit);
         opts.on_event = Some(Arc::new(move |event| {
             audit_log.lock().unwrap().push(event);
@@ -3521,318 +2925,60 @@ mod tests {
         let info = state
             .start(&[path.to_string_lossy().into_owned()], opts)
             .unwrap();
-        assert!(info.bucket && info.public_file_count == 1 && !info.allow_input);
         let (port, share_path) = port_and_path(&info.url);
-
-        let _ = http_get(port, &share_path, None, IPHONE_UA);
+        let landing = http_get(port, &share_path, None, IPHONE_UA);
+        assert!(landing.contains("Waiting for approval"), "{landing}");
         let pending = state.pending_requests();
         assert_eq!(pending.len(), 1);
-        assert!(pending[0].allow_public_files && !pending[0].allow_input);
-        // Host grants public-only and tries to grant input too.
-        assert!(state.respond(
-            pending[0].id,
-            true,
-            Some(QrPermissions {
-                file_sharing: false,
-                public_files: true,
-                input_device: true,
-            })
-        ));
+        assert!(state.respond(pending[0].id, true));
         let status = http_get(port, &format!("{share_path}/status"), None, IPHONE_UA);
+        assert!(status.contains("\"approved\""), "{status}");
         let cookie = session_cookie(&status);
-
-        // Session listed with clamped permissions, opaque id.
-        let live = state.status().unwrap();
-        assert_eq!(live.sessions.len(), 1);
-        assert_eq!(live.sessions[0].device, "iPhone");
-        assert_eq!(
-            live.sessions[0].permissions,
-            QrPermissions {
-                file_sharing: false,
-                public_files: true,
-                input_device: false,
-            }
-        );
-        assert_eq!(live.sessions[0].id.len(), 8);
-        assert!(!cookie.contains(&live.sessions[0].id));
-
-        let landing = http_get(port, &share_path, Some(&cookie), IPHONE_UA);
-        assert!(landing.contains("Public files"), "{landing}");
-        assert!(!landing.contains("Send files back"));
-        assert!(!landing.contains("Control this computer"));
         let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
-        assert!(file.ends_with("public data"), "{file}");
-        // Public is read-only: upload needs file_sharing.
-        let upload = http(
-            port,
-            &format!(
-                "POST {share_path}/upload?name=x.txt HTTP/1.1\r\nHost: x\r\n\
-                 User-Agent: {IPHONE_UA}\r\nCookie: {cookie}\r\n\
-                 Content-Length: 1\r\n\r\nx"
-            ),
-        );
-        assert!(upload.starts_with("HTTP/1.1 403"), "{upload}");
-        // Clamped input: endpoint refuses, sink untouched.
+        assert!(file.ends_with("data"), "{file}");
+        // No mobile-input endpoint exists any more.
         let input = http_post_form(
             port,
             &format!("{share_path}/input"),
             Some(&cookie),
-            "type=click&button=left",
+            "type=move&dx=1&dy=1",
         );
-        assert!(input.starts_with("HTTP/1.1 403"), "{input}");
-        assert!(sink.events.lock().unwrap().is_empty());
+        assert!(input.starts_with("HTTP/1.1 404"), "{input}");
 
-        // Revoke: session dies, device must re-ask (not denied).
+        let live = state.status().unwrap();
+        assert_eq!(live.sessions.len(), 1);
+        assert_eq!(live.sessions[0].device, "iPhone");
+        assert_eq!(live.sessions[0].id.len(), 8);
+        assert!(!cookie.contains(&live.sessions[0].id));
+        assert!(live.sessions[0].approved_at_unix_s > 0);
         assert!(state.revoke_session(&live.sessions[0].id));
         assert!(!state.revoke_session(&live.sessions[0].id));
         assert!(state.status().unwrap().sessions.is_empty());
-        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
-        assert!(file.starts_with("HTTP/1.1 401"), "{file}");
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
+        // Revoked device must ask again (not denied permanently).
+        let landing = http_get(port, &share_path, Some(&cookie), IPHONE_UA);
         assert!(landing.contains("Waiting for approval"), "{landing}");
         assert_eq!(state.pending_requests().len(), 1);
-
         assert!(state.stop());
         let events = audit.lock().unwrap();
-        assert!(matches!(
-            events[0],
-            QrAuditEvent::ShareStarted {
-                bucket: true,
-                file_count: 1,
-                public_file_count: 1
-            }
-        ));
+        assert!(events.contains(&QrAuditEvent::ShareStarted { file_count: 1 }));
         assert!(events.iter().any(|e| matches!(
             e,
-            QrAuditEvent::ApprovalGranted { permissions, .. }
-                if permissions.public_files && !permissions.input_device
+            QrAuditEvent::ApprovalGranted { device, ip }
+                if device == "iPhone" && ip == "127.0.0.1"
         )));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, QrAuditEvent::Revoked { .. }))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, QrAuditEvent::ShareStopped))
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, QrAuditEvent::InputEnabled { .. }))
-        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QrAuditEvent::Revoked { device, .. } if device == "iPhone"
+        )));
     }
 
     #[test]
-    fn bucket_files_need_public_permission_and_regular_need_file_sharing() {
-        let path = temp_file("gating", "a.txt", b"data");
-        let raw = path.to_string_lossy().into_owned();
-        // Bucket, approval off, defaults do NOT include public:
-        // nothing downloadable.
-        let state = QrShareState::default();
-        let mut opts = options("gating");
-        opts.bucket = true;
-        let info = state.start(std::slice::from_ref(&raw), opts).unwrap();
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        // No public section and no download link (the default
-        // file-sharing upload section may still show).
-        assert!(!landing.contains("Public files"), "{landing}");
-        assert!(!landing.contains("/f/0"), "{landing}");
-        let cookie = session_cookie(&landing);
-        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
-        assert!(file.starts_with("HTTP/1.1 403"), "{file}");
-        assert!(state.stop());
-
-        // Bucket with host-chosen public default: downloadable,
-        // still no upload (file_sharing off in defaults here).
-        let mut opts = options("gating");
-        opts.bucket = true;
-        opts.default_permissions = QrPermissions {
-            file_sharing: false,
-            public_files: true,
-            input_device: false,
-        };
-        let info = state.start(std::slice::from_ref(&raw), opts).unwrap();
-        assert!(info.default_permissions.public_files);
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        assert!(landing.contains("Public files"), "{landing}");
-        let cookie = session_cookie(&landing);
-        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
-        assert!(file.ends_with("data"), "{file}");
-        assert!(state.stop());
-
-        // Regular share: defaults claiming public+input clamp off
-        // (not a bucket, ceiling off); file_sharing still works.
-        let mut opts = options("gating");
-        opts.default_permissions = QrPermissions {
-            file_sharing: true,
-            public_files: true,
-            input_device: true,
-        };
-        let info = state.start(&[raw], opts).unwrap();
-        assert!(!info.bucket && info.public_file_count == 0);
-        assert_eq!(
-            info.default_permissions,
-            QrPermissions {
-                file_sharing: true,
-                public_files: false,
-                input_device: false,
-            }
-        );
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        assert!(landing.contains("Shared files"), "{landing}");
-        assert!(!landing.contains("Control this computer"));
-        let cookie = session_cookie(&landing);
-        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
-        assert!(file.ends_with("data"), "{file}");
-        assert!(state.stop());
-    }
-
-    #[test]
-    fn input_session_reaches_sink_and_stop_releases() {
-        let path = temp_file("input", "a.txt", b"a");
-        let state = QrShareState::default();
-        let sink = Arc::new(RecordingSink::default());
-        let audit = Arc::new(Mutex::new(Vec::new()));
-        let mut opts = options("input");
-        opts.allow_input = true;
-        opts.default_permissions = QrPermissions {
-            file_sharing: true,
-            public_files: false,
-            input_device: true,
-        };
-        opts.input_sink = Some(sink.clone());
-        let audit_log = Arc::clone(&audit);
-        opts.on_event = Some(Arc::new(move |event| {
-            audit_log.lock().unwrap().push(event);
-        }));
-        let info = state
-            .start(&[path.to_string_lossy().into_owned()], opts)
-            .unwrap();
-        assert!(info.allow_input && info.default_permissions.input_device);
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        assert!(landing.contains("Control this computer"), "{landing}");
-        assert!(landing.contains("Presentation"), "{landing}");
-        let cookie = session_cookie(&landing);
-
-        for body in [
-            "type=move&dx=10&dy=-4",
-            "type=click&button=left",
-            "type=click&button=right",
-            "type=scroll&dy=-3",
-            "type=text&text=Hello",
-            "type=key&key=pagedown",
-            "type=key&key=f5",
-            "type=key&key=b",
-        ] {
-            let response =
-                http_post_form(port, &format!("{share_path}/input"), Some(&cookie), body);
-            assert!(response.starts_with("HTTP/1.1 200"), "{body}: {response}");
-        }
-        assert_eq!(
-            *sink.events.lock().unwrap(),
-            [
-                QrInputEvent::Move { dx: 10, dy: -4 },
-                QrInputEvent::Click {
-                    button: QrMouseButton::Left
-                },
-                QrInputEvent::Click {
-                    button: QrMouseButton::Right
-                },
-                QrInputEvent::Scroll { dx: 0, dy: -3 },
-                QrInputEvent::Text("Hello".to_owned()),
-                QrInputEvent::Key(QrSpecialKey::PageDown),
-                QrInputEvent::Key(QrSpecialKey::F5),
-                QrInputEvent::Key(QrSpecialKey::KeyB),
-            ]
-        );
-        // Bad key and missing session never reach the sink.
-        let bad = http_post_form(
-            port,
-            &format!("{share_path}/input"),
-            Some(&cookie),
-            "type=key&key=ctrl",
-        );
-        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
-        let anon = http_post_form(port, &format!("{share_path}/input"), None, "type=move&dx=1");
-        assert!(anon.starts_with("HTTP/1.1 401"), "{anon}");
-        assert_eq!(sink.events.lock().unwrap().len(), 8);
-
-        assert!(state.stop());
-        assert_eq!(sink.releases.load(Ordering::SeqCst), 1);
-        let events = audit.lock().unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, QrAuditEvent::InputEnabled { .. }))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, QrAuditEvent::ShareStopped))
-        );
-    }
-
-    #[test]
-    fn input_without_permission_or_sink_is_refused_cleanly() {
-        let path = temp_file("input-off", "a.txt", b"a");
-        let raw = path.to_string_lossy().into_owned();
-        // Ceiling on, sink present, but session not granted input.
-        let state = QrShareState::default();
-        let sink = Arc::new(RecordingSink::default());
-        let mut opts = options("input-off");
-        opts.allow_input = true;
-        opts.input_sink = Some(sink.clone());
-        let info = state.start(std::slice::from_ref(&raw), opts).unwrap();
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        let cookie = session_cookie(&landing);
-        let response = http_post_form(
-            port,
-            &format!("{share_path}/input"),
-            Some(&cookie),
-            "type=move&dx=5&dy=5",
-        );
-        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        assert!(sink.events.lock().unwrap().is_empty());
-        assert!(state.stop());
-
-        // Input granted but no sink (unsupported platform): clear
-        // 503 to the phone, share keeps working.
-        let mut opts = options("input-off");
-        opts.allow_input = true;
-        opts.default_permissions.input_device = true;
-        let info = state.start(&[raw], opts).unwrap();
-        let (port, share_path) = port_and_path(&info.url);
-        let landing = http_get(port, &share_path, None, IPHONE_UA);
-        let cookie = session_cookie(&landing);
-        let response = http_post_form(
-            port,
-            &format!("{share_path}/input"),
-            Some(&cookie),
-            "type=move&dx=5&dy=5",
-        );
-        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-        assert!(response.contains("not available on this computer"));
-        assert!(state.stop());
-    }
-
-    #[test]
-    fn expiry_releases_input_and_audits_once() {
+    fn expiry_audits_once() {
         let path = temp_file("expiry-audit", "a.txt", b"a");
         let state = QrShareState::default();
-        let sink = Arc::new(RecordingSink::default());
         let audit = Arc::new(Mutex::new(Vec::new()));
         let mut opts = options("expiry-audit");
         opts.ttl = Duration::from_millis(80);
-        opts.allow_input = true;
-        opts.default_permissions.input_device = true;
-        opts.input_sink = Some(sink.clone());
         let audit_log = Arc::clone(&audit);
         opts.on_event = Some(Arc::new(move |event| {
             audit_log.lock().unwrap().push(event);
@@ -3843,7 +2989,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         assert!(state.status().is_none());
         assert!(!state.stop());
-        assert_eq!(sink.releases.load(Ordering::SeqCst), 1);
         let events = audit.lock().unwrap();
         assert_eq!(
             events
@@ -3857,5 +3002,99 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, QrAuditEvent::ShareStopped))
         );
+    }
+
+    #[test]
+    fn remote_item_fetches_once_on_download_and_cache_cleans_up() {
+        let cache_dir = temp_dir("remote-cache");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch_count = Arc::clone(&fetches);
+        let fetch: super::QrRemoteFetch = Arc::new(move |dest: &std::path::Path| {
+            fetch_count.fetch_add(1, Ordering::SeqCst);
+            let path = dest.join("photos.zip");
+            std::fs::write(&path, b"zip-bytes").map_err(|e| e.to_string())?;
+            Ok((path, "photos.zip".to_owned()))
+        });
+        let state = QrShareState::default();
+        let mut opts = options("remote");
+        opts.approval_required = true;
+        opts.source_name = Some("System2".to_owned());
+        opts.cache_dir = Some(cache_dir.clone());
+        let info = state
+            .start_files(
+                vec![SharedFile::remote("photos.zip".to_owned(), 0, fetch)],
+                0,
+                opts,
+            )
+            .unwrap();
+        assert_eq!(info.file_count, 1);
+        assert_eq!(info.source_name.as_deref(), Some("System2"));
+        assert_eq!(info.owner_name.as_deref(), Some("System2"));
+        let (port, share_path) = port_and_path(&info.url);
+        // Approval on this computer first; nothing fetched yet.
+        let landing = http_get(port, &share_path, None, IPHONE_UA);
+        assert!(landing.contains("Waiting for approval"), "{landing}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        let pending = state.pending_requests();
+        assert!(state.respond(pending[0].id, true));
+        let status = http_get(port, &format!("{share_path}/status"), None, IPHONE_UA);
+        let cookie = session_cookie(&status);
+        let landing = http_get(port, &share_path, Some(&cookie), IPHONE_UA);
+        assert!(landing.contains("Shared from System2"), "{landing}");
+        assert!(landing.contains("photos.zip"), "{landing}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        // First download fetches from the owner; second uses cache.
+        for _ in 0..2 {
+            let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
+            assert!(file.starts_with("HTTP/1.1 200"), "{file}");
+            assert!(file.contains("filename=\"photos.zip\""), "{file}");
+            assert!(file.ends_with("zip-bytes"), "{file}");
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert!(cache_dir.join("photos.zip").exists());
+        assert!(state.stop());
+        assert!(!cache_dir.exists(), "cache removed on stop");
+    }
+
+    #[test]
+    fn remote_fetch_failure_is_clean_page_and_retry_can_succeed() {
+        let cache_dir = temp_dir("remote-fail-cache");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail);
+        let fetch: super::QrRemoteFetch = Arc::new(move |dest: &std::path::Path| {
+            if fail_flag.load(Ordering::SeqCst) {
+                return Err(
+                    "System2 is not connected right now, so its shares cannot be downloaded."
+                        .to_owned(),
+                );
+            }
+            let path = dest.join("a.txt");
+            std::fs::write(&path, b"hello").map_err(|e| e.to_string())?;
+            Ok((path, "a.txt".to_owned()))
+        });
+        let state = QrShareState::default();
+        let mut opts = options("remote-fail");
+        opts.source_name = Some("System2".to_owned());
+        opts.cache_dir = Some(cache_dir);
+        let info = state
+            .start_files(
+                vec![SharedFile::remote("a.txt".to_owned(), 5, fetch)],
+                5,
+                opts,
+            )
+            .unwrap();
+        let (port, share_path) = port_and_path(&info.url);
+        let landing = http_get(port, &share_path, None, IPHONE_UA);
+        let cookie = session_cookie(&landing);
+        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
+        assert!(file.starts_with("HTTP/1.1 503"), "{file}");
+        assert!(file.contains("Download unavailable"), "{file}");
+        assert!(file.contains("System2 is not connected"), "{file}");
+        // Failure is not cached: owner back -> retry succeeds.
+        fail.store(false, Ordering::SeqCst);
+        let file = http_get(port, &format!("{share_path}/f/0"), Some(&cookie), IPHONE_UA);
+        assert!(file.starts_with("HTTP/1.1 200"), "{file}");
+        assert!(file.ends_with("hello"), "{file}");
+        assert!(state.stop());
     }
 }

@@ -52,6 +52,7 @@ import {
   type PendingPairingRequest,
   type TransferProgressEvent,
   type UiSnapshotData,
+  type QrRemoteItem,
 } from "./daemonClient";
 import { DeskPage } from "./pages/DeskPage";
 import { HomePage } from "./pages/HomePage";
@@ -308,33 +309,32 @@ function MainApp() {
   // so it can be screenshotted with the radar mock.
   const [paletteOpen, setPaletteOpen] = useState(() => devPreviewFlag("palette"));
   const [qrShareOpen, setQrShareOpen] = useState(
-    () =>
-      devPreviewFlag("qrMock") ||
-      devPreviewFlag("qrSetupMock") ||
-      devPreviewFlag("qrBucketMock") ||
-      devPreviewFlag("qrBucketLiveMock"),
+    () => devPreviewFlag("qrMock") || devPreviewFlag("qrSetupMock"),
   );
   // Files chosen in Transfers' share-choice popup, prefilled into
   // the QR modal; empty when opened from the palette / header.
   const [qrSharePaths, setQrSharePaths] = useState<string[]>([]);
-  // Public bucket mode (Transfers' Public bucket QR button): one QR
-  // for all Public items, no file picker. Count is for setup copy.
-  const [qrShareBucket, setQrShareBucket] = useState(
-    () => devPreviewFlag("qrBucketMock") || devPreviewFlag("qrBucketLiveMock"),
-  );
-  const [qrBucketPublicCount, setQrBucketPublicCount] = useState<
-    number | undefined
+  // A My-shares item preselected by its QR button when its local
+  // path is not available to the UI (name only; pick it in setup).
+  const [qrPreselectedName, setQrPreselectedName] = useState<
+    string | undefined
   >(undefined);
-  const openQrShare = useCallback((paths?: string[]) => {
-    setQrShareBucket(false);
-    setQrBucketPublicCount(undefined);
-    setQrSharePaths(paths ?? []);
-    setQrShareOpen(true);
-  }, []);
-  const openQrBucket = useCallback((publicCount?: number) => {
-    setQrShareBucket(true);
-    setQrBucketPublicCount(publicCount);
+  const [qrRemoteItem, setQrRemoteItem] = useState<QrRemoteItem | undefined>(
+    undefined,
+  );
+  const openQrShare = useCallback(
+    (paths?: string[], preselectedName?: string) => {
+      setQrSharePaths(paths ?? []);
+      setQrPreselectedName(preselectedName);
+      setQrRemoteItem(undefined);
+      setQrShareOpen(true);
+    },
+    [],
+  );
+  const openQrShareRemote = useCallback((remote: QrRemoteItem) => {
     setQrSharePaths([]);
+    setQrPreselectedName(undefined);
+    setQrRemoteItem(remote);
     setQrShareOpen(true);
   }, []);
   useEffect(() => {
@@ -928,13 +928,6 @@ function MainApp() {
       icon: <QrIcon size={15} />,
       run: () => openQrShare(),
     },
-    {
-      id: "share-qr-bucket",
-      title: "Public bucket QR",
-      keywords: "phone wifi public bucket link download",
-      icon: <QrIcon size={15} />,
-      run: () => openQrBucket(),
-    },
     ...discoveredPeers.map((peer): PaletteAction => {
       const alreadyConnected = connectedDigits.has(peer.connection_digits);
       return {
@@ -1086,8 +1079,8 @@ function MainApp() {
           onClose={() => setQrShareOpen(false)}
           onToast={pushToast}
           initialPaths={qrSharePaths}
-          bucket={qrShareBucket}
-          publicCount={qrBucketPublicCount}
+          preselectedName={qrPreselectedName}
+          remoteItem={qrRemoteItem}
           settings={{
             pinRequired:
               snapshot.config.settings.qr_share_pin_required ?? false,
@@ -1097,10 +1090,6 @@ function MainApp() {
               snapshot.config.settings.qr_share_expiry_minutes ?? 10,
             approvalRequired:
               snapshot.config.settings.qr_share_approval_required ?? true,
-            publicBucketEnabled:
-              snapshot.config.settings.qr_public_bucket_enabled ?? true,
-            mobileInputEnabled:
-              snapshot.config.settings.qr_mobile_input_enabled ?? false,
           }}
         />
       )}
@@ -1184,11 +1173,8 @@ function MainApp() {
             onSendPaths={(peerIdHex, paths) => sendPathsToPeer(peerIdHex, paths)}
             onTogglePauseAll={handleToggleTransfersPause}
             onShareQr={openQrShare}
-            onShareQrBucket={openQrBucket}
+            onShareQrRemote={openQrShareRemote}
             qrShareEnabled={snapshot.config.settings.qr_share_enabled ?? true}
-            qrPublicBucketEnabled={
-              snapshot.config.settings.qr_public_bucket_enabled ?? true
-            }
             onGoHome={() => setActiveTab("home")}
             onToast={pushToast}
           />

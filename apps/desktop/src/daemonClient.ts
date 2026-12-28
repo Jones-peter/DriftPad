@@ -70,31 +70,6 @@ export interface AppSettings {
   qr_share_approval_required?: boolean;
   /** Devices on a QR share may upload files back (default on). */
   qr_share_upload_enabled?: boolean;
-  /**
-   * Public bucket QR: one QR link listing every My-shares item
-   * marked Public, for read-only downloads (default on). Absent on
-   * old backends = on.
-   */
-  qr_public_bucket_enabled?: boolean;
-  /**
-   * Approved QR devices may use this computer as a mobile input
-   * device (touchpad / keyboard / presentation controls). Default
-   * OFF, and each session still needs the host to allow Input
-   * device at approval; it ends when the share expires or stops.
-   */
-  qr_mobile_input_enabled?: boolean;
-  /**
-   * Approval default: the Public files permission toggle starts on
-   * when the share has public bucket items (default off). The host
-   * can still turn it off for each device.
-   */
-  qr_default_public_files?: boolean;
-  /**
-   * Approval default: the Input device permission toggle starts on
-   * (default off). Only applies while mobile input is enabled; the
-   * host can still turn it off for each device.
-   */
-  qr_default_input_device?: boolean;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -126,10 +101,6 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   qr_share_pin_required: false,
   qr_share_approval_required: true,
   qr_share_upload_enabled: true,
-  qr_public_bucket_enabled: true,
-  qr_mobile_input_enabled: false,
-  qr_default_public_files: false,
-  qr_default_input_device: false,
 };
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
@@ -1013,11 +984,13 @@ export interface SharedItemInfo {
    */
   access_restricted?: boolean;
   /**
-   * Own shares only: listed in the public bucket QR (read-only
-   * downloads for approved QR devices). Independent of per-system
-   * network access. Absent on old backends = not public.
+   * Own shares only: local path of the shared item, when the
+   * backend reports it. Used to preselect this single item in the
+   * QR share modal; absent = the QR button opens the modal with
+   * the item name and the file must be picked there. Never sent
+   * to other systems.
    */
-  public?: boolean;
+  path?: string;
 }
 
 /**
@@ -1060,24 +1033,6 @@ export async function setShareAccess(
   if (result === false) {
     throw new Error("The access change was not applied.");
   }
-}
-
-/**
- * Marks/unmarks one own shared item as Public for the public
- * bucket QR (`set_share_public(item_id, public)`). Resolves false
- * when the item no longer exists; browser preview resolves true so
- * the optimistic toggle can be exercised in dev mocks.
- */
-export async function setSharePublic(
-  itemId: string,
-  isPublic: boolean,
-): Promise<boolean> {
-  if (!isTauriRuntime()) return true;
-  const result = await invoke<unknown>("set_share_public", {
-    itemId,
-    public: isPublic,
-  });
-  return result !== false;
 }
 
 /** Another connected system's shares, grouped under its name. */
@@ -1377,63 +1332,40 @@ function invokeErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-/**
- * What one approved QR device may do. Chosen by the host per
- * device at approval time:
- * - `file_sharing`: download the shared files, and upload files
- *   back when the share allows uploads.
- * - `public_files`: read-only downloads of My-shares items marked
- *   Public (the public bucket). Never uploads.
- * - `input_device`: touchpad / keyboard / presentation controls
- *   for this computer, until the share expires or stops.
- */
-export interface QrPermissions {
-  file_sharing: boolean;
-  public_files: boolean;
-  input_device: boolean;
-}
-
-/** Safe approval defaults when a backend sends none: files only. */
-export const DEFAULT_QR_PERMISSIONS: QrPermissions = {
-  file_sharing: true,
-  public_files: false,
-  input_device: false,
-};
-
 /** One approved device session on the live QR share. */
 export interface QrSessionInfo {
   id: string | number;
   device: string;
   browser: string;
   ip: string;
-  permissions: QrPermissions;
-  connected_at_unix_s: number;
+  approved_at_unix_s: number;
 }
 
-/** A live QR share: anyone on the same Wi-Fi can open `url` to download. */
+/**
+ * A live QR file share: anyone on the same Wi-Fi can open `url`
+ * to download the shared item/files (and upload back when
+ * `allow_upload`). File transfer only.
+ */
 export interface QrShareInfo {
   url: string;
+  /** PIN the other device must type, or null when the share has none. */
+  pin: string | null;
   expires_at_unix_s: number;
   file_count: number;
   total_bytes: number;
-  /** PIN the other device must type, or null when the share has none. */
-  pin: string | null;
-  requires_pin: boolean;
-  /** Each new device waits for approval here before it can download. */
-  approval_required: boolean;
   /** Devices on this share may upload files back to this computer. */
   allow_upload: boolean;
+  /** Each new device waits for approval here before it can download. */
+  require_approval: boolean;
   /** Names of files received from devices on this share so far. */
   received_files: string[];
-  pending_count: number;
-  /** True when this link is the public bucket QR, not picked files. */
-  bucket: boolean;
-  /** My-shares items currently marked Public (bucket contents). */
-  public_file_count: number;
-  /** Mobile input is enabled for this share (host still approves). */
-  allow_input: boolean;
-  /** Permission toggles start from these at approval. */
-  default_permissions: QrPermissions;
+  /** Shared item/file names, when the backend reports them. */
+  file_names?: string[];
+  /**
+   * Owner system name when this share relays another connected
+   * system's item through this computer; absent = this computer.
+   */
+  source_name?: string;
   /** Approved device sessions; revoke ends one immediately. */
   sessions: QrSessionInfo[];
 }
@@ -1445,45 +1377,8 @@ export interface QrPendingRequest {
   browser: string;
   ip: string;
   requested_at_unix_s: number;
-  /** Permission toggles start from these (from Settings defaults). */
-  default_permissions: QrPermissions;
-  /** Public files can be granted (bucket on + public items exist). */
-  allow_public_files: boolean;
-  /** Input device can be granted (mobile input on in Settings). */
-  allow_input: boolean;
-}
-
-/**
- * Normalizes a raw QR-share reply, accepting snake_case or camelCase
- * field spellings like the other share replies. Returns null when
- * there is no usable URL (no share running / malformed reply).
- * Fields absent on older backends default to the safe reading: no
- * PIN, no approval gate, no uploads, nothing received or pending.
- */
-/**
- * Normalizes a raw permissions object, accepting snake_case or
- * camelCase keys. Missing fields fall back to the safe reading
- * (file sharing only; public files and input start off).
- */
-export function normalizeQrPermissions(raw: unknown): QrPermissions {
-  if (!raw || typeof raw !== "object") return { ...DEFAULT_QR_PERMISSIONS };
-  const obj = raw as Record<string, unknown>;
-  const bool = (value: unknown, fallback: boolean): boolean =>
-    typeof value === "boolean" ? value : fallback;
-  return {
-    file_sharing: bool(
-      obj.file_sharing ?? obj.fileSharing,
-      DEFAULT_QR_PERMISSIONS.file_sharing,
-    ),
-    public_files: bool(
-      obj.public_files ?? obj.publicFiles,
-      DEFAULT_QR_PERMISSIONS.public_files,
-    ),
-    input_device: bool(
-      obj.input_device ?? obj.inputDevice,
-      DEFAULT_QR_PERMISSIONS.input_device,
-    ),
-  };
+  /** Shared item/file count, when the backend reports it. */
+  file_count?: number;
 }
 
 /** Normalizes one approved-session entry; null when it has no id. */
@@ -1495,20 +1390,28 @@ export function normalizeQrSession(raw: unknown): QrSessionInfo | null {
   if (typeof id === "string" && !id) return null;
   const str = (value: unknown): string =>
     typeof value === "string" ? value : "";
-  const connected = obj.connected_at_unix_s ?? obj.connectedAtUnixS;
+  const approved =
+    obj.approved_at_unix_s ??
+    obj.approvedAtUnixS ??
+    obj.connected_at_unix_s ??
+    obj.connectedAtUnixS;
   return {
     id,
     device: str(obj.device),
     browser: str(obj.browser),
     ip: str(obj.ip),
-    permissions: normalizeQrPermissions(obj.permissions),
-    connected_at_unix_s:
-      typeof connected === "number" && Number.isFinite(connected)
-        ? connected
-        : 0,
+    approved_at_unix_s:
+      typeof approved === "number" && Number.isFinite(approved) ? approved : 0,
   };
 }
 
+/**
+ * Normalizes a raw QR-share reply, accepting snake_case or camelCase
+ * field spellings like the other share replies. Returns null when
+ * there is no usable URL (no share running / malformed reply).
+ * Fields absent on older backends default to the safe reading: no
+ * PIN, no approval gate, no uploads, nothing received.
+ */
 export function normalizeQrShareInfo(raw: unknown): QrShareInfo | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -1526,30 +1429,33 @@ export function normalizeQrShareInfo(raw: unknown): QrShareInfo | null {
         ? String(pinRaw)
         : null;
   const receivedRaw = obj.received_files ?? obj.receivedFiles;
+  const namesRaw = obj.file_names ?? obj.fileNames ?? obj.files ?? obj.names;
+  const sourceRaw =
+    obj.source_name ?? obj.sourceName ?? obj.owner_name ?? obj.ownerName;
+  const fileNames = Array.isArray(namesRaw)
+    ? namesRaw.filter((name): name is string => typeof name === "string")
+    : undefined;
   return {
     url,
+    pin,
     expires_at_unix_s: num(obj.expires_at_unix_s ?? obj.expiresAtUnixS),
     file_count: num(obj.file_count ?? obj.fileCount),
     total_bytes: num(obj.total_bytes ?? obj.totalBytes),
-    pin,
-    requires_pin: bool(obj.requires_pin ?? obj.requiresPin, pin !== null),
-    approval_required: bool(
-      obj.approval_required ?? obj.approvalRequired,
+    allow_upload: bool(obj.allow_upload ?? obj.allowUpload, false),
+    require_approval: bool(
+      obj.require_approval ??
+        obj.requireApproval ??
+        obj.approval_required ??
+        obj.approvalRequired,
       false,
     ),
-    allow_upload: bool(obj.allow_upload ?? obj.allowUpload, false),
     received_files: Array.isArray(receivedRaw)
       ? receivedRaw.filter((name): name is string => typeof name === "string")
       : [],
-    pending_count: num(obj.pending_count ?? obj.pendingCount),
-    bucket: bool(obj.bucket ?? obj.is_bucket ?? obj.isBucket, false),
-    public_file_count: num(
-      obj.public_file_count ?? obj.publicFileCount ?? obj.public_count,
-    ),
-    allow_input: bool(obj.allow_input ?? obj.allowInput, false),
-    default_permissions: normalizeQrPermissions(
-      obj.default_permissions ?? obj.defaultPermissions,
-    ),
+    ...(fileNames && fileNames.length > 0 ? { file_names: fileNames } : {}),
+    ...(typeof sourceRaw === "string" && sourceRaw.trim()
+      ? { source_name: sourceRaw.trim() }
+      : {}),
     sessions: Array.isArray(obj.sessions)
       ? obj.sessions
           .map(normalizeQrSession)
@@ -1570,8 +1476,8 @@ export function normalizeQrPendingRequest(
   const str = (value: unknown): string =>
     typeof value === "string" ? value : "";
   const requested = obj.requested_at_unix_s ?? obj.requestedAtUnixS;
-  const bool = (value: unknown, fallback: boolean): boolean =>
-    typeof value === "boolean" ? value : fallback;
+  const fileCount =
+    obj.file_count ?? obj.fileCount ?? obj.item_count ?? obj.itemCount;
   return {
     id,
     device: str(obj.device),
@@ -1581,14 +1487,9 @@ export function normalizeQrPendingRequest(
       typeof requested === "number" && Number.isFinite(requested)
         ? requested
         : 0,
-    default_permissions: normalizeQrPermissions(
-      obj.default_permissions ?? obj.defaultPermissions,
-    ),
-    allow_public_files: bool(
-      obj.allow_public_files ?? obj.allowPublicFiles,
-      false,
-    ),
-    allow_input: bool(obj.allow_input ?? obj.allowInput, false),
+    ...(typeof fileCount === "number" && Number.isFinite(fileCount)
+      ? { file_count: fileCount }
+      : {}),
   };
 }
 
@@ -1628,12 +1529,26 @@ export async function startQrShare(
 }
 
 /**
- * Starts the public bucket QR: one link listing every My-shares
- * item marked Public, for read-only downloads. Same PIN/upload
- * options as a picked-files share; uploads still need the file
- * sharing permission at approval, never the public-files one.
+ * A shared item owned by another connected system, identified the
+ * same way as browse/download: owner peer id hex + item id +
+ * relative path inside a shared folder (null = the whole item,
+ * "" = a folder as ZIP, matching `download_shared_item`).
  */
-export async function startQrBucketShare(
+export interface QrRemoteItem {
+  ownerPeerIdHex: string;
+  itemId: string;
+  relPath: string | null;
+  itemName: string;
+  ownerName: string;
+}
+
+/**
+ * Starts a QR share for another connected system's shared item:
+ * downloads are prepared by the owner and relayed through this
+ * computer to the scanning device. Approval happens here.
+ */
+export async function startQrShareRemote(
+  remote: QrRemoteItem,
   options?: StartQrShareOptions,
 ): Promise<QrShareInfo> {
   if (!isTauriRuntime()) {
@@ -1641,15 +1556,18 @@ export async function startQrBucketShare(
   }
   let raw: unknown;
   try {
-    raw = await invoke<unknown>("start_qr_bucket_share", {
+    raw = await invoke<unknown>("start_qr_share_remote", {
+      ownerPeerIdHex: remote.ownerPeerIdHex,
+      itemId: remote.itemId,
+      relPath: remote.relPath,
       pin: options?.pin ?? null,
       allowUpload: options?.allowUpload ?? true,
     });
   } catch (err) {
-    throw new Error(invokeErrorMessage(err, "Could not start the public bucket QR."));
+    throw new Error(invokeErrorMessage(err, "Could not start QR sharing."));
   }
   const info = normalizeQrShareInfo(raw);
-  if (!info) throw new Error("Public bucket QR started but returned no link.");
+  if (!info) throw new Error("QR sharing started but returned no link.");
   return info;
 }
 
@@ -1692,22 +1610,20 @@ export async function fetchQrPending(): Promise<QrPendingRequest[]> {
 }
 
 /**
- * Approves or rejects one pending QR-share device. On approval,
- * `permissions` is what the host granted that device (omitted =
- * backend defaults). Resolves false when the request already
+ * Approves or rejects one pending QR-share device. Approved
+ * devices can download the shared files (and upload back when the
+ * share allows it). Resolves false when the request already
  * expired or was answered elsewhere.
  */
 export async function respondQrRequest(
   id: string | number,
   approve: boolean,
-  permissions?: QrPermissions,
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
     return await invoke<boolean>("respond_qr_share_request", {
       id,
       approve,
-      permissions: permissions ?? null,
     });
   } catch {
     return false;
@@ -1715,9 +1631,8 @@ export async function respondQrRequest(
 }
 
 /**
- * Revokes one approved QR session immediately (downloads, uploads
- * and mobile input all stop for that device). Resolves false when
- * the session already ended.
+ * Revokes one approved QR session immediately (its downloads and
+ * uploads stop). Resolves false when the session already ended.
  */
 export async function revokeQrSession(id: string | number): Promise<boolean> {
   if (!isTauriRuntime()) return false;

@@ -4033,7 +4033,7 @@ html.dp-crossing-window #root {
 }
 
 /* =====================================================================
- * Teal accent + neutral selection pass, QR bucket/permissions UI.
+ * Teal accent + neutral selection pass, QR file-share UI.
  * Accent (primary / focus / selected tint) is teal; selected and
  * active items get a neutral hairline border with a soft background,
  * never an accent outline.
@@ -4100,7 +4100,7 @@ button.dp-radar-tile:hover:not(:disabled) {
 }
 .dp-switch[aria-checked="true"] { background: var(--dp-accent); }
 
-/* settings sub-section headings (QR & mobile groups) */
+/* settings sub-section headings (QR sharing group) */
 .dp-settings-subhead {
   padding: 0.65rem 0.8rem 0.15rem;
   font-size: 0.68rem;
@@ -4113,26 +4113,10 @@ button.dp-radar-tile:hover:not(:disabled) {
 }
 .dp-group-surface > .dp-settings-subhead:first-child { border-top: none; }
 
-/* transfers: bucket hint + public toggle row */
+/* transfers: QR hint in the My shares toolbar */
 .dp-fm-toolbar-hint { font-size: 0.76rem; color: var(--dp-muted); }
-.dp-share-public-row { border-bottom: 1px solid var(--dp-hairline); padding-bottom: 0.55rem; margin-bottom: 0.15rem; }
-.dp-share-public-row .dp-net-item-text span { line-height: 1.45; }
 
-/* QR modal: bucket note, live badges, sessions */
-.dp-qr-bucket-note {
-  width: 100%;
-  margin-top: 0.7rem;
-  padding: 0.65rem 0.75rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  text-align: left;
-  background: var(--dp-accent-soft);
-  border: 1px solid var(--dp-hairline);
-  border-radius: 10px;
-}
-.dp-qr-bucket-note strong { font-size: 0.86rem; font-weight: 700; color: var(--dp-ink); }
-.dp-qr-bucket-note span { font-size: 0.78rem; line-height: 1.45; color: var(--dp-secondary); }
+/* QR modal: live badges, sessions */
 .dp-qr-badges {
   display: flex;
   flex-wrap: wrap;
@@ -4140,7 +4124,6 @@ button.dp-radar-tile:hover:not(:disabled) {
   gap: 0.35rem;
   margin-top: 0.5rem;
 }
-.dp-qr-badges--session { justify-content: flex-start; margin-top: 0.3rem; }
 .dp-qr-sessions { width: 100%; }
 .dp-qr-session-row {
   display: flex;
@@ -4154,33 +4137,16 @@ button.dp-radar-tile:hover:not(:disabled) {
 }
 .dp-qr-session-row .dp-btn { flex-shrink: 0; }
 
-/* QR approval: per-device permission toggles */
-.dp-qr-pending-row {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0.55rem;
-}
-.dp-qr-pending-head { display: flex; align-items: flex-start; gap: 0.6rem; }
-.dp-qr-permissions {
-  display: flex;
-  flex-direction: column;
-  background: var(--dp-surface);
-  border: 1px solid var(--dp-hairline);
-  border-radius: 8px;
-  overflow: hidden;
-}
-.dp-qr-permission {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.5rem 0.65rem;
-}
-.dp-qr-permission + .dp-qr-permission { border-top: 1px solid var(--dp-hairline); }
-.dp-qr-permission.is-disabled { opacity: 0.6; }
-.dp-qr-permission-text { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
-.dp-qr-permission-text strong { font-size: 0.83rem; font-weight: 680; color: var(--dp-ink); }
-.dp-qr-permission-text small { font-size: 0.74rem; line-height: 1.4; color: var(--dp-muted); }
-.dp-qr-permission-hint { margin: 0; font-size: 0.76rem; color: var(--dp-amber); }
+/* QR approval: pending device rows */
 .dp-qr-pending-actions { display: flex; gap: 0.4rem; justify-content: flex-end; }
 .dp-qr-approval .dp-qr-pending-list { max-width: 440px; width: 100%; }
+
+/* transfers: QR shares tab */
+.dp-qr-tab { display: flex; flex-direction: column; gap: 0.6rem; }
+.dp-qr-tab-card { display: flex; align-items: center; gap: 0.6rem; padding: 0.65rem 0.75rem; background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); border-radius: 10px; }
+.dp-qr-tab-card .dp-net-item-text { flex: 1; min-width: 0; }
+.dp-qr-tab-link { margin-top: 0; }
+.dp-qr-tab .dp-qr-section-label { margin-top: 0.35rem; }
+.dp-qr-remote-note { width: 100%; margin-top: 0.7rem; padding: 0.65rem 0.75rem; display: flex; flex-direction: column; gap: 0.25rem; text-align: left; background: var(--dp-accent-soft); border: 1px solid var(--dp-hairline); border-radius: 10px; }
+.dp-qr-remote-note strong { font-size: 0.86rem; font-weight: 700; color: var(--dp-ink); }
+.dp-qr-remote-note span { font-size: 0.78rem; line-height: 1.45; color: var(--dp-secondary); }

@@ -59,10 +59,6 @@ fn default_qr_share_upload_enabled() -> bool {
     true
 }
 
-fn default_qr_public_bucket_enabled() -> bool {
-    true
-}
-
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,32 +175,6 @@ pub struct AppSettings {
     /// can still turn uploads off individually).
     #[serde(default = "default_qr_share_upload_enabled")]
     pub qr_share_upload_enabled: bool,
-    /// Public bucket: shared items marked public can be gathered
-    /// into one QR share anyone approved can download from
-    /// (default `true`). Turning this off makes starting a bucket
-    /// share fail; regular QR shares are unaffected. Public files
-    /// are download-only — uploads always need the separate
-    /// file-sharing permission.
-    #[serde(default = "default_qr_public_bucket_enabled")]
-    pub qr_public_bucket_enabled: bool,
-    /// Ceiling for phone-as-input-device over a QR share
-    /// (touchpad/keyboard/presentation remote). Default `false`:
-    /// no QR session can control this computer unless the user
-    /// turns this on here AND grants input to that device in the
-    /// approval popup (or via the default below).
-    #[serde(default)]
-    pub qr_mobile_input_enabled: bool,
-    /// Default for the approval popup's "Public files" toggle on
-    /// bucket shares (default `false`: the host opts each device
-    /// in). Only applies to bucket shares.
-    #[serde(default)]
-    pub qr_default_public_files: bool,
-    /// Default for the approval popup's "Input device" toggle
-    /// (default `false`). Still clamped by
-    /// `qr_mobile_input_enabled`: with the ceiling off, no session
-    /// gets input whatever this says.
-    #[serde(default)]
-    pub qr_default_input_device: bool,
 }
 
 impl Default for AppSettings {
@@ -237,10 +207,6 @@ impl Default for AppSettings {
             qr_share_pin_required: false,
             qr_share_approval_required: default_qr_share_approval_required(),
             qr_share_upload_enabled: default_qr_share_upload_enabled(),
-            qr_public_bucket_enabled: default_qr_public_bucket_enabled(),
-            qr_mobile_input_enabled: false,
-            qr_default_public_files: false,
-            qr_default_input_device: false,
         }
     }
 }
@@ -638,11 +604,6 @@ mod tests {
         assert!(!s.qr_share_pin_required);
         assert!(s.qr_share_approval_required);
         assert!(s.qr_share_upload_enabled);
-        assert!(s.qr_public_bucket_enabled);
-        // Mobile input is off everywhere by default.
-        assert!(!s.qr_mobile_input_enabled);
-        assert!(!s.qr_default_public_files);
-        assert!(!s.qr_default_input_device);
     }
 
     #[test]
@@ -675,6 +636,11 @@ mod tests {
         value["onboarding_completed"] = serde_json::json!(true);
         value["settings"]["theme"] = serde_json::json!("dark");
         value["settings"]["autostart"] = serde_json::json!(true);
+        // Removed QR keys from older builds must be ignored, not reset config.
+        value["settings"]["qr_public_bucket_enabled"] = serde_json::json!(true);
+        value["settings"]["qr_mobile_input_enabled"] = serde_json::json!(true);
+        value["settings"]["qr_default_public_files"] = serde_json::json!(true);
+        value["settings"]["qr_default_input_device"] = serde_json::json!(true);
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         assert!(matches!(check_config_file(&dir), ConfigCheck::Ok { .. }));
         let _ = std::fs::remove_dir_all(&dir);
@@ -724,10 +690,6 @@ mod tests {
         settings.remove("qr_share_pin_required");
         settings.remove("qr_share_approval_required");
         settings.remove("qr_share_upload_enabled");
-        settings.remove("qr_public_bucket_enabled");
-        settings.remove("qr_mobile_input_enabled");
-        settings.remove("qr_default_public_files");
-        settings.remove("qr_default_input_device");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
@@ -747,10 +709,6 @@ mod tests {
         assert!(!loaded.settings.qr_share_pin_required);
         assert!(loaded.settings.qr_share_approval_required);
         assert!(loaded.settings.qr_share_upload_enabled);
-        assert!(loaded.settings.qr_public_bucket_enabled);
-        assert!(!loaded.settings.qr_mobile_input_enabled);
-        assert!(!loaded.settings.qr_default_public_files);
-        assert!(!loaded.settings.qr_default_input_device);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

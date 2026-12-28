@@ -75,18 +75,18 @@ pub enum AuditEventKind {
         status: String,
     },
     /// QR share lifecycle/security event (started, approval granted
-    /// or denied, session revoked, input enabled, stopped, expired).
-    /// Device/IP/permissions metadata only — never the share token,
-    /// PIN, file names/contents, or typed input.
+    /// or denied, session revoked, stopped, expired).
+    /// Device/IP/count metadata only — never the share token, PIN,
+    /// or file names/contents.
     QrShare {
         /// Event name (`"started"`, `"approval_granted"`, `"denied"`,
-        /// `"revoked"`, `"input_enabled"`, `"stopped"`, `"expired"`).
+        /// `"revoked"`, `"stopped"`, `"expired"`).
         event: String,
         /// Visiting device label, empty for share-level events.
         device: String,
         /// Visiting device LAN IP, empty for share-level events.
         ip: String,
-        /// Non-sensitive detail (counts or granted permissions).
+        /// Non-sensitive detail (e.g. file count).
         detail: String,
     },
 }

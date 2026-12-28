@@ -17,13 +17,13 @@ tauri-build.workspace = true
 # Clipboard file-list set for copy-shared-item-to-clipboard.
 arboard.workspace = true
 dirs.workspace = true
-getrandom.workspace = true
 driftpad-core.workspace = true
 driftpad-daemon.workspace = true
 driftpad-net.workspace = true
 driftpad-platform.workspace = true
 driftpad-protocol.workspace = true
 driftpad-transfer.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true

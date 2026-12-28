@@ -33,12 +33,6 @@
 //!   total, on top of the receiver's path sanitization.
 //!
 //! Shares are in-memory only: restarting Driftpad unshares everything.
-//!
-//! Public bucket: an item can additionally be marked `public`
-//! (per-share toggle in Transfers). The flag lives only in this
-//! hub — it is never announced to peers and changes nothing about
-//! network sharing. It only decides which items a QR bucket share
-//! gathers (a snapshot at QR start; see `qr_share`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -102,14 +96,17 @@ pub(crate) struct ShareAccessEntry {
 pub(crate) struct LocalSharePayload {
     #[serde(flatten)]
     pub info: SharedItemInfo,
+    /// Local filesystem path of this item, for the local UI only
+    /// (QR-share preselect of a single own share). This payload is
+    /// never sent to peers — the protocol [`SharedItemInfo`] carries
+    /// no path — so the path cannot leak to other systems.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// `true` once an explicit allowed set exists (first toggle).
     pub access_restricted: bool,
     /// Per-system toggles for connected systems (plus any system in
     /// the explicit allowed set). Empty when nobody is connected.
     pub access: Vec<ShareAccessEntry>,
-    /// Marked public for the QR public bucket (local only, never
-    /// announced to peers).
-    pub public: bool,
 }
 
 /// One directory level inside a shared folder (browse result).
@@ -119,6 +116,19 @@ pub(crate) struct BrowseResultPayload {
     /// `true` when the folder has more entries than returned (cap
     /// 500): the UI shows a "large folder" note.
     pub truncated: bool,
+}
+
+/// A remote shared item resolved for a QR share generated on
+/// this computer: display data plus the normalized download
+/// `rel_path` (`Some("")` = whole folder as owner-prepared zip).
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteQrItem {
+    pub owner_name: String,
+    /// Download display name (`.zip` for a whole folder).
+    pub display_name: String,
+    /// Known size in bytes; `0` = unknown until fetched (folder).
+    pub size_bytes: u64,
+    pub rel_path: Option<String>,
 }
 
 /// One finished share transfer in the Downloads history.
@@ -294,9 +304,6 @@ pub(crate) struct ShareHub {
     /// session/lib paths that have daemon state.
     trust: RwLock<Option<TrustStore>>,
     history: RwLock<VecDeque<DownloadHistoryEntry>>,
-    /// Item ids marked public for the QR bucket. Local-only:
-    /// never announced, no effect on peer access.
-    public_items: RwLock<BTreeSet<String>>,
 }
 
 impl ShareHub {
@@ -318,7 +325,6 @@ impl ShareHub {
             resumable: RwLock::new(Vec::new()),
             trust: RwLock::new(None),
             history: RwLock::new(VecDeque::new()),
-            public_items: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -527,64 +533,10 @@ impl ShareHub {
         self.remember_app(app);
         let removed = self.local.lock().await.remove(item_id);
         if removed {
-            if let Ok(mut public) = self.public_items.write() {
-                public.remove(item_id);
-            }
             self.announce_all().await;
             self.emit_changed();
         }
         removed
-    }
-
-    /// Marks/unmarks one of my shared items public for the QR
-    /// bucket. Local only: no announce, peer access unchanged.
-    /// Returns `false` when the item is not shared by this system.
-    pub(crate) async fn set_share_public(&self, item_id: &str, public: bool) -> bool {
-        if self.local.lock().await.get(item_id).is_none() {
-            return false;
-        }
-        if let Ok(mut public_items) = self.public_items.write() {
-            if public {
-                public_items.insert(item_id.to_owned());
-            } else {
-                public_items.remove(item_id);
-            }
-        } else {
-            return false;
-        }
-        self.emit_changed();
-        true
-    }
-
-    /// Local paths of the items currently marked public, sorted
-    /// by display name — the snapshot a QR bucket share gathers.
-    /// Items unshared since being marked are skipped (and the
-    /// stale mark dropped).
-    pub(crate) async fn public_item_paths(&self) -> Vec<PathBuf> {
-        let marked: Vec<String> = self
-            .public_items
-            .read()
-            .map(|public| public.iter().cloned().collect())
-            .unwrap_or_default();
-        let registry = self.local.lock().await;
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
-        let mut stale: Vec<String> = Vec::new();
-        for item_id in marked {
-            match registry.get(&item_id) {
-                Some((path, info)) => found.push((info.name, path)),
-                None => stale.push(item_id),
-            }
-        }
-        drop(registry);
-        if !stale.is_empty()
-            && let Ok(mut public) = self.public_items.write()
-        {
-            for item_id in stale {
-                public.remove(&item_id);
-            }
-        }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        found.into_iter().map(|(_, path)| path).collect()
     }
 
     /// Snapshot for the Transfers UI: my shares + grouped remote shares.
@@ -668,11 +620,6 @@ impl ShareHub {
         // relayed fellow clients, plus anyone in an item's explicit
         // allowed set.
         let registry = self.local.lock().await;
-        let public_items: BTreeSet<String> = self
-            .public_items
-            .read()
-            .map(|public| public.clone())
-            .unwrap_or_default();
         let mine: Vec<LocalSharePayload> = mine_infos
             .into_iter()
             .map(|mut info| {
@@ -715,8 +662,11 @@ impl ShareHub {
                     })
                     .collect();
                 LocalSharePayload {
+                    // Local UI only (QR preselect); see field docs.
+                    path: registry
+                        .get(&info.id)
+                        .map(|(path, _)| path.to_string_lossy().into_owned()),
                     access_restricted: allowed_set.is_some(),
-                    public: public_items.contains(&info.id),
                     info,
                     access,
                 }
@@ -1827,7 +1777,7 @@ impl ShareHub {
         state: &DaemonIpcState,
     ) -> Result<String, String> {
         let (saved_name, _bytes, _path, owner_name) = self
-            .download_saved(owner_peer_id_hex, item_id, rel_path, app, state)
+            .download_saved(owner_peer_id_hex, item_id, rel_path, app, state, None, None)
             .await?;
         Ok(format!(
             "Downloaded {saved_name} from {owner_name} into Downloads/Driftpad."
@@ -1864,7 +1814,7 @@ impl ShareHub {
                 Some(rel) => resolve_shared_subpath(&path, rel).await?,
             }
         } else {
-            self.download_saved(owner_peer_id_hex, item_id, rel_path, app, state)
+            self.download_saved(owner_peer_id_hex, item_id, rel_path, app, state, None, None)
                 .await?
                 .2
         };
@@ -1888,10 +1838,110 @@ impl ShareHub {
         ))
     }
 
+    /// Resolves a remote shared item for a QR share generated on
+    /// this computer. Fails cleanly when the item is no longer
+    /// listed or the owner is not connected (directly or via our
+    /// server hub, which relays/proxies the fetch). A whole folder
+    /// (`rel_path: None` or `Some("")`) normalizes to the
+    /// owner-prepared zip download; a sub-path file/folder keeps
+    /// its `rel_path` (folder arrives as `<name>.zip`).
+    pub(crate) fn remote_qr_item(
+        &self,
+        owner_peer_id_hex: &str,
+        item_id: &str,
+        rel_path: Option<&str>,
+    ) -> Result<RemoteQrItem, String> {
+        if let Some(rel) = rel_path
+            && !validate_share_rel_path(rel)
+        {
+            return Err("Invalid path inside the shared item.".to_owned());
+        }
+        let (local_id, _) = self.identity();
+        if !local_id.is_empty() && owner_peer_id_hex == local_id {
+            return Err(
+                "That item is on this computer; use the normal QR share for it.".to_owned(),
+            );
+        }
+        let (owner_name, item) = self
+            .cached_item(owner_peer_id_hex, item_id)
+            .ok_or_else(|| {
+                "That shared item is no longer listed. It may have been unshared.".to_owned()
+            })?;
+        if self.channel_to_owner(owner_peer_id_hex).is_none() {
+            return Err(format!(
+                "{owner_name} is not connected right now, so its shares cannot be downloaded."
+            ));
+        }
+        let (display_name, size_bytes, rel_path) = match rel_path {
+            None if item.is_dir => (format!("{}.zip", item.name), 0, Some(String::new())),
+            None => (item.name.clone(), item.size_bytes, None),
+            Some("") => {
+                if !item.is_dir {
+                    return Err("That shared item is not a folder.".to_owned());
+                }
+                (format!("{}.zip", item.name), 0, Some(String::new()))
+            }
+            Some(rel) => {
+                if !item.is_dir {
+                    return Err("That shared item is not a folder.".to_owned());
+                }
+                (
+                    rel.rsplit('/').next().unwrap_or(rel).to_owned(),
+                    0,
+                    Some(rel.to_owned()),
+                )
+            }
+        };
+        Ok(RemoteQrItem {
+            owner_name,
+            display_name,
+            size_bytes,
+            rel_path,
+        })
+    }
+
+    /// Fetches a remote shared item into `dest_dir` for a QR share
+    /// (the per-share temp cache), reusing the normal download
+    /// machinery — direct or relayed/proxied via the server hub,
+    /// owner-prepared zip for folders, BLAKE3-verified — but
+    /// without Downloads history/resume bookkeeping, and refusing
+    /// items over `max_bytes` before any bytes are received.
+    /// Returns `(saved_name, bytes, saved_path)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_remote_for_qr(
+        self: &Arc<Self>,
+        owner_peer_id_hex: &str,
+        item_id: &str,
+        rel_path: Option<&str>,
+        dest_dir: &std::path::Path,
+        max_bytes: u64,
+        app: &AppHandle,
+        state: &DaemonIpcState,
+    ) -> Result<(String, u64, PathBuf), String> {
+        tokio::fs::create_dir_all(dest_dir)
+            .await
+            .map_err(|err| format!("Could not prepare the download: {err}"))?;
+        let (saved_name, bytes, saved_path, _owner_name) = self
+            .download_saved(
+                owner_peer_id_hex,
+                item_id,
+                rel_path,
+                app,
+                state,
+                Some(dest_dir),
+                Some(max_bytes),
+            )
+            .await?;
+        Ok((saved_name, bytes, saved_path))
+    }
+
     /// Core download: returns `(saved_name, bytes, saved_path,
     /// owner_name)`. A failed download is recorded as resumable:
     /// downloading the same item again resumes from the staged
     /// `.driftpad.part` file / already-verified files.
+    /// `dest_dir: Some` (QR temp cache) skips history/resume
+    /// bookkeeping; `max_bytes` refuses oversized items up front.
+    #[allow(clippy::too_many_arguments)]
     async fn download_saved(
         self: &Arc<Self>,
         owner_peer_id_hex: &str,
@@ -1899,6 +1949,8 @@ impl ShareHub {
         rel_path: Option<&str>,
         app: &AppHandle,
         state: &DaemonIpcState,
+        dest_dir: Option<&std::path::Path>,
+        max_bytes: Option<u64>,
     ) -> Result<(String, u64, PathBuf, String), String> {
         self.remember_app(app);
         self.set_trust_store(state.trust_store().clone());
@@ -1977,6 +2029,14 @@ impl ShareHub {
         };
         emit_progress(0, cached_item.size_bytes, "transferring");
 
+        let dest_root = dest_dir.map_or_else(
+            || {
+                dirs::download_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("Driftpad")
+            },
+            std::path::Path::to_owned,
+        );
         let result = self
             .download_inner(
                 channel,
@@ -1986,6 +2046,8 @@ impl ShareHub {
                 &cached_item,
                 &policy,
                 &emit_progress,
+                &dest_root,
+                max_bytes,
             )
             .await;
         if let Ok(mut keys) = self.downloading_keys.write() {
@@ -1995,18 +2057,24 @@ impl ShareHub {
             Ok((_, bytes, _)) => emit_progress(*bytes, *bytes, "verified"),
             Err(_) => emit_progress(0, cached_item.size_bytes, "failed"),
         }
-        self.record_history(
-            result
-                .as_ref()
-                .map_or(display_name.as_str(), |(name, _, _)| name.as_str()),
-            &owner_name,
-            "download",
-            result.as_ref().map_or(0, |(_, bytes, _)| *bytes),
-            result.is_ok(),
-        );
+        if dest_dir.is_none() {
+            self.record_history(
+                result
+                    .as_ref()
+                    .map_or(display_name.as_str(), |(name, _, _)| name.as_str()),
+                &owner_name,
+                "download",
+                result.as_ref().map_or(0, |(_, bytes, _)| *bytes),
+                result.is_ok(),
+            );
+        }
         // Resume bookkeeping: a failure (disconnect, owner gone)
         // leaves staged bytes that a re-download resumes from.
-        if let Ok(mut resumable) = self.resumable.write() {
+        // QR temp-cache fetches skip it: the cache is deleted with
+        // the share, and the phone retrying is the resume path.
+        if dest_dir.is_none()
+            && let Ok(mut resumable) = self.resumable.write()
+        {
             resumable.retain(|entry| {
                 !(entry.owner_peer_id_hex == owner_peer_id_hex
                     && entry.item_id == item_id
@@ -2038,6 +2106,8 @@ impl ShareHub {
         cached_item: &SharedItemInfo,
         policy: &driftpad_transfer::TransferPolicy,
         emit_progress: &impl Fn(u64, u64, &str),
+        dest_root: &std::path::Path,
+        max_bytes: Option<u64>,
     ) -> Result<(String, u64, PathBuf), String> {
         let mut stream = tokio::time::timeout(Duration::from_secs(30), channel.open_share_stream())
             .await
@@ -2082,6 +2152,12 @@ impl ShareHub {
             None => item.name == cached_item.name && item.is_dir == cached_item.is_dir,
             Some(rel) => validate_subpath_download_item(&item, &cached_item.name, rel),
         };
+        if max_bytes.is_some_and(|max| total_bytes > max) {
+            return Err(format!(
+                "That item is larger than the {} GiB QR share limit.",
+                max_bytes.unwrap_or_default() / (1024 * 1024 * 1024)
+            ));
+        }
         if item.id != item_id
             || !identity_ok
             || total_bytes != item.size_bytes
@@ -2096,14 +2172,11 @@ impl ShareHub {
             );
         }
 
-        let dest_root = dirs::download_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Driftpad");
         let received = receive_shared_item(
             &mut stream,
             &item,
             file_count,
-            &dest_root,
+            dest_root,
             policy,
             |done, total| emit_progress(done, total, "transferring"),
         )
@@ -2183,63 +2256,4 @@ async fn reject_download(stream: &mut QuicBiStream, reason: &str) {
     )
     .await;
     let _ = stream.shutdown().await;
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod public_bucket_tests {
-    use super::ShareHub;
-
-    #[tokio::test]
-    async fn public_toggle_is_local_and_gathers_only_public_paths() {
-        let dir = std::env::temp_dir().join(format!("driftpad-public-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let public_path = dir.join("public.txt");
-        let private_path = dir.join("private.txt");
-        std::fs::write(&public_path, b"pub").unwrap();
-        std::fs::write(&private_path, b"priv").unwrap();
-
-        let hub = ShareHub::new();
-        // Register directly (share_paths needs a Tauri AppHandle).
-        let public_info = hub.local.lock().await.add_path(&public_path).await.unwrap();
-        let private_info = hub
-            .local
-            .lock()
-            .await
-            .add_path(&private_path)
-            .await
-            .unwrap();
-
-        // Nothing public yet; unknown items refuse.
-        assert!(hub.public_item_paths().await.is_empty());
-        assert!(!hub.set_share_public("nope", true).await);
-        let snapshot = hub.snapshot().await;
-        assert!(snapshot.mine.iter().all(|item| !item.public));
-
-        assert!(hub.set_share_public(&public_info.id, true).await);
-        let paths = hub.public_item_paths().await;
-        assert_eq!(paths.len(), 1);
-        assert!(paths[0].ends_with("public.txt"));
-        let snapshot = hub.snapshot().await;
-        let by_id = |id: &str| {
-            snapshot
-                .mine
-                .iter()
-                .find(|item| item.info.id == id)
-                .unwrap()
-        };
-        assert!(by_id(&public_info.id).public);
-        assert!(!by_id(&private_info.id).public);
-        // The flag is never announced: the peer list carries no
-        // public marker (SharedItemInfo has no such field) and
-        // both items still announce normally.
-        let list = hub.local.lock().await.list("owner", "Owner");
-        assert_eq!(list.items.len(), 2);
-
-        // Unmarking removes it from the bucket snapshot.
-        assert!(hub.set_share_public(&public_info.id, false).await);
-        assert!(hub.public_item_paths().await.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
