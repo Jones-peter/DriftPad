@@ -3380,3 +3380,31 @@ button.dp-radar-tile:focus-visible {
   background: var(--dp-bg-soft); border: 1px solid var(--dp-hairline); border-radius: 8px;
   font-size: 0.8rem; white-space: pre-wrap; word-break: break-word;
 }
+
+/* ---- UI polish round: full-width transfers, icon actions, settings ---- */
+.dp-page--full { max-width: none; width: 100%; margin: 0; padding: 1rem 1.25rem 1.6rem; box-sizing: border-box; }
+.dp-icon-btn { appearance:none; display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; border:1px solid var(--dp-border); border-radius:7px; background:var(--dp-surface); color:var(--dp-secondary); cursor:pointer; flex-shrink:0; }
+.dp-icon-btn:hover:not(:disabled) { color:var(--dp-ink); background:var(--dp-hover); }
+.dp-icon-btn:disabled { opacity:.55; cursor:default; }
+.dp-icon-btn--primary { background:var(--dp-accent); border-color:var(--dp-accent); color:#fff; }
+.dp-icon-btn--primary:hover:not(:disabled) { background:var(--dp-accent); color:#fff; filter:brightness(1.07); }
+.dp-preview-modal { max-width:min(780px,94vw); width:100%; padding:0; overflow:hidden; text-align:left; }
+.dp-preview-head { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin:0; padding:.75rem .9rem; border-bottom:1px solid var(--dp-hairline); background:var(--dp-surface); }
+.dp-preview-head strong { font-size:.92rem; }
+.dp-preview-close { margin-left:auto; }
+.dp-preview-modal .dp-preview-text { max-height:72vh; margin:0; padding:1rem 1.1rem; border:0; border-radius:0; background:var(--dp-bg-soft); font-size:.82rem; line-height:1.6; }
+.dp-preview-modal .dp-preview-image { max-height:72vh; padding:.75rem; box-sizing:border-box; }
+.dp-preview-modal > p[role="status"] { padding:1rem; margin:0; }
+.dp-preview-modal .dp-fm-truncated { margin:0; padding:.6rem .9rem; border-top:1px solid var(--dp-hairline); }
+/* Get connected: same toggle width as Connect, only the card centres */
+.dp-home--getconnected { justify-items:stretch; }
+.dp-home--getconnected .dp-home-centre { width:100%; }
+.dp-getconnected { width:min(720px,100%); margin:0 auto; box-sizing:border-box; }
+/* Settings: side offset with margin, no blue active border */
+.dp-ios-settings { margin:0; max-width:1120px; padding:1rem 1.25rem 1.6rem 2rem; gap:1.25rem; }
+.dp-ios-sidebar { padding:.9rem; }
+.dp-ios-nav { gap:.15rem; padding:.15rem 0; }
+.dp-ios-nav-btn { border:1px solid transparent; padding:.48rem .6rem; outline:none; }
+.dp-ios-nav-btn[aria-current="page"] { background:var(--dp-subtle); color:var(--dp-ink); border-color:transparent; box-shadow:none; }
+.dp-ios-nav-btn:focus-visible { outline:2px solid var(--dp-border); outline-offset:1px; }
+@media (max-width:900px){ .dp-ios-settings{padding:.9rem .85rem 1.4rem;} .dp-page--full{padding:.9rem .85rem 1.4rem;} }

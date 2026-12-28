@@ -317,7 +317,15 @@ fn curl_get(url: &str) -> io::Result<String> {
     let program = "curl.exe";
     #[cfg(not(target_os = "windows"))]
     let program = "curl";
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: the background update check must never
+        // flash a console window at the user.
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
         .args([
             "-fsSL",
             "--retry",

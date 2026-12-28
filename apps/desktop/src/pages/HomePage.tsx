@@ -13,7 +13,6 @@ import {
   CheckIcon,
   ChevronRightIcon,
   CopyIcon,
-  LockIcon,
   NetworkIcon,
   RadarIcon,
   SearchIcon,
@@ -488,19 +487,6 @@ export function HomePage({
           connectBlocked={atClientCap}
           onSelectPeer={(peer) => setConfirmPeerKey(peer.key)}
         />
-
-        <div className="dp-home-strip" role="status">
-          <span>
-            <RadarIcon size={13} /> {onlineCount} {t("home.devicesOnline")} ·{" "}
-            {t("home.onlineOnlyHint")}
-          </span>
-          <span className="dp-mono">
-            {snapshot.quic_listening ? snapshot.local_lan_address : t("nav.offline")}
-          </span>
-          <span>
-            <LockIcon size={13} /> {t("home.secureCardBody")}
-          </span>
-        </div>
       </div>
 
       <aside className="dp-devices-panel" aria-label={t("home.devices")}>

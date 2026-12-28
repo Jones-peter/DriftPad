@@ -4,6 +4,9 @@ import {
   ChevronRightIcon,
   ComputerIcon,
   FolderIcon,
+  EyeIcon,
+  DownloadIcon,
+  CloseIcon,
   SearchIcon,
   TransferIcon,
 } from "../components/ui/Icons";
@@ -283,7 +286,7 @@ function initialNav(): FmNav {
  * Tabbed network file manager. Systems: connected systems as cards,
  * click a system to see its shared files/folders, click a folder to
  * browse inside it level by level (lazy), download any file or any
- * folder as ZIP, plus direct send. My shares: own shared items with
+ * folder as ZIP,  My shares: own shared items with
  * per-system access toggles. Downloads: transfer activity/history.
  */
 export function TransfersPage({
@@ -292,7 +295,6 @@ export function TransfersPage({
   liveMetrics,
   transfers,
   transfersPaused,
-  onSendPaths,
   onTogglePauseAll,
   onGoHome,
   onToast,
@@ -324,10 +326,6 @@ export function TransfersPage({
     ).values(),
   ];
 
-  const [selectedPeerHex, setSelectedPeerHex] = useState<string>("");
-  const [sendPathInput, setSendPathInput] = useState("");
-  const [sendingBusy, setSendingBusy] = useState(false);
-  const [isDragOver, setIsDragOver] = useState(false);
   /** System card currently under a dragged file (drop-to-share). */
   const [dropTargetHex, setDropTargetHex] = useState<string | null>(null);
   const [shareState, setShareState] = useState<ShareState | null>(() => devShareMock());
@@ -664,42 +662,6 @@ export function TransfersPage({
     }
   };
 
-  const effectivePeer =
-    connectedPeers.find((c) => c.peer.peer_id_hex === selectedPeerHex) ?? connectedPeers[0];
-  const effectivePeerHex = effectivePeer?.peer.peer_id_hex;
-
-  /** Returns true when queued (callers clear inputs then). */
-  const queuePaths = useCallback(
-    async (paths: string[]): Promise<boolean> => {
-      const cleaned = paths.map((p) => p.trim()).filter(Boolean);
-      if (cleaned.length === 0) return false;
-      if (!effectivePeerHex) {
-        onToast(
-          "warn",
-          "No connected computer",
-          "Connect a computer on the Discover tab first before sending files.",
-        );
-        return false;
-      }
-      setSendingBusy(true);
-      try {
-        const msg = await onSendPaths(effectivePeerHex, cleaned);
-        onToast("ok", "Transfer queued", msg);
-        return true;
-      } catch (err) {
-        onToast(
-          "error",
-          "Transfer failed",
-          errorMessage(err, "Could not queue file transfer."),
-        );
-        return false;
-      } finally {
-        setSendingBusy(false);
-      }
-    },
-    [effectivePeerHex, onSendPaths, onToast],
-  );
-
   // Latest drop handler in a ref: the window subscription is set up
   // once, but what a drop means depends on the current tab/nav.
   const dropHandlerRef = useRef<(paths: string[], pos?: WindowDropPosition) => void>(
@@ -711,7 +673,6 @@ export function TransfersPage({
     void subscribeWindowFileDrop(
       (paths, pos) => dropHandlerRef.current(paths, pos),
       (hovering, pos) => {
-        setIsDragOver(hovering);
         setDropTargetHex(hovering && pos ? systemCardAt(pos) : null);
       },
     ).then((fn) => {
@@ -724,38 +685,7 @@ export function TransfersPage({
     };
   }, []);
 
-  const handleBrowseFiles = async () => {
-    try {
-      const selected = await pickFilesForTransfer();
-      if (selected.length > 0) {
-        await queuePaths(selected);
-      }
-    } catch (err) {
-      onToast(
-        "error",
-        "File picker unavailable",
-        errorMessage(err, "Could not open file picker."),
-      );
-    }
-  };
 
-  const names = (list: typeof session.controlling) =>
-    list
-      .map((peer) => (peer.connected ? peer.name : `${peer.name} (reconnecting)`))
-      .join(", ");
-  const sessionLine =
-    [
-      ...(session.controlledBy.length > 0
-        ? [
-            `${t("transfers.connectedTo")} ${names(session.controlledBy)} · ${t("transfers.controlledHint")}`,
-          ]
-        : []),
-      ...(session.controlling.length > 0
-        ? [
-            `${t("home.controlling")} ${names(session.controlling)} · ${t("transfers.controllingHint")}`,
-          ]
-        : []),
-    ].join(" ") || null;
 
   /**
    * Live progress for one shared-item download. The backend
@@ -859,13 +789,15 @@ export function TransfersPage({
     sizeBytes: number,
   ) =>
     sharedPreviewKind(name) ? (
-      <ActionButton
-        size="sm"
+      <button
+        type="button"
+        className="dp-icon-btn"
+        title={`Preview ${name}`}
         aria-label={`Preview ${name}`}
         onClick={() => void openPreview(ownerHex, itemId, name, relPath, sizeBytes)}
       >
-        Preview
-      </ActionButton>
+        <EyeIcon size={16} />
+      </button>
     ) : null;
 
   const matchesFilter = (name: string) =>
@@ -986,15 +918,6 @@ export function TransfersPage({
           {progressBadge(progress, downloading)}
           {!item.is_dir &&
             previewButton(ownerHex, item.id, item.name, null, item.size_bytes)}
-          {item.is_dir && (
-            <ActionButton
-              size="sm"
-              aria-label={`${t("transfers.browse")} ${item.name}`}
-              onClick={openFolder}
-            >
-              {t("transfers.browse")}
-            </ActionButton>
-          )}
           {ownerHex === null ? (
             <ActionButton
               size="sm"
@@ -1008,17 +931,13 @@ export function TransfersPage({
             <ActionButton
               variant="primary"
               size="sm"
+              className="dp-icon-btn dp-icon-btn--primary"
+              title={item.is_dir ? t("transfers.downloadZip") : t("transfers.download")}
               aria-label={`${item.is_dir ? t("transfers.downloadZip") : t("transfers.download")} ${item.name}`}
               disabled={downloading}
               onClick={() => void handleDownload(ownerHex, item.id, item.name, item.is_dir ? "" : null)}
             >
-              {downloading
-                ? t("transfers.downloading")
-                : progress?.status === "failed"
-                  ? t("transfers.retry")
-                  : item.is_dir
-                    ? t("transfers.downloadZip")
-                    : t("transfers.download")}
+              <DownloadIcon size={16} />
             </ActionButton>
           )}
         </span>
@@ -1063,32 +982,19 @@ export function TransfersPage({
           {progressBadge(progress, downloading)}
           {!entry.is_dir &&
             previewButton(ownerHex, folderNav.item.id, entry.name, childRelPath, entry.size_bytes)}
-          {entry.is_dir && (
-            <ActionButton
-              size="sm"
-              aria-label={`${t("transfers.browse")} ${entry.name}`}
-              onClick={openFolder}
-            >
-              {t("transfers.browse")}
-            </ActionButton>
-          )}
           {ownerHex !== null && (
             <ActionButton
               variant="primary"
               size="sm"
+              className="dp-icon-btn dp-icon-btn--primary"
+              title={entry.is_dir ? t("transfers.downloadZip") : t("transfers.download")}
               aria-label={`${entry.is_dir ? t("transfers.downloadZip") : t("transfers.download")} ${entry.name}`}
               disabled={downloading}
               onClick={() =>
                 void handleDownload(ownerHex, folderNav.item.id, entry.name, childRelPath)
               }
             >
-              {downloading
-                ? t("transfers.downloading")
-                : progress?.status === "failed"
-                  ? t("transfers.retry")
-                  : entry.is_dir
-                    ? t("transfers.downloadZip")
-                    : t("transfers.download")}
+              <DownloadIcon size={16} />
             </ActionButton>
           )}
         </span>
@@ -1426,7 +1332,7 @@ export function TransfersPage({
 
   // What a window file drop means depends on where it lands:
   // on a system card = share with that system; on My shares =
-  // share into the network; elsewhere on Systems = direct send.
+  // share into the network.
   dropHandlerRef.current = (paths, pos) => {
     setDropTargetHex(null);
     const targetHex = pos ? systemCardAt(pos) : null;
@@ -1438,7 +1344,7 @@ export function TransfersPage({
     } else if (tab === "shares") {
       void shareIntoNetwork(paths);
     } else if (tab === "systems") {
-      void queuePaths(paths);
+      void shareIntoNetwork(paths);
     } else {
       onToast(
         "info",
@@ -1522,15 +1428,6 @@ export function TransfersPage({
                       >
                         {t("transfers.access")}
                       </ActionButton>
-                      {item.is_dir && (
-                        <ActionButton
-                          size="sm"
-                          aria-label={`${t("transfers.browse")} ${item.name}`}
-                          onClick={openFolder}
-                        >
-                          {t("transfers.browse")}
-                        </ActionButton>
-                      )}
                       <ActionButton
                         size="sm"
                         aria-label={`${t("transfers.unshare")} ${item.name}`}
@@ -1719,11 +1616,10 @@ export function TransfersPage({
   })();
 
   return (
-    <main className="dp-page">
+    <main className="dp-page dp-page--full">
       <div className="dp-page-header-row">
         <div>
           <h2 className="dp-page-heading">{t("transfers.title")}</h2>
-          <p className="dp-page-subtitle">{t("transfers.subtitle")}</p>
         </div>
         <div className="dp-row-right">
           <ActionButton
@@ -1748,14 +1644,6 @@ export function TransfersPage({
           )}
         </div>
       </div>
-
-      {sessionLine && (
-        <p className="dp-session-strip" role="status">
-          <span className="dp-status-dot dp-status-dot--on" aria-hidden="true" />
-          {sessionLine}
-        </p>
-      )}
-
       <div className="dp-fm-tabs">
         <SegmentedControl<TransfersTab>
           ariaLabel={t("transfers.title")}
@@ -1791,87 +1679,6 @@ export function TransfersPage({
           {nav.kind === "system" && nav.ownerHex !== null && renderSystem(nav)}
           {nav.kind === "folder" && nav.ownerHex !== null && renderFolder(nav)}
         </section>
-
-      {/* ---- Direct send to one connected system (Systems tab) ---- */}
-      <section className="dp-net" aria-label="Direct send">
-        <div className="dp-net-head">
-          <h3>Direct send</h3>
-          <span>
-            {effectivePeer
-              ? `To ${effectivePeer.peer.display_name} · ${effectivePeer.rttMs} ms`
-              : "No connected computer"}
-          </span>
-        </div>
-        <div
-          className={`dp-dropzone${isDragOver && !dropTargetHex ? " dp-dropzone--active" : ""}`}
-          aria-label="Drop files to send"
-        >
-          <TransferIcon size={16} />
-          <span className="dp-dropzone-copy">
-            <strong>
-              {dropTargetHex
-                ? "Drop on the system card to share with it"
-                : isDragOver
-                  ? "Drop files to start transfer"
-                  : effectivePeer
-                    ? `Drop files here to send to ${effectivePeer.peer.display_name}, or onto a system card to share with it`
-                    : "Connect a computer on Discover to send files directly"}
-            </strong>
-          </span>
-          {connectedPeers.length > 1 && (
-            <select
-              className="dp-select dp-select--compact"
-              aria-label="Destination computer"
-              value={effectivePeerHex ?? ""}
-              onChange={(e) => setSelectedPeerHex(e.target.value)}
-            >
-              {connectedPeers.map(({ peer }) => (
-                <option key={peer.peer_id_hex} value={peer.peer_id_hex}>
-                  {peer.display_name}
-                </option>
-              ))}
-            </select>
-          )}
-          <ActionButton
-            variant="primary"
-            size="sm"
-            disabled={!effectivePeer || sendingBusy}
-            onClick={() => void handleBrowseFiles()}
-          >
-            Choose files…
-          </ActionButton>
-        </div>
-        <div className="dp-share-bar dp-share-bar--plain">
-          <input
-            type="text"
-            className="dp-input dp-mono dp-share-path"
-            placeholder="Paste a file or folder path to send"
-            aria-label="Path to send"
-            value={sendPathInput}
-            onChange={(e) => setSendPathInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && sendPathInput.trim() && !sendingBusy) {
-                const path = sendPathInput;
-                void queuePaths([path]).then((ok) => {
-                  if (ok) setSendPathInput((prev) => (prev === path ? "" : prev));
-                });
-              }
-            }}
-          />
-          <ActionButton
-            size="sm"
-            disabled={!effectivePeer || sendingBusy || !sendPathInput.trim()}
-            onClick={() => {
-              const path = sendPathInput;
-              void queuePaths([path]).then((ok) => {
-                if (ok) setSendPathInput((prev) => (prev === path ? "" : prev));
-              });
-            }}
-          >
-            Send path
-          </ActionButton>
-        </div>
-      </section>
         </div>
       )}
 
@@ -2038,14 +1845,16 @@ export function TransfersPage({
           >
             <div className="dp-preview-head">
               <strong title={preview.name}>{preview.name}</strong>
-              <ActionButton
-                size="sm"
+              <button
+                type="button"
+                className="dp-icon-btn dp-preview-close"
                 autoFocus
+                title="Close"
                 aria-label="Close preview"
                 onClick={() => setPreview(null)}
               >
-                Close
-              </ActionButton>
+                <CloseIcon size={16} />
+              </button>
             </div>
             {preview.status === "loading" ? (
               <p role="status">Loading preview…</p>
