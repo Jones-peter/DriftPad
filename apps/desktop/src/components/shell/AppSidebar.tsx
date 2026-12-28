@@ -4,7 +4,6 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DeskIcon,
-  GlobeIcon,
   NetworkIcon,
   RadarIcon,
   SettingsIcon,
@@ -24,7 +23,6 @@ interface AppSidebarProps {
   /** QUIC listener state — drives the Local Network status. */
   quicListening: boolean;
   lanAddress: string;
-  discoveryEnabled: boolean;
   ownName: string;
   ownPlatform: string;
   connectionNumber: string;
@@ -51,7 +49,6 @@ export function AppSidebar({
   deviceCount,
   quicListening,
   lanAddress,
-  discoveryEnabled,
   ownName,
   ownPlatform,
   connectionNumber,
@@ -111,17 +108,6 @@ export function AppSidebar({
                   {lanAddress.replace(/:\d+$/, "")}
                 </span>
               ) : null}
-            </span>
-          </span>
-        </div>
-        <div className="dp-side-net-row">
-          <span className="dp-side-net-icon">
-            <GlobeIcon size={15} />
-          </span>
-          <span className="dp-side-net-text">
-            <strong>mDNS / Bonjour</strong>
-            <span className="dp-side-net-status">
-              {discoveryEnabled ? t("nav.discoveryOn") : t("nav.discoveryOff")}
             </span>
           </span>
         </div>

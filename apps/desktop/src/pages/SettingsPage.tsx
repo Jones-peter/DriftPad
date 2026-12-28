@@ -26,6 +26,7 @@ import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
 import {
   checkForGithubUpdate,
+  DEFAULT_APP_SETTINGS,
   downloadAndInstallUpdate,
   exportAuditLogJson,
   exportRedactedDiagnostics,
@@ -217,6 +218,30 @@ export function SettingsPage({
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetDone, setResetDone] = useState(false);
+
+  const resetToDefaults = () => {
+    setConfirmReset(false);
+    storeFileAccessByDefault(true);
+    onUpdateConfig((cfg) => {
+      const next = { ...DEFAULT_APP_SETTINGS, blocked_extensions: [] as string[] };
+      // Organisation-locked settings keep their managed values.
+      for (const id of snapshot.locked_settings) {
+        if (id in next && id in cfg.settings) {
+          (next as Record<string, unknown>)[id] =
+            cfg.settings[id as keyof typeof cfg.settings];
+        }
+      }
+      return { ...cfg, settings: next };
+    });
+    if (autostart) {
+      setAutostart(false);
+      setAutostartEnabled(false).catch(() => setAutostart(true));
+    }
+    setResetDone(true);
+    window.setTimeout(() => setResetDone(false), 3000);
+  };
 
   useEffect(() => {
     let active = true;
@@ -590,8 +615,15 @@ export function SettingsPage({
       </aside>
 
       <section className="dp-ios-detail" aria-label={activeHeading}>
-        <h2 className="dp-page-heading">{activeHeading}</h2>
-        <p className="dp-page-subtitle dp-settings-subtitle">{t("settings.subtitle")}</p>
+        <div className="dp-settings-head">
+          <div className="dp-settings-head-text">
+            <h2 className="dp-page-heading">{activeHeading}</h2>
+            <p className="dp-page-subtitle dp-settings-subtitle">{t("settings.subtitle")}</p>
+          </div>
+          <ActionButton size="sm" onClick={() => setConfirmReset(true)}>
+            {resetDone ? "Reset done" : "Reset to default"}
+          </ActionButton>
+        </div>
 
         {snapshot.locked_settings.length > 0 && (
           <div style={{ marginBottom: "1.1rem" }}>
@@ -883,6 +915,39 @@ export function SettingsPage({
 
         {diagnosticsJson && <pre className="dp-diag-pre">{diagnosticsJson}</pre>}
       </section>
+
+      {confirmReset && (
+        <div
+          className="dp-modal-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setConfirmReset(false);
+          }}
+        >
+          <div
+            className="dp-modal dp-confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="dp-reset-settings-title"
+            aria-describedby="dp-reset-settings-body"
+          >
+            <Mascot pose="approval" size={MASCOT_SIZE.modal} />
+            <h2 className="dp-modal-title" id="dp-reset-settings-title">
+              Reset settings to default?
+            </h2>
+            <p className="dp-modal-sub" id="dp-reset-settings-body">
+              Pointer, clipboard, file sharing, network, security and update
+              settings return to their defaults. Paired computers and your
+              desk arrangement stay as they are.
+            </p>
+            <div className="dp-modal-actions">
+              <ActionButton onClick={() => setConfirmReset(false)}>Cancel</ActionButton>
+              <ActionButton variant="primary" autoFocus onClick={resetToDefaults}>
+                Reset to default
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

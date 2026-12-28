@@ -61,7 +61,7 @@ warn on first install.
    — every connection, every time. Add two, three or more systems (up to
    eight) to the same desk. A system already controlled by someone else
    is **busy** and refuses until it disconnects.
-3. **Drift.** Arrange all systems on the Desk tab, then move the cursor
+3. **Drift.** Arrange all systems on the Arrange Desk tab, then move the cursor
    across screen edges — mouse and keyboard cross from system to system.
    Clipboard follows (direction is configurable in Settings), files are
    shared on the local network file manager, and a hotkey — or Disconnect on one

@@ -230,15 +230,15 @@ export function PairingIllustration({ size = 84 }: { size?: number }) {
   );
 }
 
-/** Two monitors side by side — Desk toolbar accent. */
+/** Two monitors side by side — Arrange Desk accent. */
 export function DeskIllustration({ size = 72 }: { size?: number }) {
   return (
     <svg width={size} height={Math.round(size * 0.72)} viewBox="0 0 140 101" fill="none" aria-hidden="true" focusable="false">
-      <circle cx="70" cy="50" r="47" fill="#e8f1ff" />
-      <g transform="translate(-16 22) scale(0.62)">
+      <circle cx="70" cy="50" r="42" fill="#e8f1ff" />
+      <g transform="translate(8 26) scale(0.54)">
         <DeviceIllustration tone={0} size={140} variant="monitor" />
       </g>
-      <g transform="translate(52 22) scale(0.62)">
+      <g transform="translate(58 26) scale(0.54)">
         <DeviceIllustration tone={2} size={140} variant="monitor" />
       </g>
       <path d="M64 44l13 20 3.8-8.4 8.6-3L64 44Z" fill="#14181f" stroke="#ffffff" strokeWidth="2.4" strokeLinejoin="round" />

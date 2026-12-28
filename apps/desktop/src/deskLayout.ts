@@ -215,7 +215,7 @@ const REL_TOLERANCE_DIP = 8;
 
 /**
  * Where a peer monitor sits relative to this computer's monitors (their
- * union bounding box), in plain words for the Desk page. A peer whose
+ * union bounding box), in plain words for the Arrange Desk page. A peer whose
  * right edge touches our left edge is "left", and so on; overlapping
  * ranges on an axis count as aligned on that axis.
  */
@@ -356,7 +356,7 @@ export function mergeDeskMonitors(
 }
 
 /**
- * Monitors shown on the Desk page: this computer's displays plus the
+ * Monitors shown on the Arrange Desk page: this computer's displays plus the
  * displays of the computer that is connected right now. Persisted
  * entries for previously connected computers stay in the saved
  * arrangement (so their position is remembered on reconnect) but are
