@@ -13,6 +13,7 @@ pub mod motion;
 pub mod policy;
 pub mod preview;
 pub mod support_matrix;
+pub mod system_status;
 #[cfg(target_os = "windows")]
 pub mod windows;
 pub mod windows_keymap;
@@ -51,6 +52,7 @@ pub use preview::{
     capture_preview_thumbnail,
 };
 pub use support_matrix::{DisplaySessionKind, PlatformSupportReport, probe_current_session};
+pub use system_status::local_system_status;
 pub use windows_service::{ServicePrivilegeReport, probe_service_privilege};
 
 /// Fixed-size, zero-heap local input event emitted by OS capture hooks.
@@ -496,6 +498,24 @@ pub fn native_keyboard_diagnostics() -> KeyboardDiagnostics {
     #[cfg(not(target_os = "windows"))]
     {
         KeyboardDiagnostics::default()
+    }
+}
+
+/// Physical modifier state right now as a HID modifier mask
+/// (bits for usages `0xE0..=0xE7`), read from the OS rather than
+/// from captured events — the stuck-modifier watchdog's source of
+/// truth when a key-up was missed. `None` where the platform
+/// cannot report it (the watchdog then relies on event tracking
+/// plus the EnterScreen resync only; it never guesses).
+#[must_use]
+pub fn physical_modifier_mask() -> Option<u8> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(windows::physical_modifier_mask())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 

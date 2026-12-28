@@ -32,11 +32,11 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -321,6 +321,26 @@ static KEYBOARD_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// Watchdog state, only touched on the hook thread's timer handler.
 static HOOK_WATCHDOG: Mutex<HookWatchdog> = Mutex::new(HookWatchdog::new());
+
+/// Physical modifier mask (HID `0xE0..=0xE7` bits) from
+/// `GetAsyncKeyState`: authoritative even when a hook missed a
+/// key-up (focus loss, hook reinstall, crossing race). Injected
+/// modifiers on a controlled client also report here, so this is
+/// only consulted on the controlling machine.
+#[allow(unsafe_code)]
+pub(crate) fn physical_modifier_mask() -> u8 {
+    // VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN,
+    // VK_RCONTROL, VK_RSHIFT, VK_RMENU, VK_RWIN.
+    const VKS: [i32; 8] = [0xA2, 0xA0, 0xA4, 0x5B, 0xA3, 0xA1, 0xA5, 0x5C];
+    let mut mask = 0u8;
+    for (bit, vk) in VKS.iter().enumerate() {
+        // SAFETY: GetAsyncKeyState is a pure query; high bit = down.
+        if unsafe { GetAsyncKeyState(*vk) } < 0 {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
 
 /// Cumulative keyboard-path diagnostics for this machine.
 #[must_use]

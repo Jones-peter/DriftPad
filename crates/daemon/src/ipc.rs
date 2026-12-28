@@ -60,8 +60,9 @@ pub enum DaemonCommand {
     },
     /// Persists updated configuration and desk monitor arrangement.
     SaveConfig {
-        /// Updated configuration.
-        config: DaemonPersistentConfig,
+        /// Updated configuration (boxed: the config is large and
+        /// this enum travels by value on every IPC call).
+        config: Box<DaemonPersistentConfig>,
     },
     /// Queries local physical monitors and DPI scales.
     ListMonitors,
@@ -891,8 +892,11 @@ impl DaemonIpcState {
                         .map(|p| p.peer_id_hex)
                         .collect();
                     let submitted_stamp = config.desk_layout_stamp.clone();
-                    config.desk_monitors =
-                        merge_desk_monitors(&guard.desk_monitors, config.desk_monitors, &trusted);
+                    config.desk_monitors = merge_desk_monitors(
+                        &guard.desk_monitors,
+                        std::mem::take(&mut config.desk_monitors),
+                        &trusted,
+                    );
                     // Desk sync stamp: the backend owns the stamp, the
                     // UI only echoes the one its snapshot carried. A
                     // save whose snapshot predates a layout synced
@@ -921,7 +925,7 @@ impl DaemonIpcState {
                     } else {
                         config.desk_layout_stamp = guard.desk_layout_stamp.clone();
                     }
-                    *guard = config.clone();
+                    *guard = (*config).clone();
                 }
                 match config.save_to_dir(&self.data_dir) {
                     Ok(()) => IpcResponse::Ok {

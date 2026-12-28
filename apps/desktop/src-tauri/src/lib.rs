@@ -262,6 +262,7 @@ async fn get_ui_snapshot(
 
 #[tauri::command]
 async fn save_ui_config(
+    app: AppHandle,
     bridge: State<'_, DesktopBridgeState>,
     config: serde_json::Value,
 ) -> Result<IpcResponse, String> {
@@ -281,10 +282,27 @@ async fn save_ui_config(
         .embedded_state
         .pairing_gate()
         .set_file_access_default(config.settings.default_file_access);
+    // Close-mode change takes effect immediately: the tray icon
+    // appears only in "hide to tray" mode and is removed in the
+    // default quit mode.
+    sync_tray_icon(&app, !config.settings.close_quits());
+    sync_drift_island(
+        &app,
+        config.settings.drift_island_enabled
+            && driftpad_daemon::plugin_enabled(
+                bridge.embedded_state.data_dir(),
+                &config.settings.disabled_plugins,
+                "drift-island",
+            ),
+    );
     let stamp_before = bridge.embedded_state.desk_layout_stamp();
     let submitted_stamp = config.desk_layout_stamp.clone();
     let submitted_desk = config.desk_monitors.clone();
-    let response = bridge.dispatch(DaemonCommand::SaveConfig { config }).await;
+    let response = bridge
+        .dispatch(DaemonCommand::SaveConfig {
+            config: Box::new(config),
+        })
+        .await;
     bridge
         .embedded_state
         .apply_local_desk_positions(&submitted_desk, &submitted_stamp);
@@ -893,6 +911,20 @@ fn list_screen_previews(bridge: State<'_, DesktopBridgeState>) -> Vec<PeerPrevie
     bridge.hub.list_previews()
 }
 
+/// This machine's battery/volume for the Home status card.
+/// Fields are null where the platform cannot read them (no
+/// battery, macOS volume) — the UI shows "unavailable".
+#[tauri::command]
+fn get_local_system_status() -> serde_json::Value {
+    let status = driftpad_platform::local_system_status();
+    serde_json::json!({
+        "battery_percent": status.battery_percent,
+        "charging": status.charging,
+        "volume_percent": status.volume_percent,
+        "muted": status.muted,
+    })
+}
+
 #[tauri::command]
 fn set_transfers_paused(bridge: State<'_, DesktopBridgeState>, paused: bool) {
     bridge.hub.set_transfers_paused(paused);
@@ -1350,15 +1382,24 @@ fn revoke_qr_session(bridge: State<'_, DesktopBridgeState>, id: String) -> bool 
     bridge.qr_share.revoke_session(&id)
 }
 
+/// Neat-fit approval window sizes (logical px): compact, content
+/// fits without scrolling, never the old oversized 440x600 box.
+const APPROVAL_WINDOW_SIZE: (f64, f64) = (400.0, 540.0);
+const QR_APPROVAL_WINDOW_SIZE: (f64, f64) = (400.0, 500.0);
+
 /// Shows the QR-share approval window: its own always-on-top
 /// Tauri window so a visiting device's request is visible even
-/// when the main window is minimised or hidden to the tray.
-/// Created on demand, reused while open; the window's frontend
-/// closes it once no requests are pending.
+/// when the main window is minimised (or hidden to the tray in
+/// tray close mode). Created on demand, reused while open; the
+/// window's frontend closes it once no requests are pending.
 fn show_qr_approval_window(app: &AppHandle) {
     let app = app.clone();
     let _ = app.clone().run_on_main_thread(move || {
         if let Some(window) = app.get_webview_window("qr-approval") {
+            let _ = window.set_size(tauri::LogicalSize::new(
+                QR_APPROVAL_WINDOW_SIZE.0,
+                QR_APPROVAL_WINDOW_SIZE.1,
+            ));
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_always_on_top(true);
@@ -1371,7 +1412,7 @@ fn show_qr_approval_window(app: &AppHandle) {
             WebviewUrl::App("index.html?qrApproval=1".into()),
         )
         .title("DriftPad — QR share request")
-        .inner_size(440.0, 560.0)
+        .inner_size(QR_APPROVAL_WINDOW_SIZE.0, QR_APPROVAL_WINDOW_SIZE.1)
         .resizable(false)
         .always_on_top(true)
         .center()
@@ -1393,14 +1434,18 @@ fn show_qr_approval_window(app: &AppHandle) {
 }
 
 /// Shows the standalone approval window: its own always-on-top
-/// Tauri window (AnyDesk-style), so a connection request is visible
-/// even when the main window is minimised or hidden to the tray.
-/// Created on demand, reused while open, closed by the pairing
-/// watcher once the request resolves or expires.
+/// Tauri window, so a connection request is visible even when
+/// the main window is minimised (or hidden to the tray in tray
+/// close mode). Created on demand, reused while open, closed by
+/// the pairing watcher once the request resolves or expires.
 fn show_approval_window(app: &AppHandle) {
     let app = app.clone();
     let _ = app.clone().run_on_main_thread(move || {
         if let Some(window) = app.get_webview_window("approval") {
+            let _ = window.set_size(tauri::LogicalSize::new(
+                APPROVAL_WINDOW_SIZE.0,
+                APPROVAL_WINDOW_SIZE.1,
+            ));
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_always_on_top(true);
@@ -1413,7 +1458,7 @@ fn show_approval_window(app: &AppHandle) {
             WebviewUrl::App("index.html?approval=1".into()),
         )
         .title("DriftPad — Connection request")
-        .inner_size(440.0, 600.0)
+        .inner_size(APPROVAL_WINDOW_SIZE.0, APPROVAL_WINDOW_SIZE.1)
         .resizable(false)
         .always_on_top(true)
         .center()
@@ -1444,7 +1489,234 @@ fn close_approval_window(app: &AppHandle) {
     });
 }
 
-/// Runs the Driftpad Tauri desktop application with system tray menu.
+/// Drift Island overlay window size (logical px): room for the
+/// compact pill plus its expanded state, top-centre.
+const ISLAND_WINDOW_SIZE: (f64, f64) = (340.0, 132.0);
+
+/// Creates/removes the Drift Island pill to match the setting
+/// (and the built-in plugin gate, checked by the caller).
+/// Transparent, frameless, always-on-top, skip-taskbar and
+/// non-focusable: it never steals focus or keystrokes, it only
+/// shows status and offers a shortcut to the real windows.
+fn sync_drift_island(app: &AppHandle, enabled: bool) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if !enabled {
+            if let Some(window) = app.get_webview_window("island") {
+                let _ = window.close();
+            }
+            return;
+        }
+        if let Some(window) = app.get_webview_window("island") {
+            let _ = window.show();
+            return;
+        }
+        let builder = WebviewWindowBuilder::new(
+            &app,
+            "island",
+            WebviewUrl::App("index.html?island=1".into()),
+        )
+        .title("DriftPad Island")
+        .inner_size(ISLAND_WINDOW_SIZE.0, ISLAND_WINDOW_SIZE.1)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .focusable(false);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.transparent(true);
+        match builder.build() {
+            Ok(window) => {
+                // Top-centre of the primary monitor.
+                if let Ok(Some(monitor)) = window.primary_monitor() {
+                    let scale = monitor.scale_factor();
+                    let size = monitor.size();
+                    let pos = monitor.position();
+                    let x = f64::from(pos.x) / scale
+                        + (f64::from(size.width) / scale - ISLAND_WINDOW_SIZE.0) / 2.0;
+                    let y = f64::from(pos.y) / scale + 6.0;
+                    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+                }
+                let _ = window.set_always_on_top(true);
+                let _ = window.show();
+            }
+            Err(err) => {
+                driftpad_daemon::log_line(
+                    driftpad_daemon::LogLevel::Error,
+                    "desktop.island",
+                    &format!("could not open Drift Island: {err}"),
+                );
+            }
+        }
+    });
+}
+
+/// Plugin registry for Settings → Plugins: built-ins plus
+/// discovered external manifests (listed, never executed).
+#[tauri::command]
+fn list_plugins(bridge: State<'_, DesktopBridgeState>) -> Vec<driftpad_daemon::PluginInfo> {
+    let settings = bridge.embedded_state.effective_settings();
+    driftpad_daemon::plugin_registry(bridge.embedded_state.data_dir(), &settings.disabled_plugins)
+}
+
+/// Allowlisted plugin action dispatch. The plugin must exist, be
+/// enabled, and declare the capability the action needs; anything
+/// else is refused. External plugins have no actions in the base
+/// system (no code execution from disk or network, ever).
+#[tauri::command]
+fn run_plugin_action(
+    bridge: State<'_, DesktopBridgeState>,
+    plugin_id: String,
+    action: String,
+) -> Result<String, String> {
+    let settings = bridge.embedded_state.effective_settings();
+    let registry = driftpad_daemon::plugin_registry(
+        bridge.embedded_state.data_dir(),
+        &settings.disabled_plugins,
+    );
+    let info = registry
+        .iter()
+        .find(|info| info.manifest.id == plugin_id)
+        .ok_or_else(|| format!("unknown plugin {plugin_id}"))?;
+    if !info.enabled {
+        return Err(format!("plugin {} is disabled", info.manifest.name));
+    }
+    if !info.builtin {
+        return Err(
+            "external plugins are manifest-only in this version; no actions run".to_owned(),
+        );
+    }
+    match (plugin_id.as_str(), action.as_str()) {
+        ("ping", "ping") => {
+            if !info
+                .manifest
+                .has_capability(driftpad_daemon::PluginCapability::Notifications)
+            {
+                return Err("ping plugin lacks the notifications capability".to_owned());
+            }
+            Ok("Pong from the DriftPad mascot.".to_owned())
+        }
+        ("system-status", "read") => {
+            if !info
+                .manifest
+                .has_capability(driftpad_daemon::PluginCapability::StatusRead)
+            {
+                return Err("system-status plugin lacks the status-read capability".to_owned());
+            }
+            let status = driftpad_platform::local_system_status();
+            Ok(format!(
+                "Battery {}, volume {}",
+                status
+                    .battery_percent
+                    .map_or("unavailable".to_owned(), |v| format!("{v}%")),
+                status
+                    .volume_percent
+                    .map_or("unavailable".to_owned(), |v| format!("{v}%")),
+            ))
+        }
+        _ => Err(format!("action {action} is not available for {plugin_id}")),
+    }
+}
+
+/// Island shortcut: open the real approval window (the island
+/// itself never approves anything).
+#[tauri::command]
+fn island_open_approval(app: AppHandle) {
+    show_approval_window(&app);
+}
+
+/// Island shortcut: bring the main window forward.
+#[tauri::command]
+fn island_open_main(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Full quit: release held input, say goodbye to every peer, stop
+/// the QR share, close overlays, then exit the process. Nothing
+/// keeps running in the background or tray after this.
+fn shutdown_app(app: &AppHandle) {
+    let bridge = app.state::<DesktopBridgeState>();
+    bridge.hub.force_return_local();
+    bridge.hub.disconnect_all_peers(GoodbyeReason::AppShutdown);
+    bridge.qr_share.stop();
+    if let Some(window) = app.get_webview_window("island") {
+        let _ = window.close();
+    }
+    session_bridge::close_all_identify_overlays(app);
+    // Brief grace so ReleaseAll/Goodbye frames flush before exit.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    app.exit(0);
+}
+
+/// Creates the tray icon only in "hide to tray" close mode and
+/// removes it in the default quit mode, so a quit-mode install
+/// never shows a lingering tray icon. Safe to call repeatedly
+/// (startup + every settings save).
+fn sync_tray_icon(app: &AppHandle, tray_mode: bool) {
+    if !tray_mode {
+        let _ = app.remove_tray_by_id("driftpad-tray");
+        return;
+    }
+    if app.tray_by_id("driftpad-tray").is_some() {
+        return;
+    }
+    let built = (|| -> Result<(), tauri::Error> {
+        let show_item = MenuItemBuilder::new("Open DriftPad")
+            .id("show")
+            .build(app)?;
+        let panic_item = MenuItemBuilder::new("Return Control Local (Panic)")
+            .id("panic")
+            .build(app)?;
+        let quit_item = MenuItemBuilder::new("Quit DriftPad")
+            .id("quit")
+            .build(app)?;
+        let menu = MenuBuilder::new(app)
+            .items(&[&show_item, &panic_item, &quit_item])
+            .build()?;
+        let mut tray_builder = TrayIconBuilder::with_id("driftpad-tray")
+            .tooltip("DriftPad — Your computers, one desk.")
+            .menu(&menu)
+            .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "show" => {
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+                "panic" => {
+                    let bridge = app_handle.state::<DesktopBridgeState>();
+                    bridge.hub.force_return_local();
+                    let _ = bridge.embedded_state.handle(IpcEnvelope {
+                        token: bridge.embedded_token.clone(),
+                        command: DaemonCommand::PanicRelease,
+                    });
+                }
+                "quit" => shutdown_app(app_handle),
+                _ => {}
+            });
+        if let Some(icon) = app.default_window_icon().cloned() {
+            tray_builder = tray_builder.icon(icon);
+        }
+        let _tray = tray_builder.build(app)?;
+        Ok(())
+    })();
+    if let Err(err) = built {
+        driftpad_daemon::log_line(
+            driftpad_daemon::LogLevel::Error,
+            "desktop.tray",
+            &format!("could not create tray icon: {err}"),
+        );
+    }
+}
+
+/// Runs the DriftPad Tauri desktop application.
 ///
 /// # Errors
 /// Returns [`tauri::Error`] if the Tauri runtime fails to initialize.
@@ -1482,21 +1754,28 @@ pub fn run() -> Result<(), tauri::Error> {
                         .resolve_consent_with_file_access(req.id, false, None);
                 }
             }
-            // Main window close hides to the tray (the listener and
-            // approval window keep working); tray Quit exits.
+            // Main window close: quit fully by default (no
+            // background/tray lingering). Only the explicit
+            // Settings "Hide to tray" mode hides instead, keeping
+            // the listener + approval window working. Minimising
+            // is untouched in both modes, so an approval request
+            // still pops up over a minimised main window.
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = window.hide();
-                } else if matches!(event, tauri::WindowEvent::Destroyed) {
-                    session_bridge::close_all_identify_overlays(window.app_handle());
-                    window
-                        .app_handle()
+                    let app = window.app_handle();
+                    let tray_mode = !app
                         .state::<DesktopBridgeState>()
-                        .hub
-                        .disconnect_all_peers(GoodbyeReason::AppShutdown);
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    window.app_handle().exit(0);
+                        .embedded_state
+                        .effective_settings()
+                        .close_quits();
+                    if tray_mode {
+                        let _ = window.hide();
+                    } else {
+                        shutdown_app(app);
+                    }
+                } else if matches!(event, tauri::WindowEvent::Destroyed) {
+                    shutdown_app(window.app_handle());
                 }
             }
         })
@@ -1724,54 +2003,28 @@ pub fn run() -> Result<(), tauri::Error> {
                 }
             });
 
-            let show_item = MenuItemBuilder::new("Open DriftPad")
-                .id("show")
-                .build(app)?;
-            let panic_item = MenuItemBuilder::new("Return Control Local (Panic)")
-                .id("panic")
-                .build(app)?;
-            let quit_item = MenuItemBuilder::new("Quit DriftPad")
-                .id("quit")
-                .build(app)?;
-
-            let menu = MenuBuilder::new(app)
-                .items(&[&show_item, &panic_item, &quit_item])
-                .build()?;
-
-            let mut tray_builder = TrayIconBuilder::with_id("driftpad-tray")
-                .tooltip("Driftpad — Your computers, one desk.")
-                .menu(&menu)
-                .on_menu_event(|app_handle, event| match event.id().as_ref() {
-                    "show" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "panic" => {
-                        let bridge = app_handle.state::<DesktopBridgeState>();
-                        bridge.hub.force_return_local();
-                        let _ = bridge.embedded_state.handle(IpcEnvelope {
-                            token: bridge.embedded_token.clone(),
-                            command: DaemonCommand::PanicRelease,
-                        });
-                    }
-                    "quit" => {
-                        app_handle
-                            .state::<DesktopBridgeState>()
-                            .hub
-                            .disconnect_all_peers(GoodbyeReason::AppShutdown);
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                        app_handle.exit(0);
-                    }
-                    _ => {}
-                });
-
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+            // Tray icon only exists in "hide to tray" close mode;
+            // the default quit mode leaves nothing behind.
+            sync_tray_icon(
+                app.handle(),
+                !app.state::<DesktopBridgeState>()
+                    .embedded_state
+                    .effective_settings()
+                    .close_quits(),
+            );
+            {
+                let bridge = app.state::<DesktopBridgeState>();
+                let settings = bridge.embedded_state.effective_settings();
+                sync_drift_island(
+                    app.handle(),
+                    settings.drift_island_enabled
+                        && driftpad_daemon::plugin_enabled(
+                            bridge.embedded_state.data_dir(),
+                            &settings.disabled_plugins,
+                            "drift-island",
+                        ),
+                );
             }
-            let _tray = tray_builder.build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1818,6 +2071,11 @@ pub fn run() -> Result<(), tauri::Error> {
             qr_share_pending,
             respond_qr_share_request,
             revoke_qr_session,
+            island_open_approval,
+            island_open_main,
+            get_local_system_status,
+            list_plugins,
+            run_plugin_action,
         ])
         .run(tauri::generate_context!())
 }

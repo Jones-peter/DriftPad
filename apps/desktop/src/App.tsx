@@ -15,6 +15,7 @@ import {
 } from "./components/ui/Icons";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { CrossingOverlay } from "./components/CrossingOverlay";
+import { DriftIsland } from "./components/DriftIsland";
 import { QrShareModal } from "./components/QrShareModal";
 import { QrApprovalWindow } from "./components/QrApprovalWindow";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
@@ -245,6 +246,11 @@ export function App() {
   // Standalone desktop-wide Identify overlay window mode (?identify=N&name=...)
   const overlayParams =
     typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  // Drift Island mascot pill overlay (?island=1), opened by the
+  // backend top-centre, transparent and non-focusable.
+  if (overlayParams?.get("island") === "1") {
+    return <DriftIsland />;
+  }
   if (overlayParams?.get("approval") === "1") {
     return <ApprovalWindow />;
   }

@@ -32,6 +32,9 @@ import {
   exportAuditLogJson,
   exportRedactedDiagnostics,
   fetchAutostartEnabled,
+  fetchPlugins,
+  runPluginAction,
+  type PluginInfo,
   loadFileAccessByDefault,
   openExternalUrl,
   parseUpdateChannel,
@@ -92,6 +95,18 @@ const SETTINGS_CATALOG: SettingsCatalogEntry[] = [
     category: "general",
     title: "Start DriftPad on login",
     description: "Launch DriftPad automatically when you sign in to this computer.",
+  },
+  {
+    id: "close_behavior",
+    category: "general",
+    title: "When closing the window",
+    description: "Quit DriftPad completely (default — nothing keeps running in the background), or hide to the system tray and keep listening. Minimising never quits, so connection requests still pop up.",
+  },
+  {
+    id: "drift_island_enabled",
+    category: "general",
+    title: "Drift Island",
+    description: "Compact mascot pill at the top of the screen showing connection status, transfer progress and approval prompts. It never steals focus; click it to expand.",
   },
   {
     id: "connection_request_notifications",
@@ -315,6 +330,8 @@ export function SettingsPage({
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [pluginMessage, setPluginMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetDone, setResetDone] = useState(false);
 
@@ -353,6 +370,38 @@ export function SettingsPage({
       active = false;
     };
   }, []);
+
+  const disabledPlugins = snapshot.config.settings.disabled_plugins ?? [];
+  const disabledPluginsKey = disabledPlugins.join(",");
+  useEffect(() => {
+    let active = true;
+    void fetchPlugins().then((list) => {
+      if (active) setPlugins(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, [disabledPluginsKey]);
+
+  const togglePlugin = (plugin: PluginInfo, next: boolean) => {
+    setPlugins((list) =>
+      list.map((item) =>
+        item.manifest.id === plugin.manifest.id ? { ...item, enabled: next } : item,
+      ),
+    );
+    onUpdateConfig((cfg) => {
+      const disabled = new Set(cfg.settings.disabled_plugins ?? []);
+      if (next) {
+        disabled.delete(plugin.manifest.id);
+      } else {
+        disabled.add(plugin.manifest.id);
+      }
+      return {
+        ...cfg,
+        settings: { ...cfg.settings, disabled_plugins: [...disabled] },
+      };
+    });
+  };
 
   const isSearching = settingsQuery.trim().length > 0;
 
@@ -522,6 +571,44 @@ export function SettingsPage({
                 })
                 .finally(() => setAutostartBusy(false));
             }}
+          />
+        );
+      case "close_behavior":
+        return (
+          <span className="dp-ios-select-wrap">
+            <select
+              className="dp-ios-select"
+              disabled={locked}
+              aria-label={item.title}
+              value={s.close_behavior === "tray" ? "tray" : "quit"}
+              onChange={(e) =>
+                onUpdateConfig((cfg) => ({
+                  ...cfg,
+                  settings: {
+                    ...cfg.settings,
+                    close_behavior: e.target.value === "tray" ? "tray" : "quit",
+                  },
+                }))
+              }
+            >
+              <option value="quit">Quit completely</option>
+              <option value="tray">Hide to tray</option>
+            </select>
+            <ChevronRightIcon size={14} />
+          </span>
+        );
+      case "drift_island_enabled":
+        return (
+          <ToggleSwitch
+            label={item.title}
+            disabled={locked}
+            checked={s.drift_island_enabled ?? true}
+            onChange={(next) =>
+              onUpdateConfig((cfg) => ({
+                ...cfg,
+                settings: { ...cfg.settings, drift_island_enabled: next },
+              }))
+            }
           />
         );
       case "connection_request_notifications":
@@ -1155,6 +1242,63 @@ export function SettingsPage({
                 </span>
               </div>
             )}
+          </GroupedSection>
+        )}
+
+        {!isSearching &&
+          (selectedCategory === "all" || selectedCategory === "general") &&
+          plugins.length > 0 && (
+          <GroupedSection title="Plugins">
+            {plugins.map((plugin) => (
+              <GroupedRow
+                key={plugin.manifest.id}
+                icon={<Mascot pose={plugin.enabled ? "connected" : "idle"} size={MASCOT_SIZE.inline} />}
+                title={
+                  <>
+                    <span>{plugin.manifest.name}</span>{" "}
+                    <StatusBadge tone={plugin.builtin ? "ok" : "warn"}>
+                      {plugin.builtin ? "built-in" : "manifest only"}
+                    </StatusBadge>
+                  </>
+                }
+                description={`${plugin.manifest.description} Capabilities: ${
+                  plugin.manifest.capabilities.join(", ") || "none"
+                } · v${plugin.manifest.version}`}
+                trailing={
+                  <>
+                    {plugin.manifest.id === "ping" && plugin.enabled && (
+                      <ActionButton
+                        size="sm"
+                        onClick={() => {
+                          void runPluginAction("ping", "ping")
+                            .then(setPluginMessage)
+                            .catch((err: unknown) =>
+                              setPluginMessage(
+                                err instanceof Error ? err.message : String(err),
+                              ),
+                            );
+                        }}
+                      >
+                        Ping
+                      </ActionButton>
+                    )}
+                    <ToggleSwitch
+                      label={`${plugin.manifest.name} plugin`}
+                      checked={plugin.enabled}
+                      onChange={(next) => togglePlugin(plugin, next)}
+                    />
+                  </>
+                }
+              />
+            ))}
+            <div className="dp-row">
+              <span className="dp-row-desc">
+                External plugins are discovered from their manifest and listed here;
+                DriftPad does not run plugin code from disk or the network in this
+                version.
+                {pluginMessage ? ` ${pluginMessage}` : ""}
+              </span>
+            </div>
           </GroupedSection>
         )}
 

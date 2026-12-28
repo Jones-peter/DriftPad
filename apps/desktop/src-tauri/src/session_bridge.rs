@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use driftpad_core::{
     CrossingCandidate, CrossingResolution, DeskRect, EdgeHitDecision, InputCounters, KeyRoute,
-    StampDecision, SwitchGate, modifier_bit, modifier_usage, phys_to_dip, resolve_crossing,
-    suppression_reconcile,
+    StampDecision, SwitchGate, modifier_bit, modifier_reconcile, modifier_usage, phys_to_dip,
+    resolve_crossing, suppression_reconcile,
 };
 use driftpad_daemon::{AppSettings, DaemonIpcState, DeskLayoutApplyOutcome, LogLevel, log_line};
 use driftpad_net::{
@@ -32,14 +32,14 @@ use driftpad_platform::{
     InputInjectionBackend, MAX_MOTION_DRAIN_PER_RECV, MOTION_SMOOTHING_TICK_MS, MotionCoalescer,
     MotionSmoother, NativeClipboardBackend, PointerGain, PreviewSource, RawInputEvent,
     capture_preview_thumbnail, classify_enter, foreground_drag_files, hash_clipboard_files,
-    hash_clipboard_payload, is_log_worthy_count, native_cursor_position,
+    hash_clipboard_payload, is_log_worthy_count, local_system_status, native_cursor_position,
     native_injection_failure_counts, native_input_capture, native_input_injection,
     native_keyboard_diagnostics, native_monitor_backend, newer_motion_datagram,
-    register_input_wake,
+    physical_modifier_mask, register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, GoodbyeReason, MonitorId, MonitorSpec,
-    MotionDatagram, PreviewFrame, PreviewKind, ProtocolVersion, ScreenEdge,
+    MotionDatagram, PreviewFrame, PreviewKind, ProtocolVersion, ScreenEdge, SystemStatus,
 };
 use driftpad_transfer::{
     FileBatchKind, ReceivedFileBatch, TransferPacer, TransferPolicy, TransferPolicyDirection,
@@ -154,6 +154,13 @@ pub(crate) struct LivePeerMetric {
     /// Foreground window belongs to DriftPad itself (diagnostic:
     /// capture must work regardless of local focus).
     pub foreground_is_own_process: bool,
+    /// Peer's self-reported battery percent (`None` = no battery,
+    /// old peer, or not reported yet — never guessed).
+    pub battery_percent: Option<u8>,
+    pub charging: Option<bool>,
+    /// Peer's self-reported master volume percent / mute.
+    pub volume_percent: Option<u8>,
+    pub muted: Option<bool>,
 }
 
 /// Ordered, reliable outbound work for a peer. Motion deliberately does NOT
@@ -174,6 +181,8 @@ enum PeerOutbound {
     },
     /// Preview thumbnail (own or relayed from a fellow client).
     Preview(PreviewFrame),
+    /// Battery/volume status for this peer.
+    SystemStatus(SystemStatus),
     SendFiles(Vec<PathBuf>),
     /// Stop this peer's supervisor. `Some(reason)` = intentional
     /// end: send `ReleaseAll` + `Goodbye{reason}` and close with the
@@ -638,6 +647,13 @@ type PreviewStore = Arc<RwLock<BTreeMap<String, VecDeque<StoredPreview>>>>;
 /// Records a preview frame in the store. Identical consecutive
 /// thumbnails (unchanged wallpaper) only refresh the timestamps
 /// instead of filling the history with copies.
+fn status_for(
+    store: &Arc<RwLock<BTreeMap<String, SystemStatus>>>,
+    peer_id_hex: &str,
+) -> Option<SystemStatus> {
+    store.read().ok()?.get(peer_id_hex).copied()
+}
+
 fn record_preview(store: &PreviewStore, frame: &PreviewFrame) {
     let data_url = format!("data:image/jpeg;base64,{}", base64_encode(&frame.jpeg));
     if let Ok(mut guard) = store.write() {
@@ -1275,6 +1291,9 @@ pub(crate) struct ServerHub {
     shares: Arc<ShareHub>,
     /// Preview thumbnails per system (latest + history, memory only).
     previews: PreviewStore,
+    /// Latest self-reported battery/volume per peer (memory only).
+    peer_status: Arc<RwLock<BTreeMap<String, SystemStatus>>>,
+    status_started: Arc<AtomicBool>,
     /// This system's peer id + display name, for preview frames.
     local_identity: Arc<RwLock<Option<(String, String)>>>,
     preview_started: Arc<AtomicBool>,
@@ -1317,6 +1336,8 @@ impl ServerHub {
             pacer: Arc::new(TransferPacer::new()),
             shares: Arc::new(ShareHub::new()),
             previews: Arc::new(RwLock::new(BTreeMap::new())),
+            peer_status: Arc::new(RwLock::new(BTreeMap::new())),
+            status_started: Arc::new(AtomicBool::new(false)),
             local_identity: Arc::new(RwLock::new(None)),
             preview_started: Arc::new(AtomicBool::new(false)),
             pending_drag_relay: Arc::new(Mutex::new(None)),
@@ -1640,6 +1661,14 @@ impl ServerHub {
                             suppression_active: kb.suppression_active,
                             cursor_clipped: kb.cursor_clipped,
                             foreground_is_own_process: kb.foreground_is_own_process,
+                            battery_percent: status_for(&self.peer_status, &p.peer_id_hex)
+                                .and_then(|st| st.battery_percent),
+                            charging: status_for(&self.peer_status, &p.peer_id_hex)
+                                .and_then(|st| st.charging),
+                            volume_percent: status_for(&self.peer_status, &p.peer_id_hex)
+                                .and_then(|st| st.volume_percent),
+                            muted: status_for(&self.peer_status, &p.peer_id_hex)
+                                .and_then(|st| st.muted),
                         }
                     })
                     .collect()
@@ -1680,6 +1709,12 @@ impl ServerHub {
                     suppression_active: kb.suppression_active,
                     cursor_clipped: kb.cursor_clipped,
                     foreground_is_own_process: kb.foreground_is_own_process,
+                    battery_percent: status_for(&self.peer_status, peer_id_hex)
+                        .and_then(|st| st.battery_percent),
+                    charging: status_for(&self.peer_status, peer_id_hex).and_then(|st| st.charging),
+                    volume_percent: status_for(&self.peer_status, peer_id_hex)
+                        .and_then(|st| st.volume_percent),
+                    muted: status_for(&self.peer_status, peer_id_hex).and_then(|st| st.muted),
                 });
             }
         }
@@ -1983,6 +2018,59 @@ impl ServerHub {
         }
     }
 
+    /// Records a peer's self-reported battery/volume.
+    pub(crate) fn record_system_status(&self, peer_id_hex: &str, status: SystemStatus) {
+        if let Ok(mut guard) = self.peer_status.write() {
+            guard.insert(peer_id_hex.to_owned(), status);
+        }
+    }
+
+    fn broadcast_system_status(&self, status: SystemStatus) {
+        if let Ok(guard) = self.peers.read() {
+            for peer in guard.values() {
+                if peer.connected.load(Ordering::Acquire) {
+                    let _ = peer.tx.send(PeerOutbound::SystemStatus(status));
+                }
+            }
+        }
+    }
+
+    /// Low-rate battery/volume sender (controller side): reports
+    /// this machine to connected clients every 30 s, only while
+    /// at least one is connected. Empty status (nothing readable)
+    /// is not sent.
+    fn ensure_status_sender(&self) {
+        if self.status_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("driftpad-status".to_owned())
+            .spawn(move || {
+                loop {
+                    let connected = hub.peers.read().is_ok_and(|guard| {
+                        guard.values().any(|p| p.connected.load(Ordering::Acquire))
+                    });
+                    if connected {
+                        let status = local_system_status();
+                        if !status.is_empty() {
+                            hub.broadcast_system_status(status);
+                        }
+                        std::thread::sleep(Duration::from_secs(30));
+                    } else {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            log_line(
+                LogLevel::Warn,
+                "session",
+                "status sender thread failed to start",
+            );
+        }
+    }
+
     /// Records a received/local preview frame for the UI.
     pub(crate) fn record_preview_frame(&self, frame: &PreviewFrame) {
         record_preview(&self.previews, frame);
@@ -2190,6 +2278,8 @@ impl ServerHub {
             let mut last_unsuppressed_repair_ms: u64 = 0;
             // Held-modifier mask (HID 0xE0..=0xE7 bits) for EnterScreen.
             let mut held_modifiers_mask: u8 = 0;
+            let mut last_modifier_watchdog_ms: u64 = 0;
+            let mut last_enter_resync_ms: u64 = 0;
             let mut was_remote = false;
             let counters = state.input_counters();
             let mut had_connected_peer = false;
@@ -2304,8 +2394,20 @@ impl ServerHub {
                                 "silence fail-safe: no heartbeat from {pid} for >{SILENCE_FAILSAFE_MS}ms, returning control locally"
                             ),
                         );
+                        // Best-effort ReleaseAll first: if the link is
+                        // actually alive (heartbeat path stale), the
+                        // client must not keep Ctrl/keys held.
+                        if let Ok(guard) = hub.peers.read()
+                            && let Some(p) = guard.get(&pid)
+                        {
+                            let _ = p.tx.send(PeerOutbound::Control(FastControlMsg::ReleaseAll));
+                        }
                         gate.leave_to_local(monotonic_ms(), None);
                         pending_enter = None;
+                        held_modifiers_mask = 0;
+                        ctrl_down = false;
+                        alt_down = false;
+                        shift_down = false;
                         let _ = capture.set_suppression(false);
                         warp_to_saved_local_pos(&mut *capture, &gate);
                         prev_local_cx = None;
@@ -2382,6 +2484,77 @@ impl ServerHub {
                                 cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
                             let _ = send_enter_screen(&hub, pending, baseline);
                         }
+                    }
+                }
+
+                // Stuck-modifier watchdog (while remote): reconcile
+                // the tracked held mask against the *physical* key
+                // state every second, so a key-up missed by capture
+                // (focus loss, hook reinstall, crossing race) is
+                // released on the client within ~1s instead of
+                // sticking Ctrl until disconnect. Then resync
+                // EnterScreen (same entry_seq, current mask) every
+                // 2s: the client reconciles its injected modifiers
+                // to that mask, healing a key-up frame lost in
+                // transit. Old clients ignore the resync payload
+                // (ReAckOnly), so this is mixed-version safe.
+                if gate.is_remote()
+                    && let Some(pid) = gate.active_peer().map(str::to_owned)
+                {
+                    let now_ms = monotonic_ms();
+                    if now_ms.saturating_sub(last_modifier_watchdog_ms) >= 1_000 {
+                        last_modifier_watchdog_ms = now_ms;
+                        if let Some(physical) = physical_modifier_mask() {
+                            let (press, release) =
+                                modifier_reconcile(held_modifiers_mask, physical);
+                            if press != 0 || release != 0 {
+                                log_line(
+                                    LogLevel::Warn,
+                                    "session",
+                                    &format!(
+                                        "modifier watchdog: tracked={held_modifiers_mask:#010b} physical={physical:#010b}; pressing {press:#010b}, releasing {release:#010b} on {pid}"
+                                    ),
+                                );
+                                if let Ok(guard) = hub.peers.read()
+                                    && let Some(peer) = guard.get(&pid)
+                                {
+                                    for bit in 0..8u8 {
+                                        if let Some(usage) = modifier_usage(bit) {
+                                            if release & (1 << bit) != 0 {
+                                                let _ = peer.tx.send(PeerOutbound::Control(
+                                                    FastControlMsg::KeyEvent {
+                                                        usage,
+                                                        pressed: false,
+                                                    },
+                                                ));
+                                            }
+                                            if press & (1 << bit) != 0 {
+                                                let _ = peer.tx.send(PeerOutbound::Control(
+                                                    FastControlMsg::KeyEvent {
+                                                        usage,
+                                                        pressed: true,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                held_modifiers_mask = physical;
+                                ctrl_down = physical & 0b0001_0001 != 0;
+                                shift_down = physical & 0b0010_0010 != 0;
+                                alt_down = physical & 0b0100_0100 != 0;
+                            }
+                        }
+                    }
+                    if now_ms.saturating_sub(last_enter_resync_ms) >= 2_000
+                        && let Some(pending) = pending_enter.as_mut()
+                        && pending.peer_id == pid
+                    {
+                        last_enter_resync_ms = now_ms;
+                        pending.held_modifiers = held_modifiers_mask;
+                        motion_seq = motion_seq.wrapping_add(1);
+                        let baseline = cumulative_motion(motion_seq, acc_x, acc_y, acc_sx, acc_sy);
+                        let _ = send_enter_screen(&hub, pending, baseline);
                     }
                 }
 
@@ -3124,6 +3297,7 @@ impl ServerHub {
             identity.display_name(),
         );
         self.ensure_preview_sender(state.clone());
+        self.ensure_status_sender();
         self.shares.set_identity(
             &identity.fingerprint().to_hex()[..32],
             identity.display_name(),
@@ -3581,6 +3755,9 @@ impl ServerHub {
                                         }
                                     });
                                 }
+                                PeerDataEvent::SystemStatus(status) => {
+                                    hub_data.record_system_status(&pid_data, status);
+                                }
                                 PeerDataEvent::Preview(frame) => {
                                     // Only record previews from the
                                     // connected peer itself (relayed
@@ -3748,6 +3925,12 @@ impl ServerHub {
                                     let dc = data_chan.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let _ = dc.send_preview(&frame).await;
+                                    });
+                                }
+                                PeerOutbound::SystemStatus(status) => {
+                                    let dc = data_chan.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = dc.send_system_status(&status).await;
                                     });
                                 }
                                 PeerOutbound::SendFiles(paths) => {
@@ -4627,6 +4810,9 @@ pub(crate) async fn run_client_session(
                             .await;
                         });
                     }
+                    PeerDataEvent::SystemStatus(status) => {
+                        hub_rx.record_system_status(&server_peer_id, status);
+                    }
                     PeerDataEvent::Preview(frame) => {
                         // From the controller: its own preview, or a
                         // fellow client's relayed with origin intact.
@@ -4781,6 +4967,39 @@ pub(crate) async fn run_client_session(
         );
     }
 
+    // Low-rate battery/volume sender for this controlled system.
+    {
+        let dc = data_chan.clone();
+        let stop = Arc::clone(&clip_stop);
+        let spawned = std::thread::Builder::new()
+            .name("driftpad-status".to_owned())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let status = local_system_status();
+                    if !status.is_empty() {
+                        let dc = dc.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = dc.send_system_status(&status).await;
+                        });
+                    }
+                    // Sleep in slices so session end stops promptly.
+                    for _ in 0..30 {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            log_line(
+                LogLevel::Warn,
+                "session",
+                "status sender thread failed to start",
+            );
+        }
+    }
+
     let mut drag_tracker = ClientDragTracker {
         button_down: false,
         distance_px: 0,
@@ -4795,6 +5014,10 @@ pub(crate) async fn run_client_session(
     };
     let mut active_remote = false;
     let mut active_entry_seq: u64 = 0;
+    // Modifiers this client has injected and not yet released;
+    // reconciled against every EnterScreen resync mask so a lost
+    // key-up cannot stick Ctrl here.
+    let mut injected_modifier_mask: u8 = 0;
     let mut has_prev_motion = false;
     let mut last_seq: u32 = 0;
     let mut prev_sx: i32 = 0;
@@ -5054,6 +5277,7 @@ pub(crate) async fn run_client_session(
                                                 inject_failures.saturating_add(1);
                                         }
                                     }
+                                    injected_modifier_mask = held_modifiers;
                                     if let Err(err) =
                                         injector.warp_cursor(target_mon, abs_x_px, abs_y_px)
                                     {
@@ -5074,6 +5298,41 @@ pub(crate) async fn run_client_session(
                                     // Server retry/resync of the active entry:
                                     // re-ack without warping the cursor back to
                                     // the entry point or resetting motion.
+                                    // The resync mask is authoritative:
+                                    // release modifiers the controller no
+                                    // longer holds (missed/lost key-up —
+                                    // the stuck-Ctrl heal) and press any
+                                    // it holds that we never received.
+                                    let (press, release) = modifier_reconcile(
+                                        injected_modifier_mask,
+                                        held_modifiers,
+                                    );
+                                    if press != 0 || release != 0 {
+                                        log_line(
+                                            LogLevel::Warn,
+                                            "session",
+                                            &format!(
+                                                "modifier resync: injected={injected_modifier_mask:#010b} controller={held_modifiers:#010b}; pressing {press:#010b}, releasing {release:#010b}"
+                                            ),
+                                        );
+                                        for bit in 0..8u8 {
+                                            if let Some(usage) = modifier_usage(bit) {
+                                                if release & (1 << bit) != 0
+                                                    && injector.inject_key(usage, false).is_err()
+                                                {
+                                                    inject_failures =
+                                                        inject_failures.saturating_add(1);
+                                                }
+                                                if press & (1 << bit) != 0
+                                                    && injector.inject_key(usage, true).is_err()
+                                                {
+                                                    inject_failures =
+                                                        inject_failures.saturating_add(1);
+                                                }
+                                            }
+                                        }
+                                        injected_modifier_mask = held_modifiers;
+                                    }
                                     let _ = conn
                                         .send_fast_control(FastControlMsg::EnterAck { entry_seq })
                                         .await;
@@ -5115,6 +5374,7 @@ pub(crate) async fn run_client_session(
                                 smoother.reset();
                                 smoothing_deadline = None;
                                 let _ = injector.release_all();
+                                injected_modifier_mask = 0;
                             }
                         }
                         ControlFrame::ReleaseAll => {
@@ -5124,6 +5384,7 @@ pub(crate) async fn run_client_session(
                             smoother.reset();
                             smoothing_deadline = None;
                             let _ = injector.release_all();
+                            injected_modifier_mask = 0;
                         }
                         ControlFrame::KeyEvent { usage, pressed } => {
                             counters.record_key_received();
@@ -5144,6 +5405,13 @@ pub(crate) async fn run_client_session(
                                         "key event while not active remote; self-healing to active (total={self_heals})"
                                     ),
                                 );
+                            }
+                            if let Some(bit) = modifier_bit(usage) {
+                                if pressed {
+                                    injected_modifier_mask |= 1 << bit;
+                                } else {
+                                    injected_modifier_mask &= !(1 << bit);
+                                }
                             }
                             match injector.inject_key(usage, pressed) {
                                 Ok(()) => counters.record_key_injected(),

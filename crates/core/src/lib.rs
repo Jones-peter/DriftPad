@@ -76,6 +76,20 @@ pub const fn modifier_usage(bit: u8) -> Option<HidUsage> {
     }
 }
 
+/// Modifier watchdog reconciliation: given the mask currently
+/// believed injected/held and the authoritative target mask
+/// (physical key state on the controller, or the controller's
+/// held mask on the client), returns `(press_mask, release_mask)`
+/// — bits to press and bits to release so held state converges to
+/// the target. This is what un-sticks a Ctrl whose key-up was
+/// missed (crossing, disconnect, focus loss, lost frame): the
+/// next watchdog tick releases it instead of leaving it held
+/// until the session ends.
+#[must_use]
+pub const fn modifier_reconcile(current_mask: u8, target_mask: u8) -> (u8, u8) {
+    (target_mask & !current_mask, current_mask & !target_mask)
+}
+
 /// Converts a physical pixel length to device-independent pixels at `scale_percent`.
 #[must_use]
 pub const fn phys_to_dip(phys_len: u32, scale_percent: u16) -> i32 {
@@ -382,7 +396,8 @@ impl InputCounters {
 mod tests {
     use super::{
         DeviceRole, HID_ESCAPE, HID_LEFT_ALT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HeldInputSet,
-        InputCounters, KeyRoute, SwitchState, modifier_bit, modifier_usage, phys_to_dip, route_key,
+        InputCounters, KeyRoute, SwitchState, modifier_bit, modifier_reconcile, modifier_usage,
+        phys_to_dip, route_key,
     };
     use driftpad_protocol::HidUsage;
 
@@ -531,5 +546,20 @@ mod tests {
             "letter is not a modifier"
         );
         assert_eq!(modifier_usage(8), None);
+    }
+
+    #[test]
+    fn modifier_watchdog_releases_missed_key_up() {
+        // Ctrl (bit 0) believed held, physically released: release it.
+        assert_eq!(modifier_reconcile(0b0000_0001, 0), (0, 0b0000_0001));
+        // Shift held physically but never forwarded: press it.
+        assert_eq!(modifier_reconcile(0, 0b0000_0010), (0b0000_0010, 0));
+        // Converged state is a no-op (watchdog ticks stay silent).
+        assert_eq!(modifier_reconcile(0b0101_0101, 0b0101_0101), (0, 0));
+        // Mixed drift converges in one tick.
+        assert_eq!(
+            modifier_reconcile(0b0000_0101, 0b0000_1010),
+            (0b0000_1010, 0b0000_0101)
+        );
     }
 }

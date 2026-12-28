@@ -1001,6 +1001,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows",
  "windows-sys 0.61.2",
  "x11rb",
 ]

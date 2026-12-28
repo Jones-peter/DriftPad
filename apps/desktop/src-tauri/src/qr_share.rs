@@ -1099,75 +1099,246 @@ fn human_size(bytes: u64) -> String {
 
 /// Inline DriftPad D mark + cursor-robot mascot (no external
 /// resources ever leave this page).
-const LOGO_SVG: &str = r##"<svg width="44" height="44" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="12" fill="#0f766e"/><path fill-rule="evenodd" fill="#fff" d="M15 11h9a13 13 0 0 1 0 26h-9z M20.5 16.5v15H24a7.5 7.5 0 0 0 0-15z"/></svg>"##;
-const MASCOT_SVG: &str = r##"<svg width="72" height="72" viewBox="0 0 96 96" aria-hidden="true"><line x1="48" y1="10" x2="48" y2="22" stroke="#0f766e" stroke-width="4" stroke-linecap="round"/><circle cx="48" cy="8" r="5" fill="#14b8a6"/><rect x="20" y="22" width="56" height="44" rx="14" fill="#fff" stroke="#0f766e" stroke-width="4"/><circle cx="38" cy="42" r="5" fill="#134e4a"/><circle cx="58" cy="42" r="5" fill="#134e4a"/><path d="M38 56q10 7 20 0" fill="none" stroke="#0f766e" stroke-width="4" stroke-linecap="round"/><path d="M62 62l18 18-8 1-4 8z" fill="#14b8a6" stroke="#0f766e" stroke-width="3" stroke-linejoin="round"/></svg>"##;
+const LOGO_SVG: &str = r##"<svg width="44" height="44" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="12" fill="#0066ff"/><path fill-rule="evenodd" fill="#fff" d="M15 11h9a13 13 0 0 1 0 26h-9z M20.5 16.5v15H24a7.5 7.5 0 0 0 0-15z"/></svg>"##;
+const MASCOT_SVG: &str = r##"<svg width="72" height="72" viewBox="0 0 96 96" aria-hidden="true"><line x1="48" y1="10" x2="48" y2="22" stroke="#0066ff" stroke-width="4" stroke-linecap="round"/><circle cx="48" cy="8" r="5" fill="#1a74ff"/><rect x="20" y="22" width="56" height="44" rx="14" fill="#fff" stroke="#0066ff" stroke-width="4"/><circle cx="38" cy="42" r="5" fill="#0b2a5b"/><circle cx="58" cy="42" r="5" fill="#0b2a5b"/><path d="M38 56q10 7 20 0" fill="none" stroke="#0066ff" stroke-width="4" stroke-linecap="round"/><path d="M62 62l18 18-8 1-4 8z" fill="#1a74ff" stroke="#0066ff" stroke-width="3" stroke-linejoin="round"/></svg>"##;
 
-/// Shared page shell: clean light DriftPad look, teal accent,
-/// mobile-first. `body` is trusted markup built by this module
-/// (visitor-controlled strings are escaped before they get here).
+/// Shared page shell: compact clean light DriftPad look matching
+/// the desktop Transfers file area — blue `#0066ff` accent,
+/// neutral hairline borders only (no coloured borders),
+/// mobile-first and responsive. `body` is trusted markup built
+/// by this module (visitor-controlled strings are escaped first).
 fn page_shell(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title><style>\
-         *{{box-sizing:border-box}}body{{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:20px 16px 40px;background:#f4f7f7;color:#12312e}}\
-         main{{max-width:560px;margin:0 auto}}header{{display:flex;align-items:center;gap:12px;margin:8px 0 4px}}\
-         h1{{font-size:21px;margin:0}}h2{{font-size:16px;margin:22px 0 8px}}\
-         .sub{{color:#52706b;font-size:14px;margin:4px 0 16px}}\
-         .card{{background:#fff;border:1px solid #dce8e6;border-radius:14px;padding:14px 16px;margin:10px 0}}\
-         .file{{display:flex;align-items:center;justify-content:space-between;gap:14px}}\
-         .name{{font-weight:600;word-break:break-all}}.size{{color:#6b8a85;font-size:13px;margin-top:2px}}\
-         .btn{{display:inline-block;background:#0f766e;color:#fff;border:0;border-radius:10px;padding:10px 16px;font-size:15px;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap}}\
-         .btn:active{{background:#115e59}}input[type=file]{{width:100%;margin:8px 0}}\
-         input.pin{{font-size:26px;letter-spacing:8px;text-align:center;width:100%;padding:12px;border:1.5px solid #b9d4d0;border-radius:12px;margin:10px 0}}\
-         .err{{color:#b91c1c;font-size:14px}}.center{{text-align:center;padding:18px 0}}\
-         .spin{{width:38px;height:38px;border:4px solid #cce5e1;border-top-color:#0f766e;border-radius:50%;margin:16px auto;animation:s 1s linear infinite}}\
+         *{{box-sizing:border-box}}body{{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:0;padding:18px 14px 40px;background:#f6f8fb;color:#101828}}\
+         main{{max-width:640px;margin:0 auto}}header{{display:flex;align-items:center;gap:10px;margin:4px 0 2px}}\
+         header .mark{{width:34px;height:34px;flex:none}}header .mark svg{{width:34px;height:34px;display:block}}\
+         h1{{font-size:19px;margin:0;letter-spacing:-.02em}}h2{{font-size:15px;margin:20px 0 8px;letter-spacing:-.01em}}\
+         .sub{{color:#667085;font-size:13.5px;margin:3px 0 14px;line-height:1.45}}\
+         .card{{background:#fff;border:1px solid #e3e8ef;border-radius:12px;padding:14px 16px;margin:10px 0}}\
+         .btn{{display:inline-block;background:#0066ff;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:14px;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap}}\
+         .btn:active{{background:#0052d6}}.btn.ghost{{background:#eef4ff;color:#0066ff}}\
+         .crumbs{{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin:14px 0 10px;font-size:13.5px}}\
+         .crumbs a{{color:#0066ff;text-decoration:none;font-weight:600;padding:4px 6px;border-radius:6px}}\
+         .crumbs a:active{{background:#eef4ff}}.crumbs .sep{{color:#98a2b3}}.crumbs .here{{color:#101828;font-weight:650;padding:4px 6px}}\
+         .search{{width:100%;padding:10px 12px;border:1px solid #e3e8ef;border-radius:10px;font-size:15px;background:#fff;color:#101828;margin:0 0 10px}}\
+         .search:focus{{outline:2px solid #0066ff;outline-offset:1px;border-color:#e3e8ef}}\
+         .list{{background:#fff;border:1px solid #e3e8ef;border-radius:12px;overflow:hidden}}\
+         .row{{display:flex;align-items:center;gap:12px;padding:12px 14px;border-top:1px solid #eef1f5;text-decoration:none;color:inherit}}\
+         .row:first-child{{border-top:0}}a.row:active{{background:#f6f8fb}}\
+         .glyph{{width:36px;height:36px;flex:none;border-radius:9px;background:#eef4ff;display:flex;align-items:center;justify-content:center}}\
+         .meta{{flex:1;min-width:0}}.name{{font-weight:600;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}\
+         .size{{color:#667085;font-size:12.5px;margin-top:1px}}.chev{{color:#98a2b3;font-size:18px;flex:none}}\
+         .empty{{padding:26px 16px;text-align:center;color:#667085;font-size:14px}}\
+         input[type=file]{{width:100%;margin:8px 0;font-size:14px}}\
+         input.pin{{font-size:26px;letter-spacing:8px;text-align:center;width:100%;padding:12px;border:1px solid #e3e8ef;border-radius:12px;margin:10px 0}}\
+         input.pin:focus{{outline:2px solid #0066ff;outline-offset:1px}}\
+         .err{{color:#b42318;font-size:14px}}.center{{text-align:center;padding:18px 0}}\
+         .spin{{width:36px;height:36px;border:4px solid #e3e8ef;border-top-color:#0066ff;border-radius:50%;margin:16px auto;animation:s 1s linear infinite}}\
          @keyframes s{{to{{transform:rotate(360deg)}}}}ul{{list-style:none;padding:0;margin:8px 0}}\
-         li{{font-size:14px;padding:4px 0;word-break:break-all}}.note{{color:#6b8a85;font-size:13px;margin-top:18px}}\
+         li{{font-size:14px;padding:4px 0;word-break:break-all}}.note{{color:#667085;font-size:12.5px;margin-top:16px;line-height:1.5}}\
+         @media(min-width:560px){{body{{padding:28px 20px 48px}}}}\
          </style></head><body><main>\
-         <header>{LOGO_SVG}<h1>DriftPad file share</h1></header>{body}</main></body></html>"
+         <header><span class=\"mark\">{LOGO_SVG}</span><h1>DriftPad file share</h1></header>{body}</main></body></html>"
     )
 }
 
-/// Approved visitor page: the picked files plus, when allowed,
-/// the upload section. The file/upload routes re-check the
-/// session server-side; this page is never the only check.
+/// One folder level of the share, like the desktop Transfers
+/// file area: immediate sub-folders (with file count + total
+/// size) and the files directly in `dir`. Pure and testable;
+/// `dir` is a display path (`photos/sub`, `""` = share root).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BrowseLevel {
+    folders: Vec<(String, usize, u64)>,
+    files: Vec<(usize, String, u64, bool)>,
+}
+
+/// Normalizes a visitor-supplied browse dir: trims slashes and
+/// rejects `.`/`..`/empty segments (never a traversal — display
+/// names are only matched against the shared list anyway).
+fn normalize_browse_dir(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect();
+    parts.join("/")
+}
+
+fn browse_level(files: &[SharedFile], dir: &str) -> BrowseLevel {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut level = BrowseLevel::default();
+    for (index, file) in files.iter().enumerate() {
+        let Some(rest) = file.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        match rest.split_once('/') {
+            Some((folder, _)) if !folder.is_empty() => {
+                if let Some(entry) = level.folders.iter_mut().find(|(name, _, _)| name == folder) {
+                    entry.1 += 1;
+                    entry.2 = entry.2.saturating_add(file.size);
+                } else {
+                    level.folders.push((folder.to_owned(), 1, file.size));
+                }
+            }
+            _ => level
+                .files
+                .push((index, rest.to_owned(), file.size, file.is_remote())),
+        }
+    }
+    level.folders.sort_by_key(|a| a.0.to_lowercase());
+    level.files.sort_by_key(|a| a.1.to_lowercase());
+    level
+}
+
+/// Percent-encodes a query value (dir names may carry spaces,
+/// `&`, non-ASCII, …).
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+const FOLDER_GLYPH: &str = r##"<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="#0066ff" opacity=".9"/></svg>"##;
+const FILE_GLYPH: &str = r##"<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#fff" stroke="#0066ff" stroke-width="1.8"/><path d="M14 3v5h5" fill="none" stroke="#0066ff" stroke-width="1.8"/></svg>"##;
+
+/// Approved visitor page: browsable shared files (folders open
+/// in place with breadcrumbs/back, like the desktop Transfers
+/// file area) plus, when allowed, the upload section. The
+/// file/upload routes re-check the session server-side; this
+/// page is never the only check, and PIN + approval happen
+/// before it is ever rendered.
 fn landing_html(
     token: &str,
     files: &[SharedFile],
     allow_upload: bool,
     expires_at_unix_s: u64,
     source_name: Option<&str>,
+    dir: &str,
 ) -> String {
+    let dir = normalize_browse_dir(dir);
+    let level = browse_level(files, &dir);
     let mut sections = String::new();
-    let mut items = String::new();
-    for (index, file) in files.iter().enumerate() {
-        let _ = write!(
-            items,
-            "<div class=\"card file\"><div><div class=\"name\">{}</div>\
-             <div class=\"size\">{}</div></div>\
-             <a class=\"btn\" href=\"/s/{token}/f/{index}\" download>Download</a></div>",
-            html_escape(&file.name),
-            if file.is_remote() && file.size == 0 {
-                "Prepared when you download".to_owned()
+    let intro = match source_name {
+        Some(owner) => format!(
+            "Shared from {}. Open a folder to browse it, tap Download to save a file to this device.",
+            html_escape(owner)
+        ),
+        None => {
+            "Open a folder to browse it, tap Download to save a file to this device.".to_owned()
+        }
+    };
+    let _ = write!(sections, "<p class=\"sub\">{intro}</p>");
+    // Breadcrumbs: Shared files / photos / sub (+ Back).
+    sections.push_str("<nav class=\"crumbs\" aria-label=\"Folder\">");
+    if dir.is_empty() {
+        sections.push_str("<span class=\"here\">Shared files</span>");
+    } else {
+        let _ = write!(sections, "<a href=\"/s/{token}\">Shared files</a>");
+        let mut acc = String::new();
+        let parts: Vec<&str> = dir.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            sections.push_str("<span class=\"sep\">/</span>");
+            if i + 1 == parts.len() {
+                let _ = write!(
+                    sections,
+                    "<span class=\"here\">{}</span>",
+                    html_escape(part)
+                );
             } else {
-                human_size(file.size)
-            },
-        );
-    }
-    if !items.is_empty() {
-        let intro = match source_name {
-            Some(owner) => format!(
-                "Shared from {}. Tap Download to save it to this device; the first download may take a moment while it is prepared.",
-                html_escape(owner)
-            ),
-            None => "Tap Download to save a file to this device.".to_owned(),
+                let _ = write!(
+                    sections,
+                    "<a href=\"/s/{token}?dir={}\">{}</a>",
+                    percent_encode(&acc),
+                    html_escape(part)
+                );
+            }
+        }
+        let parent = dir.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let back = if parent.is_empty() {
+            format!("/s/{token}")
+        } else {
+            format!("/s/{token}?dir={}", percent_encode(parent))
         };
         let _ = write!(
             sections,
-            "<h2>Shared files</h2><p class=\"sub\">{intro}</p>{items}"
+            "<span style=\"flex:1\"></span><a href=\"{back}\">&#8592; Back</a>"
         );
     }
+    sections.push_str("</nav>");
+    sections.push_str(
+        "<input class=\"search\" id=\"dp-search\" type=\"search\" placeholder=\"Search this folder\" aria-label=\"Search this folder\">",
+    );
+    sections.push_str("<div class=\"list\" id=\"dp-list\">");
+    if level.folders.is_empty() && level.files.is_empty() {
+        sections
+            .push_str("<div class=\"empty\">Nothing here. Go back to see the shared files.</div>");
+    }
+    for (folder, count, size) in &level.folders {
+        let child = if dir.is_empty() {
+            folder.clone()
+        } else {
+            format!("{dir}/{folder}")
+        };
+        let _ = write!(
+            sections,
+            "<a class=\"row\" data-name=\"{}\" href=\"/s/{token}?dir={}\">\
+             <span class=\"glyph\">{FOLDER_GLYPH}</span>\
+             <span class=\"meta\"><span class=\"name\">{}</span>\
+             <div class=\"size\">Folder &middot; {} file(s) &middot; {}</div></span>\
+             <span class=\"chev\">&#8250;</span></a>",
+            html_escape(&folder.to_lowercase()),
+            percent_encode(&child),
+            html_escape(folder),
+            count,
+            human_size(*size),
+        );
+    }
+    for (index, name, size, remote) in &level.files {
+        let _ = write!(
+            sections,
+            "<div class=\"row\" data-name=\"{}\">\
+             <span class=\"glyph\">{FILE_GLYPH}</span>\
+             <span class=\"meta\"><span class=\"name\">{}</span>\
+             <div class=\"size\">{}</div></span>\
+             <a class=\"btn\" href=\"/s/{token}/f/{index}\" download>Download</a></div>",
+            html_escape(&name.to_lowercase()),
+            html_escape(name),
+            if *remote && *size == 0 {
+                "Prepared when you download".to_owned()
+            } else {
+                human_size(*size)
+            },
+        );
+    }
+    sections.push_str("</div>");
+    sections.push_str(
+        "<script>document.getElementById('dp-search').addEventListener('input',function(){\
+         var q=this.value.toLowerCase();\
+         document.querySelectorAll('#dp-list .row').forEach(function(r){\
+         r.style.display=r.getAttribute('data-name').indexOf(q)>=0?'':'none';});});</script>",
+    );
     if allow_upload {
         sections.push_str(&UPLOAD_SECTION.replace("__TOKEN__", token));
     }
@@ -1182,7 +1353,7 @@ fn landing_html(
     page_shell("DriftPad file share", &body)
 }
 
-const UPLOAD_SECTION: &str = r#"<h2>Send files back</h2><div class="card">
+const UPLOAD_SECTION: &str = r#"<h2>Send files to this computer</h2><div class="card">
 <input type="file" id="up-files" multiple>
 <button class="btn" id="up-btn" type="button">Upload</button>
 <ul id="up-list"></ul></div>
@@ -1452,7 +1623,8 @@ fn handle_landing(
     visitor: &Visitor,
 ) {
     if has_valid_session(runtime, request, visitor) {
-        respond_files_page(stream, runtime, None);
+        let dir = query_param(&request.target, "dir").unwrap_or_default();
+        respond_files_page(stream, runtime, None, &dir);
         return;
     }
     if is_denied(runtime, visitor) {
@@ -1553,7 +1725,7 @@ fn admit_and_respond(stream: &mut TcpStream, runtime: &ShareRuntime, visitor: &V
     match admit(runtime, visitor) {
         Admit::Session { session_id } => {
             let cookie = session_cookie(runtime, &session_id);
-            respond_files_page(stream, runtime, Some(&cookie));
+            respond_files_page(stream, runtime, Some(&cookie), "");
         }
         Admit::Pending { created } => {
             if created && let Some(on_pending) = &runtime.on_pending {
@@ -1736,13 +1908,19 @@ fn session_cookie(runtime: &ShareRuntime, session_id: &str) -> String {
     )
 }
 
-fn respond_files_page(stream: &mut TcpStream, runtime: &ShareRuntime, cookie: Option<&str>) {
+fn respond_files_page(
+    stream: &mut TcpStream,
+    runtime: &ShareRuntime,
+    cookie: Option<&str>,
+    dir: &str,
+) {
     let body = landing_html(
         &runtime.token,
         &runtime.files,
         runtime.allow_upload,
         runtime.expires_at_unix_s,
         runtime.source_name.as_deref(),
+        dir,
     );
     respond_html(stream, "200 OK", &body, cookie);
 }
@@ -2243,9 +2421,9 @@ fn serve_file(stream: &mut TcpStream, path: &Path, name: &str, size_hint: u64) {
 mod tests {
     use super::{
         QrAuditEvent, QrShareOptions, QrShareState, Route, RuntimeInner, Session, SharedFile,
-        constant_time_eq, content_disposition, generate_pin, generate_token, html_escape,
-        landing_html, parse_route, parse_user_agent, sanitize_filename, session_valid, ua_hash,
-        validate_paths, validate_pin,
+        browse_level, constant_time_eq, content_disposition, generate_pin, generate_token,
+        html_escape, landing_html, normalize_browse_dir, parse_route, parse_user_agent,
+        sanitize_filename, session_valid, ua_hash, validate_paths, validate_pin,
     };
     use std::io::{Read, Write};
     use std::path::PathBuf;
@@ -2468,15 +2646,48 @@ mod tests {
             "<script>\"a\"&'b'.txt".to_owned(),
             2048,
         )];
-        let html = landing_html("tok123", &files, true, super::now_unix_s() + 600, None);
+        let html = landing_html("tok123", &files, true, super::now_unix_s() + 600, None, "");
         assert!(html.contains("&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;.txt"));
         assert!(!html.contains("<script>\"a\""));
         assert!(html.contains("href=\"/s/tok123/f/0\""));
         assert!(html.contains("2.0 KiB"));
-        assert!(html.contains("Send files back"));
-        let no_upload = landing_html("tok123", &files, false, super::now_unix_s() + 600, None);
-        assert!(!no_upload.contains("Send files back"));
+        assert!(html.contains("Send files to this computer"));
+        let no_upload = landing_html("tok123", &files, false, super::now_unix_s() + 600, None, "");
+        assert!(!no_upload.contains("Send files to this computer"));
         assert_eq!(html_escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&#39;");
+    }
+
+    #[test]
+    fn browse_level_groups_folders_and_breadcrumbs_navigate() {
+        let files = vec![
+            SharedFile::local(PathBuf::from("/tmp/a"), "photos/a.txt".to_owned(), 2),
+            SharedFile::local(PathBuf::from("/tmp/b"), "photos/sub/b.txt".to_owned(), 3),
+            SharedFile::local(PathBuf::from("/tmp/c"), "notes.txt".to_owned(), 5),
+        ];
+        let root = browse_level(&files, "");
+        assert_eq!(root.folders, [("photos".to_owned(), 2, 5)]);
+        assert_eq!(root.files.len(), 1);
+        assert_eq!(root.files[0].1, "notes.txt");
+        let photos = browse_level(&files, "photos");
+        assert_eq!(photos.folders, [("sub".to_owned(), 1, 3)]);
+        assert_eq!(photos.files[0].1, "a.txt");
+        assert_eq!(photos.files[0].0, 0, "download index stays global");
+        // Traversal-ish dirs normalize away; unknown dirs are empty.
+        assert_eq!(normalize_browse_dir("../photos//sub/"), "photos/sub");
+        assert!(browse_level(&files, "nope").files.is_empty());
+        let page = landing_html(
+            "tok123",
+            &files,
+            true,
+            super::now_unix_s() + 600,
+            None,
+            "photos/sub",
+        );
+        assert!(page.contains("Shared files"), "breadcrumb root");
+        assert!(page.contains("?dir=photos"), "breadcrumb parent link");
+        assert!(page.contains("Back"), "back link");
+        assert!(page.contains("href=\"/s/tok123/f/1\""), "file download");
+        assert!(!page.contains("notes.txt"), "other levels hidden");
     }
 
     #[test]

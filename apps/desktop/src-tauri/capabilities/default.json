@@ -6,7 +6,8 @@
     "main",
     "approval",
     "qr-approval",
-    "crossing"
+    "crossing",
+    "island"
   ],
   "permissions": [
     "core:default",

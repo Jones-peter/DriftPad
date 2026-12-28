@@ -59,6 +59,14 @@ fn default_qr_share_upload_enabled() -> bool {
     true
 }
 
+fn default_close_behavior() -> String {
+    "quit".to_owned()
+}
+
+fn default_drift_island_enabled() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +183,32 @@ pub struct AppSettings {
     /// can still turn uploads off individually).
     #[serde(default = "default_qr_share_upload_enabled")]
     pub qr_share_upload_enabled: bool,
+    /// What closing the main window does: `"quit"` (default — the
+    /// whole app exits, nothing keeps running in the background or
+    /// tray) or `"tray"` (hide to the system tray and keep
+    /// listening). Minimising never quits in either mode, so an
+    /// approval request can still pop up. Unknown values quit.
+    #[serde(default = "default_close_behavior")]
+    pub close_behavior: String,
+    /// Drift Island: compact mascot pill overlay (top-centre,
+    /// never steals focus) showing connection status, transfer
+    /// progress and approval prompts at a glance (default on).
+    /// Also gated by the built-in `drift-island` plugin toggle.
+    #[serde(default = "default_drift_island_enabled")]
+    pub drift_island_enabled: bool,
+    /// Plugin ids the user disabled in Settings → Plugins
+    /// (built-ins and discovered manifests; default: all enabled).
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+}
+
+impl AppSettings {
+    /// True when closing the main window must quit the app fully
+    /// (the default, and the fallback for unknown values).
+    #[must_use]
+    pub fn close_quits(&self) -> bool {
+        self.close_behavior != "tray"
+    }
 }
 
 impl Default for AppSettings {
@@ -207,6 +241,9 @@ impl Default for AppSettings {
             qr_share_pin_required: false,
             qr_share_approval_required: default_qr_share_approval_required(),
             qr_share_upload_enabled: default_qr_share_upload_enabled(),
+            close_behavior: default_close_behavior(),
+            drift_island_enabled: default_drift_island_enabled(),
+            disabled_plugins: Vec::new(),
         }
     }
 }
@@ -604,6 +641,20 @@ mod tests {
         assert!(!s.qr_share_pin_required);
         assert!(s.qr_share_approval_required);
         assert!(s.qr_share_upload_enabled);
+        // Closing the window quits fully by default; only an
+        // explicit "tray" keeps the app running hidden.
+        assert_eq!(s.close_behavior, "quit");
+        assert!(s.close_quits());
+        let tray = AppSettings {
+            close_behavior: "tray".to_owned(),
+            ..AppSettings::default()
+        };
+        assert!(!tray.close_quits());
+        let unknown = AppSettings {
+            close_behavior: "sideways".to_owned(),
+            ..AppSettings::default()
+        };
+        assert!(unknown.close_quits());
     }
 
     #[test]
@@ -690,6 +741,8 @@ mod tests {
         settings.remove("qr_share_pin_required");
         settings.remove("qr_share_approval_required");
         settings.remove("qr_share_upload_enabled");
+        settings.remove("close_behavior");
+        settings.remove("drift_island_enabled");
         std::fs::write(dir.join("config.json"), value.to_string()).unwrap();
         let loaded = DaemonPersistentConfig::load_or_default(&dir);
         assert_eq!(loaded.settings.file_transfer_direction, "bidirectional");
@@ -709,6 +762,8 @@ mod tests {
         assert!(!loaded.settings.qr_share_pin_required);
         assert!(loaded.settings.qr_share_approval_required);
         assert!(loaded.settings.qr_share_upload_enabled);
+        assert_eq!(loaded.settings.close_behavior, "quit");
+        assert!(loaded.settings.drift_island_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

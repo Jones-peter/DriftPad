@@ -81,7 +81,7 @@ fn managed_policy_locks_settings_enforces_allowlist_and_exports_verified_audit_l
     config.settings.max_file_mb = 9999;
     let save_res = state.handle(IpcEnvelope {
         token: token.to_owned(),
-        command: DaemonCommand::SaveConfig { config: *config },
+        command: DaemonCommand::SaveConfig { config },
     });
     assert!(matches!(save_res, IpcResponse::Ok { .. }));
 

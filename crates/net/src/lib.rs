@@ -22,7 +22,8 @@ pub use transport::{
     CLIPBOARD_FILES_STREAM_PREFACE, IncomingQuicEvent, LatencySummary, LinkEndKind,
     PREVIEW_STREAM_PREFACE, PeerConnection, PeerDataChannel, PeerDataEvent, PeerHotEvent,
     PeerInboundEvent, PendingIncoming, QuicBiStream, QuicEndpoint, RECONNECT_WINDOW_SECS,
-    ReconnectDecision, SHARE_STREAM_PREFACE, benchmark_loopback_quic, reconnect_decision,
+    ReconnectDecision, SHARE_STREAM_PREFACE, STATUS_STREAM_PREFACE, benchmark_loopback_quic,
+    reconnect_decision,
 };
 pub use trust::{
     ConsentDecision, DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL_SECS,
