@@ -28,6 +28,57 @@ export interface AppSettings {
    * Absent on old backends = true.
    */
   connection_request_notifications?: boolean;
+  /**
+   * Whether a newly approved connection may access this computer's
+   * shared files by default (the approval popup's "Can access my
+   * shared files" checkbox starts from this). Persisted natively in
+   * the daemon config (`settings.default_file_access`) once the
+   * backend carries the field; absent on old backends = true, and
+   * the UI mirrors it in localStorage until then so the toggle
+   * survives snapshot polls that drop the unknown field.
+   */
+  default_file_access?: boolean;
+}
+
+const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
+
+/**
+ * Resolves the file-access default: the backend setting wins when
+ * present, then the localStorage mirror, then true (checked).
+ */
+export function resolveFileAccessByDefault(
+  settingsValue: boolean | undefined,
+  storedValue: string | null,
+): boolean {
+  if (typeof settingsValue === "boolean") return settingsValue;
+  if (storedValue === "true") return true;
+  if (storedValue === "false") return false;
+  return true;
+}
+
+/** Current file-access default for the approval checkbox / Settings. */
+export function loadFileAccessByDefault(settingsValue?: boolean): boolean {
+  let stored: string | null = null;
+  try {
+    stored =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem(FILE_ACCESS_BY_DEFAULT_STORAGE_KEY)
+        : null;
+  } catch {
+    stored = null;
+  }
+  return resolveFileAccessByDefault(settingsValue, stored);
+}
+
+/** Mirrors the Settings toggle locally (see AppSettings note above). */
+export function storeFileAccessByDefault(value: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(FILE_ACCESS_BY_DEFAULT_STORAGE_KEY, String(value));
+    }
+  } catch {
+    // Private mode etc.: the backend setting remains the source of truth.
+  }
 }
 
 /**
@@ -68,6 +119,12 @@ export interface TrustedPeer {
   display_name: string;
   paired_at_unix_s: number;
   revoked: boolean;
+  /**
+   * Global file-access permission from the approval popup checkbox.
+   * False = control only, regardless of per-share toggles. Absent on
+   * old backends = true.
+   */
+  file_access?: boolean;
 }
 
 export interface DiscoveredLanPeer {
@@ -107,6 +164,15 @@ export interface PendingPairingRequest {
   remote_address: string;
   confirmation_code: string;
   expires_at_unix_s: number;
+  /**
+   * Initial state for the approval popup's "Can access my shared
+   * files" checkbox, decided by the backend: the Settings default
+   * for a new pairing, or the peer's current permission for a
+   * session re-approval. This is authoritative — deriving it from
+   * the Settings toggle alone would silently re-grant a peer whose
+   * access was previously unchecked. Absent on old backends.
+   */
+  file_access_default?: boolean;
   /**
    * "pairing" = new computer asking to connect (confirmation code is
    * shown on this host only — the initiator UI never displays it, so
@@ -211,6 +277,7 @@ export function createFallbackSnapshot(): UiSnapshotData {
         panic_hotkey: "Ctrl+Alt+Shift+Esc",
         update_channel: "stable",
         connection_request_notifications: true,
+        default_file_access: true,
       },
     },
     platform_report: {
@@ -246,6 +313,24 @@ export function createFallbackSnapshot(): UiSnapshotData {
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/**
+ * Structural equality for polled backend state. Every Tauri invoke
+ * returns fresh objects, so storing a poll result unconditionally
+ * re-renders the whole app on every tick even when nothing changed
+ * (idle included). Callers keep the previous state reference when
+ * this returns true, letting React bail out. Key order is stable
+ * for serde replies and for objects this module constructs; a
+ * false negative only costs the re-render we already had.
+ */
+export function polledJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
@@ -356,15 +441,28 @@ export async function fetchPendingPairingRequest(): Promise<
   }
 }
 
+/**
+ * Answers a connection request. `fileAccess` is the approval popup's
+ * "Can access my shared files" checkbox: when true, the approved
+ * system may browse/download this computer's shared files for the
+ * session. Assumed backend signature:
+ * `respond_to_pairing_request(request_id, accept, file_access)`.
+ * Older backends without the parameter ignore the extra invoke arg.
+ */
 export async function respondToPairingRequest(
   requestId: number,
   accept: boolean,
+  fileAccess = true,
 ): Promise<boolean> {
   // Browser preview has no consent gate; report success so the dev
   // consent-dialog preview behaves like an accepted/rejected request.
   if (!isTauriRuntime()) return true;
   try {
-    return await invoke<boolean>("respond_to_pairing_request", { requestId, accept });
+    return await invoke<boolean>("respond_to_pairing_request", {
+      requestId,
+      accept,
+      fileAccess,
+    });
   } catch {
     return false;
   }
@@ -629,27 +727,57 @@ export async function openDownloadsFolder(): Promise<void> {
   await invoke("open_downloads_folder");
 }
 
+/** Drop/hover position in logical (CSS) pixels, for hit-testing. */
+export interface WindowDropPosition {
+  x: number;
+  y: number;
+}
+
 export async function subscribeWindowFileDrop(
-  onDrop: (paths: string[]) => void,
-  onHoverChange?: (hovering: boolean) => void,
+  onDrop: (paths: string[], position?: WindowDropPosition) => void,
+  onHoverChange?: (hovering: boolean, position?: WindowDropPosition) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  // Tauri reports physical pixels; elementFromPoint wants CSS pixels.
+  const logical = (pos: { x: number; y: number }): WindowDropPosition => {
+    const ratio = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    return { x: pos.x / ratio, y: pos.y / ratio };
+  };
   return getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === "enter" || payload.type === "over") {
-      onHoverChange?.(true);
+      onHoverChange?.(true, logical(payload.position));
     } else if (payload.type === "leave") {
       onHoverChange?.(false);
     } else if (payload.type === "drop") {
       onHoverChange?.(false);
       if (payload.paths.length > 0) {
-        onDrop(payload.paths);
+        onDrop(payload.paths, logical(payload.position));
       }
     }
   });
+}
+
+/**
+ * Smoothed transfer speed (bytes/sec) from successive progress
+ * events. Returns undefined until two samples far enough apart
+ * exist, and after a restart (byte count going backwards) so the UI
+ * never shows a stale or negative rate.
+ */
+export function estimateSpeedBps(
+  prev: { bytesDone: number; atMs: number; speedBps?: number } | undefined,
+  bytesDone: number,
+  atMs: number,
+): number | undefined {
+  if (!prev || bytesDone < prev.bytesDone) return undefined;
+  const dtMs = atMs - prev.atMs;
+  if (dtMs < 50) return prev.speedBps;
+  const instant = ((bytesDone - prev.bytesDone) * 1000) / dtMs;
+  if (prev.speedBps === undefined) return instant;
+  return prev.speedBps * 0.7 + instant * 0.3;
 }
 
 export async function sendPathsToPeer(peerIdHex: string, paths: string[]): Promise<string> {
@@ -733,6 +861,69 @@ export interface SharedItemInfo {
   is_dir: boolean;
   file_count: number;
   blake3_hex?: string | null;
+  /**
+   * Per-system access for own shares, when the backend reports it.
+   * Several shapes are accepted defensively (see
+   * `isShareAccessAllowed`); absent = every connected system that
+   * was granted file access may use the item.
+   */
+  allowed_peer_ids?: string[] | null;
+  denied_peer_ids?: string[] | null;
+  access?: Array<{
+    peer_id_hex?: string;
+    peerIdHex?: string;
+    peer_name?: string;
+    peerName?: string;
+    allowed?: boolean;
+  }> | null;
+  /**
+   * True once an explicit per-system allowed set exists for this
+   * item (first access toggle). Systems not in `access` are then
+   * NOT allowed, even though no entry names them.
+   */
+  access_restricted?: boolean;
+}
+
+/**
+ * Whether `peerIdHex` may access an own shared item, from whatever
+ * access shape the backend sent. Default (no access info at all) is
+ * allowed: connection approval already gates file access. But an
+ * explicit empty `allowed_peer_ids` means "nobody" (the backend's
+ * `Some(empty set)`), and `access_restricted` with no entry for the
+ * peer means the peer is outside the explicit set.
+ */
+export function isShareAccessAllowed(item: SharedItemInfo, peerIdHex: string): boolean {
+  const entry = item.access?.find(
+    (a) => (a.peer_id_hex ?? a.peerIdHex) === peerIdHex,
+  );
+  if (entry && typeof entry.allowed === "boolean") return entry.allowed;
+  if (item.denied_peer_ids?.includes(peerIdHex)) return false;
+  if (Array.isArray(item.allowed_peer_ids)) {
+    return item.allowed_peer_ids.includes(peerIdHex);
+  }
+  if (item.access_restricted) return false;
+  return true;
+}
+
+/**
+ * Grants/revokes one connected system's access to one own shared
+ * item. Assumed backend signature:
+ * `set_share_access(item_id, peer_id_hex, allowed)`.
+ */
+export async function setShareAccess(
+  itemId: string,
+  peerIdHex: string,
+  allowed: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const result = await invoke<unknown>("set_share_access", {
+    itemId,
+    peerIdHex,
+    allowed,
+  });
+  if (result === false) {
+    throw new Error("The access change was not applied.");
+  }
 }
 
 /** Another connected system's shares, grouped under its name. */
@@ -749,13 +940,202 @@ export interface ShareState {
   connected_systems: number;
   mine: SharedItemInfo[];
   groups: ShareGroup[];
+  /**
+   * This system's own peer id hex, when the backend exposes it.
+   * Used to browse own shared folders through `browse_shared_item`;
+   * absent on older backends (own browse then sends an empty owner
+   * and the UI degrades to list-only if that is rejected).
+   */
+  local_peer_id_hex?: string;
+  /** Recent finished share transfers, newest first (backend-capped). */
+  history?: DownloadHistoryEntry[];
+}
+
+/** One finished share transfer from the backend history. */
+export interface DownloadHistoryEntry {
+  file_name: string;
+  peer_name: string;
+  direction: "download" | "upload" | string;
+  bytes: number;
+  finished_at_unix_s: number;
+  status: "completed" | "failed" | string;
+}
+
+/** One entry inside a shared folder, from `browse_shared_item`. */
+export interface SharedBrowseEntry {
+  name: string;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+/** One level of a shared folder (lazy, level-by-level browsing). */
+export interface SharedBrowseResult {
+  entries: SharedBrowseEntry[];
+  /** True when the folder has more entries than the backend returned. */
+  truncated: boolean;
+}
+
+/**
+ * Normalizes a raw `browse_shared_item` reply. The backend struct may
+ * serialize snake_case (serde default) or camelCase depending on its
+ * rename attributes, so accept both spellings for every field and
+ * drop malformed entries instead of crashing the file manager.
+ */
+export function normalizeBrowseResult(raw: unknown): SharedBrowseResult {
+  if (!raw || typeof raw !== "object") return { entries: [], truncated: false };
+  const obj = raw as Record<string, unknown>;
+  const rawEntries = Array.isArray(obj.entries)
+    ? obj.entries
+    : Array.isArray(obj.items)
+      ? obj.items
+      : [];
+  const entries: SharedBrowseEntry[] = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item !== "object") continue;
+    const e = item as Record<string, unknown>;
+    const name = typeof e.name === "string" ? e.name : "";
+    if (!name) continue;
+    const size = e.size_bytes ?? e.sizeBytes ?? e.size;
+    entries.push({
+      name,
+      is_dir: Boolean(e.is_dir ?? e.isDir ?? e.is_directory ?? e.isDirectory),
+      size_bytes: typeof size === "number" && Number.isFinite(size) ? size : 0,
+    });
+  }
+  return {
+    entries,
+    truncated: Boolean(obj.truncated ?? obj.is_truncated ?? obj.has_more ?? obj.hasMore),
+  };
+}
+
+/** Joins a browse relPath with a child name ("" is the shared-item root). */
+export function joinRelPath(relPath: string, name: string): string {
+  return relPath ? `${relPath}/${name}` : name;
+}
+
+/**
+ * Lists one level inside a shared folder. `relPath` is "" for the
+ * shared item's root, "a/b" for a nested folder. Lazy: callers fetch
+ * exactly the level being shown.
+ */
+export async function browseSharedItem(
+  ownerPeerIdHex: string,
+  itemId: string,
+  relPath = "",
+): Promise<SharedBrowseResult> {
+  if (!isTauriRuntime()) {
+    return { entries: [], truncated: false };
+  }
+  const raw = await invoke<unknown>("browse_shared_item", {
+    ownerPeerIdHex,
+    itemId,
+    relPath,
+  });
+  return normalizeBrowseResult(raw);
+}
+
+/** Previewable file kinds, decided by extension before any fetch. */
+export type SharedPreviewKind = "image" | "text";
+
+const PREVIEW_IMAGE_EXTS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico",
+]);
+const PREVIEW_TEXT_EXTS = new Set([
+  "txt", "md", "markdown", "json", "csv", "log", "xml", "yaml", "yml",
+  "toml", "ini", "rs", "ts", "tsx", "js", "jsx", "py", "html", "css",
+  "sh", "c", "h", "cpp", "java", "go", "rb", "php",
+]);
+
+/** Client-side caps so a huge file is never pulled just to preview. */
+export const PREVIEW_MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+export const PREVIEW_MAX_TEXT_BYTES = 2 * 1024 * 1024;
+
+export function sharedPreviewKind(name: string): SharedPreviewKind | null {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (PREVIEW_IMAGE_EXTS.has(ext)) return "image";
+  if (PREVIEW_TEXT_EXTS.has(ext)) return "text";
+  return null;
+}
+
+export interface SharedPreview {
+  kind: SharedPreviewKind;
+  /** data:image/... URL for kind "image". */
+  dataUrl?: string;
+  /** Decoded text for kind "text" (render as text, never HTML). */
+  text?: string;
+  truncated: boolean;
+}
+
+/**
+ * Normalizes a raw `preview_shared_item` reply, accepting the same
+ * snake_case/camelCase spellings as the browse reply. Returns null
+ * for anything that is not a usable image/text preview.
+ */
+export function normalizeSharedPreview(raw: unknown): SharedPreview | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const truncated = Boolean(obj.truncated ?? obj.is_truncated ?? obj.has_more);
+  const text = obj.text ?? obj.content;
+  if (typeof text === "string") return { kind: "text", text, truncated };
+  const dataUrl = obj.data_url ?? obj.dataUrl;
+  if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+    return { kind: "image", dataUrl, truncated };
+  }
+  const base64 = obj.base64 ?? obj.data_base64 ?? obj.dataBase64;
+  const mime = obj.mime_type ?? obj.mimeType ?? obj.mime;
+  if (
+    typeof base64 === "string" &&
+    base64.length > 0 &&
+    typeof mime === "string" &&
+    mime.startsWith("image/")
+  ) {
+    return { kind: "image", dataUrl: `data:${mime};base64,${base64}`, truncated };
+  }
+  return null;
+}
+
+/**
+ * Fetches a small preview of one shared file (image bytes as a data
+ * URL, or decoded text). Assumed backend signature:
+ * `preview_shared_item(owner_peer_id_hex, item_id, rel_path)` ->
+ * `{ kind, mime_type?, data_url? | base64?, text?, truncated }`,
+ * with the same authorisation as browse/download and its own size
+ * cap. Backends without the command reject the invoke; callers show
+ * a "preview unavailable" state instead of failing the page.
+ */
+export async function previewSharedItem(
+  ownerPeerIdHex: string,
+  itemId: string,
+  relPath: string | null,
+): Promise<SharedPreview> {
+  if (!isTauriRuntime()) {
+    throw new Error("Preview is not available in browser preview mode.");
+  }
+  const raw = await invoke<unknown>("preview_shared_item", {
+    ownerPeerIdHex,
+    itemId,
+    relPath,
+  });
+  const preview = normalizeSharedPreview(raw);
+  if (!preview) throw new Error("The sharing system sent no usable preview.");
+  return preview;
 }
 
 export async function fetchShareState(): Promise<ShareState> {
   if (!isTauriRuntime()) {
     return { local_name: "This computer", connected_systems: 0, mine: [], groups: [] };
   }
-  return invoke<ShareState>("get_share_state");
+  const raw = await invoke<ShareState & { localPeerIdHex?: string }>("get_share_state");
+  // Old/partial backends may omit fields; the page maps over these
+  // unconditionally, so normalize instead of crashing the tab.
+  return {
+    local_name: raw.local_name ?? "This computer",
+    connected_systems: raw.connected_systems ?? 0,
+    mine: Array.isArray(raw.mine) ? raw.mine : [],
+    groups: Array.isArray(raw.groups) ? raw.groups : [],
+    history: Array.isArray(raw.history) ? raw.history : [],
+    local_peer_id_hex: raw.local_peer_id_hex ?? raw.localPeerIdHex,
+  };
 }
 
 /** Shares files/folders into the network for connected systems to download. */
@@ -771,15 +1151,21 @@ export async function unshareItem(itemId: string): Promise<boolean> {
   return invoke<boolean>("unshare_item", { itemId });
 }
 
-/** Downloads a shared item from its owner into Downloads/Driftpad. */
+/**
+ * Downloads a shared item from its owner into Downloads/Driftpad.
+ * `relPath` null/omitted downloads the whole item; a relPath inside a
+ * shared folder downloads just that file, or that subfolder as a .zip
+ * (folder downloads always arrive as .zip).
+ */
 export async function downloadSharedItem(
   ownerPeerIdHex: string,
   itemId: string,
+  relPath: string | null = null,
 ): Promise<string> {
   if (!isTauriRuntime()) {
     return "Preview mode: download would start";
   }
-  return invoke<string>("download_shared_item", { ownerPeerIdHex, itemId });
+  return invoke<string>("download_shared_item", { ownerPeerIdHex, itemId, relPath });
 }
 
 export async function pickFolderForShare(): Promise<string | null> {

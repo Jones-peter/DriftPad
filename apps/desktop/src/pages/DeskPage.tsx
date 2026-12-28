@@ -61,7 +61,13 @@ export function DeskPage({
     if (!stage || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (rect) setStageSize({ width: rect.width, height: rect.height });
+      if (rect) {
+        setStageSize((prev) =>
+          prev.width === rect.width && prev.height === rect.height
+            ? prev
+            : { width: rect.width, height: rect.height },
+        );
+      }
     });
     observer.observe(stage);
     return () => observer.disconnect();
@@ -116,6 +122,13 @@ export function DeskPage({
       dragState.origY + dyDip,
       visibleMonitors,
     );
+    // Pointer-move fires far faster than the snapped position
+    // changes; a no-op move must not re-render the app or reset
+    // the config-save debounce.
+    const current = monitors.find((m) => m.key === dragState.key);
+    if (current && current.desk_x_dip === snapped.xDip && current.desk_y_dip === snapped.yDip) {
+      return;
+    }
     onMonitorsChange(
       monitors.map((m) =>
         m.key === dragState.key

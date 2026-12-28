@@ -23,6 +23,10 @@ fn default_connection_request_notifications() -> bool {
     true
 }
 
+fn default_file_access() -> bool {
+    true
+}
+
 /// User-configurable Driftpad settings. Every field here must change
 /// runtime behaviour; display-only labels are marked as such.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +72,12 @@ pub struct AppSettings {
     /// itself always shows; this only controls the attention cue.
     #[serde(default = "default_connection_request_notifications")]
     pub connection_request_notifications: bool,
+    /// Default for the approval popup's "Can access my shared files"
+    /// checkbox on new connections (default `true`). Each connection's
+    /// actual permission is chosen in the popup and stored per peer;
+    /// this only sets where the checkbox starts.
+    #[serde(default = "default_file_access")]
+    pub default_file_access: bool,
 }
 
 impl Default for AppSettings {
@@ -87,6 +97,7 @@ impl Default for AppSettings {
             panic_hotkey: "Ctrl+Alt+Shift+Esc".to_owned(),
             update_channel: default_update_channel(),
             connection_request_notifications: default_connection_request_notifications(),
+            default_file_access: default_file_access(),
         }
     }
 }

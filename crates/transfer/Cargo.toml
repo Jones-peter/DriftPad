@@ -11,6 +11,11 @@ blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# Folder downloads are zipped by the owner. Deflate only (pure-Rust
+# flate2/miniz_oxide): no zstd/xz C libraries in the desktop build.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Selects flate2's pure-Rust miniz_oxide backend for the zip deflate above.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

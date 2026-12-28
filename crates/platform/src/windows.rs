@@ -1078,8 +1078,8 @@ const TIMER_RESOLUTION_MS: u32 = 1;
 
 /// RAII guard for `timeBeginPeriod`/`timeEndPeriod`: raises this
 /// process's timer resolution to [`TIMER_RESOLUTION_MS`] for the
-/// capture/session lifetime and restores it on drop, so the finer
-/// tick (and its power cost) never outlives capture. Windows
+/// active-session lifetime and restores it on drop, so the finer
+/// tick (and its power cost) never outlives the session. Windows
 /// refcounts period requests per process, and the begin/end pair is
 /// always matched: `timeEndPeriod` runs only if the begin succeeded
 /// (`TIMERR_NOERROR` == 0).
@@ -1117,16 +1117,27 @@ impl Drop for TimerResolutionGuard {
     }
 }
 
+/// Holds the 1 ms timer resolution in `slot` exactly while
+/// `active`; releasing drops the guard (`timeEndPeriod`).
+fn sync_timer_resolution(slot: &mut Option<TimerResolutionGuard>, active: bool) {
+    match (active, slot.is_some()) {
+        (true, false) => *slot = Some(TimerResolutionGuard::begin()),
+        (false, true) => *slot = None,
+        _ => {}
+    }
+}
+
 /// Windows low-level hook + Raw Input capture backend running on a high-priority message pump thread.
 #[derive(Debug)]
 pub struct WindowsCaptureBackend {
     thread_id: AtomicU32,
     worker: Option<JoinHandle<()>>,
     monitors: WindowsMonitorBackend,
-    // Dropped after `Drop::drop` joins the hook thread (fields drop
-    // after the explicit impl), so the 1 ms tick covers the whole
-    // capture lifetime and is restored only once capture is gone.
-    _timer_resolution: TimerResolutionGuard,
+    // 1 ms timer resolution, held ONLY while a peer session is
+    // live (see `set_high_resolution_timers`): capture is warmed
+    // at app start, and holding `timeBeginPeriod(1)` from then on
+    // taxed idle power for the whole process lifetime.
+    timer_resolution: Option<TimerResolutionGuard>,
 }
 
 impl WindowsCaptureBackend {
@@ -1139,9 +1150,6 @@ impl WindowsCaptureBackend {
         if CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(PlatformError::HookFailure);
         }
-        // Held for the backend's lifetime; dropped (restoring the
-        // default timer resolution) on every failure path below.
-        let timer_resolution = TimerResolutionGuard::begin();
         HOOK_RING.clear();
         SUPPRESS_LOCAL.store(false, Ordering::Release);
         // Clear any stale clip/hide a previous capture instance in
@@ -1165,7 +1173,7 @@ impl WindowsCaptureBackend {
                 thread_id: AtomicU32::new(tid),
                 worker: Some(handle),
                 monitors: WindowsMonitorBackend::new(),
-                _timer_resolution: timer_resolution,
+                timer_resolution: None,
             }),
             _ => {
                 let _ = handle.join();
@@ -1383,6 +1391,10 @@ impl InputCaptureBackend for WindowsCaptureBackend {
         Ok(())
     }
 
+    fn set_high_resolution_timers(&mut self, active: bool) {
+        sync_timer_resolution(&mut self.timer_resolution, active);
+    }
+
     fn poll_event(&mut self) -> Result<Option<RawInputEvent>, PlatformError> {
         Ok(HOOK_RING.pop())
     }
@@ -1432,9 +1444,11 @@ pub struct WindowsInjectionBackend {
     // session), so the capture backend's timer guard cannot cover
     // it: without this, the receiver's 4 ms smoothing tick sleep
     // overshoots by up to the default ~15.6 ms scheduler tick and
-    // interpolation steps arrive in visible bursts. Held for the
-    // injection/session lifetime, restored on drop.
-    _timer_resolution: TimerResolutionGuard,
+    // interpolation steps arrive in visible bursts. Held only
+    // while this machine is the active remote (see
+    // `set_high_resolution_timers`), not for the whole
+    // connected-but-local session.
+    timer_resolution: Option<TimerResolutionGuard>,
 }
 
 impl Default for WindowsInjectionBackend {
@@ -1456,7 +1470,7 @@ impl WindowsInjectionBackend {
             cached_monitors: initial,
             virtual_bounds: bounds,
             last_monitor_refresh: Instant::now(),
-            _timer_resolution: TimerResolutionGuard::begin(),
+            timer_resolution: None,
         }
     }
 
@@ -1705,6 +1719,10 @@ impl InputInjectionBackend for WindowsInjectionBackend {
             let _ = self.inject_button(button, false);
         }
         Ok(())
+    }
+
+    fn set_high_resolution_timers(&mut self, active: bool) {
+        sync_timer_resolution(&mut self.timer_resolution, active);
     }
 }
 

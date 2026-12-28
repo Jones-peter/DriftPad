@@ -56,6 +56,24 @@ impl PairingRateLimiter {
         }
     }
 
+    /// Bounds tracked keys before inserting a new one: evicts the
+    /// least-recently-seen key at the cap. Every insertion path must
+    /// go through here — `record_failure` previously inserted via
+    /// `entry()` directly, so failure key-spraying (fresh cert
+    /// fingerprints) grew the map without limit.
+    fn ensure_capacity_for(&mut self, key: &str) {
+        if !self.keys.contains_key(key)
+            && self.keys.len() >= MAX_TRACKED_KEYS
+            && let Some(oldest) = self
+                .keys
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| k.clone())
+        {
+            self.keys.remove(&oldest);
+        }
+    }
+
     /// Checks whether `key` may start a pairing attempt at `now`, recording
     /// the attempt if allowed.
     ///
@@ -63,17 +81,7 @@ impl PairingRateLimiter {
     /// Returns the remaining wait when the key is locked out or has used up
     /// its attempts in the current window. The attempt is not recorded then.
     pub fn check_and_record_attempt(&mut self, key: &str, now: Instant) -> Result<(), Duration> {
-        if !self.keys.contains_key(key) && self.keys.len() >= MAX_TRACKED_KEYS {
-            // Evict the least-recently-seen key to bound memory.
-            if let Some(oldest) = self
-                .keys
-                .iter()
-                .min_by_key(|(_, s)| s.last_seen)
-                .map(|(k, _)| k.clone())
-            {
-                self.keys.remove(&oldest);
-            }
-        }
+        self.ensure_capacity_for(key);
         let state = self.keys.entry(key.to_owned()).or_default();
         Self::prune(state, now);
         state.last_seen = Some(now);
@@ -95,6 +103,7 @@ impl PairingRateLimiter {
     /// [`MAX_PAIRING_FAILURES_BEFORE_LOCKOUT`] locks the key out for
     /// [`PAIRING_LOCKOUT`].
     pub fn record_failure(&mut self, key: &str, now: Instant) {
+        self.ensure_capacity_for(key);
         let state = self.keys.entry(key.to_owned()).or_default();
         Self::prune(state, now);
         state.last_seen = Some(now);
@@ -152,6 +161,20 @@ mod tests {
         let after = t0 + PAIRING_LOCKOUT + Duration::from_secs(1);
         assert!(!rl.is_locked_out("attacker", after));
         assert!(rl.check_and_record_attempt("attacker", after).is_ok());
+    }
+
+    #[test]
+    fn failure_key_spraying_stays_bounded() {
+        let mut rl = PairingRateLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..(MAX_TRACKED_KEYS + 64) {
+            rl.record_failure(&format!("spray-{i}"), t0);
+        }
+        assert!(
+            rl.keys.len() <= MAX_TRACKED_KEYS,
+            "record_failure must evict at the cap, got {}",
+            rl.keys.len()
+        );
     }
 
     #[test]
