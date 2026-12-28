@@ -38,6 +38,7 @@ jobs:
             bundle-paths: |
               target/release/bundle/msi/*.msi
               target/release/bundle/nsis/*.exe
+              target/release/bundle/nsis/*.exe.sig
             tauri-args: --bundles msi,nsis
             # WiX ProductVersion is numeric-only: no MSI for beta builds.
             tauri-args-beta: --bundles nsis
@@ -46,6 +47,7 @@ jobs:
             bundle-paths: |
               target/release/bundle/deb/*.deb
               target/release/bundle/appimage/*.AppImage
+              target/release/bundle/appimage/*.AppImage.sig
             tauri-args: --bundles deb,appimage
             tauri-args-beta: --bundles deb,appimage
           # macOS temporarily commented out due to GitHub macos-latest
@@ -150,6 +152,9 @@ jobs:
       - name: Build installers
         shell: bash
         working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if [[ "${{ steps.channel.outputs.channel }}" == "beta" ]]; then
             pnpm tauri build ${{ matrix.tauri-args-beta }}
@@ -235,6 +240,20 @@ jobs:
           printf '{"version":"%s","channel":"%s","tag":"%s","commit":"%s"}\n' \
             "$VERSION" "$CHANNEL" "$TAG" "$GITHUB_SHA" > version.json
           cat version.json
+          python3 - <<'PY'
+          import glob, json, os
+          v, tag = os.environ["VERSION"], os.environ["TAG"]
+          base = f"https://github.com/Jones-peter/DriftPad/releases/download/{tag}"
+          platforms = {}
+          for key, pat in [("windows-x86_64", "**/*-setup.exe"), ("linux-x86_64", "**/*.AppImage")]:
+              hits = [f for f in glob.glob(pat, recursive=True) if os.path.exists(f + ".sig")]
+              if hits:
+                  f = hits[0]
+                  platforms[key] = {"signature": open(f + ".sig").read().strip(),
+                                    "url": f"{base}/{os.path.basename(f)}"}
+          json.dump({"version": v, "platforms": platforms}, open("latest.json", "w"), indent=2)
+          PY
+          cat latest.json
 
       - name: Generate GitHub SLSA Build Provenance Attestation
         uses: actions/attest@v4
@@ -288,7 +307,8 @@ jobs:
             find release-assets -type f \
               \( -iname '*.exe' -o -iname '*.msi' -o -iname '*.deb' \
                 -o -iname '*.appimage' -o -iname '*.dmg' \
-                -o -name 'SHA256SUMS.txt' -o -name 'version.json' \) -print0
+                -o -name 'SHA256SUMS.txt' -o -name 'version.json' \
+                -o -name 'latest.json' -o -iname '*.sig' \) -print0
           )
           if (( ${#assets[@]} == 0 )); then
             echo "No platform installers were produced." >&2
@@ -302,7 +322,7 @@ jobs:
           # (old versioned file names must not linger on the beta tag).
           while IFS= read -r existing; do
             case "$existing" in
-              *.exe|*.msi|*.deb|*.AppImage|*.appimage|*.dmg|SHA256SUMS.txt|version.json)
+              *.exe|*.msi|*.deb|*.AppImage|*.appimage|*.dmg|SHA256SUMS.txt|version.json|latest.json|*.sig)
                 if ! printf '%s\n' "${assets[@]##*/}" | grep -Fqx -- "$existing"; then
                   gh release delete-asset "$TAG" "$existing" \
                     --repo "$GITHUB_REPOSITORY" --yes
