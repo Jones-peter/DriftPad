@@ -1,4 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Mascot } from "./ui/Mascot";
+import { playReminderChime } from "./reminderSound";
 import {
   drainOfficeEvents, type LivePeerMetric, type UiSnapshotData,
 } from "../daemonClient";
@@ -30,6 +32,24 @@ export function OfficeEngine(props: {
   dndRef.current = settings.dnd_enabled ?? false;
   const tabRef = useRef(activeTab);
   tabRef.current = activeTab;
+  // Persistent reminder alerts: stay on screen (animated mascot
+  // card) with a repeating chime until Dismiss or Snooze.
+  const [alerts, setAlerts] = useState<Array<{ id: string; title: string; body: string; pose?: "water" | "stand" | "stretch" | "approval"; link?: string }>>([]);
+  const showAlert = useCallback((title: string, body: string, pose?: "water" | "stand" | "stretch" | "approval", link?: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setAlerts((prev) => [...prev.filter((a) => a.title !== title || a.body !== body), { id, title, body, pose, link }]);
+    if (!dndRef.current) playReminderChime();
+  }, []);
+  const showAlertRef = useRef(showAlert);
+  showAlertRef.current = showAlert;
+  // Repeat the chime while any alert is undismissed (DND = silent).
+  useEffect(() => {
+    if (!alerts.length) return;
+    const id = window.setInterval(() => {
+      if (!dndRef.current) playReminderChime();
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [alerts.length]);
   const connectedIds = liveMetrics.filter((m) => m.connected).map((m) => m.peer_id_hex);
   const connectedKey = connectedIds.join(",");
 
@@ -103,7 +123,8 @@ export function OfficeEngine(props: {
         reminders: s.reminders.map((r) => r.id === due.id ? advanceReminder(r, Date.now()) : r),
       }));
       pushAlert("Reminder", due.title);
-      if (!dndRef.current) onToast("info", "Reminder", due.title);
+      const pose = due.kind === "water" || due.kind === "stand" || due.kind === "stretch" ? due.kind : undefined;
+      showAlertRef.current(due.title, due.description || "Reminder", pose, due.link);
     };
     const id = window.setInterval(tick, 15_000);
     tick();
@@ -123,6 +144,7 @@ export function OfficeEngine(props: {
         if (dndRef.current) return;
         if (islandOn) {
           pushAlert("DriftPad mascot", msg);
+          showAlertRef.current(msg, "From your DriftPad mascot", kind as "water" | "stand" | "stretch");
         } else {
           void import("@tauri-apps/api/core")
             .then(({ invoke }) => invoke("show_mascot_reminder", { kind }))
@@ -145,7 +167,7 @@ export function OfficeEngine(props: {
       if (ends && ends <= Date.now()) {
         updateOffice((s) => ({ ...s, focusEndsAt: null }));
         pushAlert("Focus done", "Take a break");
-        if (!dndRef.current) onToast("info", "Focus done", "Take a break");
+        showAlertRef.current("Focus done", "Take a break");
       }
     };
     const id = window.setInterval(tick, 1000);
@@ -178,5 +200,27 @@ export function OfficeEngine(props: {
     };
   }, []);
 
-  return null;
+  if (!alerts.length) return null;
+  return (
+    <div className="dp-reminder-stack" role="alertdialog" aria-label="Reminder">
+      {alerts.map((a) => (
+        <div key={a.id} className="dp-reminder-card">
+          <span className="dp-reminder-mascot"><Mascot pose={a.pose ?? "approval"} size={54} /></span>
+          <span className="dp-reminder-text">
+            <strong>{a.title}</strong>
+            <small>{a.body}</small>
+          </span>
+          <span className="dp-reminder-actions">
+            <button type="button" onClick={() => {
+              setAlerts((prev) => prev.filter((x) => x.id !== a.id));
+              window.setTimeout(() => showAlertRef.current(a.title, a.body, a.pose, a.link), 10 * 60_000);
+            }}>Snooze 10m</button>
+            {a.link && <a className="dp-ofc-primary dp-reminder-join" href={a.link} target="_blank" rel="noreferrer">Join</a>}
+            <button type="button" className="dp-ofc-primary" onClick={() =>
+              setAlerts((prev) => prev.filter((x) => x.id !== a.id))}>Dismiss</button>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
 }

@@ -45,6 +45,7 @@ export interface Reminder {
   id: string; title: string; at: string;
   kind?: ReminderKind; repeat?: ReminderRepeat;
   everyMinutes?: number; enabled?: boolean; snoozeUntil?: string;
+  description?: string; link?: string;
 }
 export const REMINDER_PRESETS: Array<{ kind: ReminderKind; label: string; title: string; repeat: ReminderRepeat; everyMinutes?: number }> = [
   { kind: "water", label: "Water", title: "Drink water", repeat: "interval", everyMinutes: 60 },
@@ -58,13 +59,25 @@ export const REMINDER_PRESETS: Array<{ kind: ReminderKind; label: string; title:
 ];
 export interface NoteItem { id: string; title: string; body: string; pinned?: boolean; updatedAt: number }
 export interface CalEvent { id: string; title: string; date: string }
+export type MeetingStatus = "invited" | "accepted" | "declined" | "cancelled";
+export interface Meeting {
+  id: string; title: string; startAt: string; durationMin: number;
+  description?: string; link?: string;
+  organizer: string; organizerId: string;
+  inviteeIds: string[]; inviteeNames: string[];
+  status: MeetingStatus;
+  /** peerId -> response, for the organizer's view. */
+  responses?: Record<string, "accepted" | "declined">;
+  notes?: string;
+  history: Array<{ at: number; text: string }>;
+}
 export interface PresenceInfo { name: string; status: "online" | "away" | "busy"; picture?: string; at: number }
 export interface FriendList { id: string; name: string; memberIds: string[] }
 export interface OutboxItem { id: string; peerId: string; json: string; at: number; msgId?: string }
-export interface AlertItem { id: string; title: string; body?: string; at: number }
+export interface AlertItem { id: string; title: string; body?: string; at: number; read?: boolean }
 export interface OfficeState {
   chat: ChatMsg[]; groups: Group[]; notes: string; noteItems: NoteItem[]; tasks: Task[];
-  reminders: Reminder[]; events: CalEvent[]; board: string; boardAt?: number; boardFrom?: string;
+  reminders: Reminder[]; events: CalEvent[]; meetings: Meeting[]; board: string; boardAt?: number; boardFrom?: string;
   poll: { id?: string; question: string; options: string[]; votes: Record<string, number>; votesBy?: Record<string, string>; myVote?: string } | null;
   clipboardHistory: string[]; chatRead?: Record<string, number>;
   presence: Record<string, PresenceInfo>;
@@ -78,7 +91,7 @@ export interface OfficeState {
 }
 export const OFFICE_KEY = "driftpad.office.v1";
 export const emptyOffice: OfficeState = {
-  chat: [], groups: [], notes: "", noteItems: [], tasks: [], reminders: [], events: [],
+  chat: [], groups: [], notes: "", noteItems: [], tasks: [], reminders: [], events: [], meetings: [],
   board: "", poll: null, clipboardHistory: [], presence: {}, friendLists: [], outbox: [], alerts: [],
 };
 export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -116,12 +129,23 @@ function devOfficeSeed(): OfficeState | null {
       { id: "t7", title: "Update DriftPad docs", done: true, priority: "medium", completedAt: now - 86400000 },
     ],
     reminders: [
-      { id: "r1", kind: "meeting", title: "Q2 Review in 15 min", at: new Date(now + 15 * 60000).toISOString(), repeat: "none", enabled: true },
+      { id: "r1", kind: "meeting", title: "Q2 Review in 15 min", description: "Bring the updated deck.", link: "https://meet.example.com/q2-review", at: new Date(now + 15 * 60000).toISOString(), repeat: "none", enabled: true },
       { id: "r2", kind: "eye", title: "Eye break — look 20 ft away, 20 sec", at: new Date(now + 20 * 60000).toISOString(), repeat: "interval", everyMinutes: 20, enabled: true },
       { id: "r3", kind: "medicine", title: "Take medicine", at: new Date(now + 180 * 60000).toISOString(), repeat: "daily", enabled: true },
       { id: "r4", kind: "task", title: "Call with Alex at 3:00 PM", at: new Date(now + 120 * 60000).toISOString(), repeat: "weekdays", enabled: true },
     ],
     events: [{ id: "e1", title: "Product standup", date: today }],
+    meetings: [
+      { id: "mt1", title: "Q2 roadmap review", startAt: new Date(now + 45 * 60000).toISOString(), durationMin: 30,
+        description: "Finalize the deck before the client demo.", link: "https://meet.example.com/q2-review",
+        organizer: "Priya Nair", organizerId: "peer-priya", inviteeIds: ["peer-me", "peer-alex"],
+        inviteeNames: ["Jones Peter", "Alex Morgan"], status: "invited",
+        history: [{ at: now - 3600000, text: "Priya Nair invited you" }] },
+      { id: "mt0", title: "Design sync", startAt: new Date(now - 86400000).toISOString(), durationMin: 45,
+        organizer: "Jones Peter", organizerId: "peer-me", inviteeIds: ["peer-priya"], inviteeNames: ["Priya Nair"],
+        status: "accepted", notes: "Dashboard screens approved.\nAction: share final files with the team.",
+        history: [{ at: now - 90000000, text: "You created the meeting" }] },
+    ],
     presence: {
       "peer-priya": { name: "Priya Nair", status: "online", at: now },
       "peer-alex": { name: "Alex Morgan", status: "away", at: now },
@@ -299,7 +323,7 @@ export async function flushOutbox(connectedPeerIds: string[]): Promise<void> {
 
 // ---- inbound event application -------------------------------------------
 
-export interface OfficeNotice { title: string; body?: string; kind: "chat" | "task" | "poll" | "board" | "group" }
+export interface OfficeNotice { title: string; body?: string; kind: "chat" | "task" | "poll" | "board" | "group" | "meeting" }
 
 function displayName(state: OfficeState, peerId: string, claimed?: unknown): string {
   return state.presence[peerId]?.name
@@ -438,11 +462,95 @@ export function applyOfficeEvent(
         if (s.poll.myVote) votes[s.poll.myVote] = (votes[s.poll.myVote] ?? 0) + 1;
         return { ...s, poll: { ...s.poll, votesBy, votes } };
       }
+      case "meeting-invite": {
+        const m = ev.meeting as Meeting | undefined;
+        if (!m?.id || !Array.isArray(m.inviteeIds) || !m.inviteeIds.includes(identity.myId)) return s;
+        if (m.organizerId !== peerId) return s; // organizer is the sender
+        const clean: Meeting = {
+          id: String(m.id), title: String(m.title ?? "Meeting").slice(0, 120),
+          startAt: String(m.startAt ?? ""), durationMin: Math.min(480, Math.max(5, Number(m.durationMin ?? 30))),
+          description: typeof m.description === "string" ? m.description.slice(0, 1000) : undefined,
+          link: typeof m.link === "string" && /^https?:\/\//.test(m.link) ? m.link.slice(0, 500) : undefined,
+          organizer: from, organizerId: peerId,
+          inviteeIds: m.inviteeIds.map(String), inviteeNames: Array.isArray(m.inviteeNames) ? m.inviteeNames.map(String) : [],
+          status: "invited", notes: typeof m.notes === "string" ? m.notes.slice(0, 4000) : undefined,
+          history: [{ at: Date.now(), text: `${from} invited you` }],
+        };
+        notice = { title: "Meeting invite", body: clean.title, kind: "meeting" };
+        const existing = s.meetings.find((x) => x.id === clean.id);
+        return existing
+          ? { ...s, meetings: s.meetings.map((x) => x.id === clean.id
+              ? { ...clean, status: x.status === "cancelled" ? "cancelled" : x.status, notes: x.notes ?? clean.notes,
+                  history: [...x.history, { at: Date.now(), text: `${from} updated the meeting` }] } : x) }
+          : { ...s, meetings: [...s.meetings, clean] };
+      }
+      case "meeting-response": {
+        const id = String(ev.meetingId ?? "");
+        const response = ev.response === "declined" ? "declined" : "accepted";
+        const existing = s.meetings.find((x) => x.id === id);
+        if (!existing || existing.organizerId !== identity.myId || !existing.inviteeIds.includes(peerId)) return s;
+        notice = { title: "Meeting response", body: `${from} ${response} ${existing.title}`, kind: "meeting" };
+        return { ...s, meetings: s.meetings.map((x) => x.id === id
+          ? { ...x, responses: { ...(x.responses ?? {}), [peerId]: response },
+              history: [...x.history, { at: Date.now(), text: `${from} ${response}` }] } : x) };
+      }
+      case "meeting-cancel": {
+        const id = String(ev.meetingId ?? "");
+        const existing = s.meetings.find((x) => x.id === id);
+        if (!existing || existing.organizerId !== peerId) return s;
+        notice = { title: "Meeting cancelled", body: existing.title, kind: "meeting" };
+        return { ...s, meetings: s.meetings.map((x) => x.id === id
+          ? { ...x, status: "cancelled" as MeetingStatus,
+              history: [...x.history, { at: Date.now(), text: `${from} cancelled the meeting` }] } : x) };
+      }
       case "music": return s; // handled by engine (media keys)
       default: return s;
     }
   });
   return notice;
+}
+
+// ---- upcoming (one place: meetings + reminders + tasks + notes) -------
+
+export interface UpcomingItem {
+  id: string; kind: "meeting" | "reminder" | "task" | "note";
+  title: string; at: number; detail?: string; link?: string; overdue?: boolean;
+}
+
+/** Everything coming up, combined and time-ordered — no hunting
+ *  across tabs. Pinned notes ride along at the end. */
+export function buildUpcoming(state: OfficeState, now: number): UpcomingItem[] {
+  const items: UpcomingItem[] = [];
+  for (const m of state.meetings ?? []) {
+    if (m.status === "cancelled" || m.status === "declined") continue;
+    const at = new Date(m.startAt).getTime();
+    if (!Number.isFinite(at) || at + m.durationMin * 60000 < now) continue;
+    items.push({ id: `meeting:${m.id}`, kind: "meeting", title: m.title, at, link: m.link,
+      detail: `${m.durationMin} min · ${m.organizer}${m.status === "invited" ? " · invite pending" : ""}`,
+      overdue: at < now });
+  }
+  for (const r of state.reminders) {
+    if (r.enabled === false) continue;
+    const at = new Date(r.snoozeUntil ?? r.at).getTime();
+    if (!Number.isFinite(at)) continue;
+    items.push({ id: `reminder:${r.id}`, kind: "reminder", title: r.title, at, link: r.link,
+      detail: r.description || (r.repeat === "interval" ? `every ${r.everyMinutes ?? 60} min` : r.repeat && r.repeat !== "none" ? r.repeat : undefined),
+      overdue: at < now });
+  }
+  for (const t of state.tasks) {
+    if (t.done || !t.due) continue;
+    const at = new Date(`${t.due}T09:00`).getTime();
+    if (!Number.isFinite(at)) continue;
+    items.push({ id: `task:${t.id}`, kind: "task", title: t.title, at,
+      detail: `${t.priority ?? "medium"} priority${t.assignee ? ` · ${t.assignee}` : ""}${t.shared ? " · shared" : ""}`,
+      overdue: at < now });
+  }
+  items.sort((a, b) => a.at - b.at);
+  for (const n of (state.noteItems ?? []).filter((x) => x.pinned)) {
+    items.push({ id: `note:${n.id}`, kind: "note", title: n.title || "Untitled note",
+      at: Number.MAX_SAFE_INTEGER, detail: "Pinned note" });
+  }
+  return items;
 }
 
 // ---- reminders -----------------------------------------------------------

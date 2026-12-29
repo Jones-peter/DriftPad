@@ -23,11 +23,14 @@ import { QrApprovalWindow } from "./components/QrApprovalWindow";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
 import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
+import { ProfileMenu } from "./components/shell/ProfileMenu";
+import { NotificationsSidebar } from "./components/shell/NotificationsSidebar";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ApprovalWindow } from "./components/ApprovalWindow";
 import {
   connectByConnectionNumber,
+  connectWorkdeskPeer,
   createFallbackSnapshot,
   deletePeer,
   disconnectPeer,
@@ -207,6 +210,9 @@ function devOfficeMock() {
   const snapshot = createFallbackSnapshot();
   snapshot.config.machine_name = "Jones-PC";
   snapshot.config.settings.profile_name = "Jones Peter";
+  snapshot.config.settings.profile_company = "DriftPad";
+  snapshot.config.settings.profile_employee_code = "EMP-1001";
+  snapshot.config.settings.profile_status_message = "Building DriftPad";
   snapshot.config.settings.presence_status = "online";
   snapshot.local_peer_id_hex = "peer-me";
   snapshot.peers = people.map((display_name, i) => ({
@@ -1119,6 +1125,7 @@ function MainApp() {
             <ReturnHomeIcon size={14} />
             <span>{t("action.panicRelease")}</span>
           </button>
+          <ProfileMenu snapshot={snapshot} onUpdateConfig={updateConfig} />
         </div>
       </div>
 
@@ -1253,9 +1260,10 @@ function MainApp() {
             onOpenChat={openChat} onAddFriend={() => setActiveTab("home")}
             pendingPairing={pendingPairing}
             onConnectPeer={(peerIdHex) => {
-              const num = peerIdHexToConnectionNumber(peerIdHex);
-              if (num) void connectByConnectionNumber(num).catch(() => pushToast("warn", "Connect", "Could not reach that system — check it is online on this network."));
-              else setActiveTab("home");
+              // Chat channel only — never a control approval prompt.
+              void connectWorkdeskPeer(peerIdHex)
+                .then((msg) => pushToast("info", "Work Desk", msg))
+                .catch((err) => pushToast("warn", "Connect for chat", String(err)));
             }} />
         )}
         {activeTab === "workdesk" && (
@@ -1295,6 +1303,7 @@ function MainApp() {
         version={snapshot.version}
       />
       </div>
+      <NotificationsSidebar onOpenTab={setActiveTab} />
     </div>
   );
 }

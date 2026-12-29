@@ -4,7 +4,7 @@ import type {
 } from "../daemonClient";
 import { Mascot } from "../components/ui/Mascot";
 import { ChatIcon, PlusIcon, SearchIcon, TrashIcon } from "../components/ui/Icons";
-import { identityFor, uid, updateOffice, useOfficeState } from "./officeStore";
+import { uid, updateOffice, useOfficeState } from "./officeStore";
 
 /**
  * Friends: manage friendly (paired-once) systems with real
@@ -20,10 +20,7 @@ export function PeoplePage(props: {
   pendingPairing?: PendingPairingRequest | null;
   onConnectPeer?: (peerIdHex: string) => void;
 }) {
-  const { snapshot, liveMetrics, onUpdateConfig, onOpenChat, onAddFriend, pendingPairing, onConnectPeer } = props;
-  const settings = snapshot.config.settings;
-  const identity = identityFor(snapshot);
-  const myName = identity.myName;
+  const { snapshot, liveMetrics, onOpenChat, onAddFriend, pendingPairing, onConnectPeer } = props;
   const office = useOfficeState();
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState<"all" | "online" | "teams" | "lists" | "requests">("all");
@@ -76,8 +73,6 @@ export function PeoplePage(props: {
       : b.lastChatAt - a.lastChatAt || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   const onlineVisible = visible.filter((person) => person.online);
 
-  const setStatus = (status: "online" | "away" | "busy") =>
-    onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, presence_status: status } }));
   const avatarCls = (n: string) => `dp-ofc-avatar dp-ofc-avatar--${n.length % 4}`;
   const avatar = (person: Person) => person.picture
     ? <img className="dp-ofc-avatar" src={person.picture} alt="" />
@@ -98,22 +93,6 @@ export function PeoplePage(props: {
           <p>Manage your network &amp; teams · friendly systems pair once, no daily re-connect</p>
         </div>
         <div className="dp-ofc-head-actions">
-          <div className="dp-ofc-presence" role="group" aria-label="My status">
-            {settings.profile_picture
-              ? <img className="dp-ofc-avatar dp-ofc-avatar--sm" src={settings.profile_picture} alt="" />
-              : <span className={`${avatarCls(myName)} dp-ofc-avatar--sm`}>{myName.slice(0, 1).toUpperCase()}</span>}
-            <strong>{myName}</strong>
-            {(["online", "away", "busy"] as const).map((st) => (
-              <button key={st} type="button" className={settings.presence_status === st ? "on" : ""} onClick={() => setStatus(st)}>
-                <i className={`dp-presence-dot dp-presence-dot--${st}`} />{st}
-              </button>
-            ))}
-            <label className="dp-ofc-dnd">
-              <input type="checkbox" checked={settings.dnd_enabled ?? false}
-                onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, dnd_enabled: e.target.checked } }))} />
-              DND
-            </label>
-          </div>
           <button type="button" className="dp-ofc-primary" onClick={() => onAddFriend?.()}><PlusIcon size={14} /> Add Friend</button>
         </div>
       </header>
@@ -124,7 +103,7 @@ export function PeoplePage(props: {
 
       <div className="dp-ofc-tabs">
         <button type="button" className={tab === "all" ? "on" : ""} onClick={() => setTab("all")}>All <b>{people.length}</b></button>
-        <button type="button" className={tab === "online" ? "on" : ""} onClick={() => setTab("online")}>Online <b>{connectedIds.size}</b></button>
+        <button type="button" className={tab === "online" ? "on" : ""} onClick={() => setTab("online")}>Connected <b>{connectedIds.size}</b></button>
         <button type="button" className={tab === "teams" ? "on" : ""} onClick={() => setTab("teams")}>Teams <b>{office.groups.length}</b></button>
         <button type="button" className={tab === "lists" ? "on" : ""} onClick={() => setTab("lists")}>My Lists <b>{office.friendLists.length}</b></button>
         <button type="button" className={tab === "requests" ? "on" : ""} onClick={() => setTab("requests")}>
@@ -139,7 +118,7 @@ export function PeoplePage(props: {
 
       {(tab === "all" || tab === "online") && onlineVisible.length > 0 && (
         <section className="dp-ofc-online-now">
-          <h3>Online Now — {onlineVisible.length}</h3>
+          <h3>Connected now — {onlineVisible.length}</h3>
           <div className="dp-ofc-online-row">
             {onlineVisible.map((person) => (
               <button key={person.id} type="button" className="dp-ofc-online-person"
@@ -147,7 +126,6 @@ export function PeoplePage(props: {
                 <span className="dp-ofc-avatarwrap">{avatar(person)}
                   <i className={`dp-presence-dot dp-presence-dot--${person.status}`} /></span>
                 <span>{person.name.split(" ")[0]}</span>
-                <small>{person.status}</small>
               </button>
             ))}
           </div>
@@ -164,9 +142,6 @@ export function PeoplePage(props: {
                 <strong>{person.name}</strong>
                 <small>{person.detail}</small>
               </div>
-              <span className={`dp-ofc-status${person.online ? " dp-ofc-status--online" : ""}`}>
-                {person.online ? `● ${person.status}` : "○ Offline"}
-              </span>
               <button type="button" className="dp-ofc-ghost" onClick={() => onOpenChat?.(`private:${person.id}`)}>
                 <ChatIcon size={14} /> Message
               </button>
@@ -195,7 +170,7 @@ export function PeoplePage(props: {
                 <span className={avatarCls(g.name)}>{g.name.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span>
                 <div className="dp-ofc-friend-text">
                   <strong>{g.name}</strong>
-                  <small>{(g.memberIds ?? g.members).length} members · {(g.memberIds ?? []).filter((id) => connectedIds.has(id)).length} online
+                  <small>{(g.memberIds ?? g.members).length} members · {(g.memberIds ?? []).filter((id) => connectedIds.has(id)).length} connected
                     {g.members.length ? ` · ${g.members.join(", ")}` : ""}</small>
                 </div>
                 <button type="button" className="dp-ofc-ghost" onClick={() => onOpenChat?.(`group:${g.id}`)}>

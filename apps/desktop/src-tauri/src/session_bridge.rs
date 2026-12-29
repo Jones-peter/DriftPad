@@ -1340,6 +1340,23 @@ impl ForceLocalRequests {
 /// controlled by exactly one peer. A controlled machine refuses other
 /// controllers as busy, and a controller refuses inbound control
 /// (enforced via the pairing gate session slots).
+/// One Work Desk (chat/presence) channel to a paired friendly
+/// system. Completely separate from control sessions: it never
+/// claims the busy slot, never injects input, and existing
+/// mouse/keyboard/file sharing is unaffected by it.
+#[derive(Debug)]
+struct OfficePeerEntry {
+    display_name: String,
+    tx: mpsc::UnboundedSender<String>,
+    generation: u64,
+}
+
+type OfficeDialHandles = (
+    QuicEndpoint,
+    TrustStore,
+    Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
+);
+
 #[derive(Debug, Clone)]
 pub(crate) struct ServerHub {
     peers: Arc<RwLock<BTreeMap<String, ConnectedPeerEntry>>>,
@@ -1388,6 +1405,12 @@ pub(crate) struct ServerHub {
     crossing_generation: Arc<AtomicU64>,
     /// Inbound local-office events (peer id, JSON), drained by UI.
     office_inbox: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    /// Live Work Desk channels by peer id (chat/presence only).
+    office_peers: Arc<RwLock<BTreeMap<String, OfficePeerEntry>>>,
+    office_generation: Arc<AtomicU64>,
+    office_supervisor_started: Arc<AtomicBool>,
+    /// Endpoint/trust/discovery for manual Work Desk dials.
+    office_dial: Arc<RwLock<Option<OfficeDialHandles>>>,
 }
 
 impl ServerHub {
@@ -1419,6 +1442,10 @@ impl ServerHub {
             crossing_next_allowed_ms: Arc::new(AtomicU64::new(0)),
             crossing_generation: Arc::new(AtomicU64::new(0)),
             office_inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            office_peers: Arc::new(RwLock::new(BTreeMap::new())),
+            office_generation: Arc::new(AtomicU64::new(0)),
+            office_supervisor_started: Arc::new(AtomicBool::new(false)),
+            office_dial: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -1791,6 +1818,55 @@ impl ServerHub {
                 });
             }
         }
+        // Work Desk channel peers (chat/presence only, direction
+        // "office"): online for Chat/People even with no control
+        // session. UI session-role/radar code filters this
+        // direction out, so control state is never misreported.
+        if let Ok(guard) = self.office_peers.read() {
+            for (peer_id_hex, entry) in guard.iter() {
+                if metrics.iter().any(|m| &m.peer_id_hex == peer_id_hex) {
+                    continue;
+                }
+                metrics.push(LivePeerMetric {
+                    peer_id_hex: peer_id_hex.clone(),
+                    direction: "office".to_owned(),
+                    display_name: entry.display_name.clone(),
+                    screen_number: 0,
+                    connected: true,
+                    rtt_ms: 0,
+                    motion_coalesced: 0,
+                    enter_acked: false,
+                    injection_failures: 0,
+                    keys_captured: 0,
+                    keys_forwarded: 0,
+                    keys_dropped_link: 0,
+                    keys_received: 0,
+                    keys_injected: 0,
+                    key_inject_failures: 0,
+                    hook_probes_sent: 0,
+                    hook_probes_seen: 0,
+                    hook_reinstalls: 0,
+                    keys_unmapped_at_capture: 0,
+                    keys_captured_by_hook: 0,
+                    keys_suppressed_local: 0,
+                    mouse_suppressed_local: 0,
+                    keys_dropped_ring_full: 0,
+                    capture_active: false,
+                    hook_installed: false,
+                    keys_captured_raw: 0,
+                    keys_deduped: 0,
+                    suppression_active: false,
+                    cursor_clipped: false,
+                    foreground_is_own_process: false,
+                    battery_percent: status_for(&self.peer_status, peer_id_hex)
+                        .and_then(|st| st.battery_percent),
+                    charging: status_for(&self.peer_status, peer_id_hex).and_then(|st| st.charging),
+                    volume_percent: status_for(&self.peer_status, peer_id_hex)
+                        .and_then(|st| st.volume_percent),
+                    muted: status_for(&self.peer_status, peer_id_hex).and_then(|st| st.muted),
+                });
+            }
+        }
         metrics
     }
 
@@ -2117,6 +2193,7 @@ impl ServerHub {
     pub(crate) fn send_office(&self, peer_id_hex: &str, json: String) -> bool {
         if let Ok(guard) = self.peers.read()
             && let Some(peer) = guard.get(peer_id_hex)
+            && peer.connected.load(Ordering::Acquire)
         {
             return peer.tx.send(PeerOutbound::Office(json)).is_ok();
         }
@@ -2125,7 +2202,157 @@ impl ServerHub {
         {
             return entry.office_tx.send(json).is_ok();
         }
+        // Separate Work Desk channel: chat works with no control
+        // session at all.
+        if let Ok(guard) = self.office_peers.read()
+            && let Some(entry) = guard.get(peer_id_hex)
+        {
+            return entry.tx.send(json).is_ok();
+        }
         false
+    }
+
+    fn has_office_channel(&self, peer_id_hex: &str) -> bool {
+        self.office_peers
+            .read()
+            .is_ok_and(|guard| guard.contains_key(peer_id_hex))
+            || self.connected_peer_ids().iter().any(|id| id == peer_id_hex)
+    }
+
+    /// Runs one Work Desk channel (dialled or accepted) until it
+    /// closes. Only office events and battery/volume status are
+    /// honoured; clipboard/file/preview streams on this link are
+    /// dropped, and input is never read or injected here.
+    pub(crate) async fn run_office_connection(&self, conn: PeerConnection, display_name: String) {
+        let peer_id_hex = conn.peer_fingerprint().to_hex()[..32].to_owned();
+        let dc = conn.data_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let generation = self.office_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut guard) = self.office_peers.write() {
+            // One channel per peer: a fresh link supersedes a stale
+            // one (both sides dialling, reconnect race).
+            guard.insert(
+                peer_id_hex.clone(),
+                OfficePeerEntry {
+                    display_name,
+                    tx,
+                    generation,
+                },
+            );
+        }
+        log_line(
+            LogLevel::Info,
+            "workdesk",
+            &format!("work desk channel connected: {peer_id_hex}"),
+        );
+        let hub = self.clone();
+        let pid = peer_id_hex.clone();
+        let dc_in = dc.clone();
+        let inbound = tauri::async_runtime::spawn(async move {
+            while let Ok(ev) = dc_in.accept_next_data().await {
+                match ev {
+                    PeerDataEvent::Office(json) => hub.record_office(&pid, json),
+                    PeerDataEvent::SystemStatus(status) => {
+                        hub.record_system_status(&pid, status);
+                    }
+                    // Clipboard/files/preview belong to control
+                    // sessions only; drop them on this channel.
+                    _ => {}
+                }
+            }
+        });
+        while let Some(json) = rx.recv().await {
+            if dc.send_office(&json).await.is_err() {
+                break;
+            }
+        }
+        inbound.abort();
+        conn.close();
+        if let Ok(mut guard) = self.office_peers.write()
+            && guard
+                .get(&peer_id_hex)
+                .is_some_and(|entry| entry.generation == generation)
+        {
+            guard.remove(&peer_id_hex);
+        }
+        log_line(
+            LogLevel::Info,
+            "workdesk",
+            &format!("work desk channel closed: {peer_id_hex}"),
+        );
+    }
+
+    /// Auto-connects the Work Desk channel to paired friendly
+    /// systems seen on the LAN (or at their last known address), so
+    /// chat/presence work without connecting for mouse/keyboard
+    /// control. Deterministic dialler (lower peer id) avoids both
+    /// sides dialling; the other side accepts. Control sessions,
+    /// approval prompts and file sharing are untouched.
+    pub(crate) fn ensure_office_supervisor(
+        &self,
+        endpoint: QuicEndpoint,
+        trust: TrustStore,
+        discovered: Arc<RwLock<BTreeMap<String, DiscoveredLanPeer>>>,
+        local_peer_id_hex: String,
+    ) {
+        if let Ok(mut guard) = self.office_dial.write() {
+            *guard = Some((endpoint.clone(), trust.clone(), Arc::clone(&discovered)));
+        }
+        if self.office_supervisor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                for peer in trust.list_peers() {
+                    if peer.revoked || peer.peer_id_hex == local_peer_id_hex {
+                        continue;
+                    }
+                    if hub.has_office_channel(&peer.peer_id_hex) {
+                        continue;
+                    }
+                    // Only the lower peer id dials; the higher side
+                    // accepts the inbound W1 channel.
+                    if local_peer_id_hex.as_str() > peer.peer_id_hex.as_str() {
+                        continue;
+                    }
+                    let digits: String = peer
+                        .fingerprint
+                        .connection_number()
+                        .chars()
+                        .filter(char::is_ascii_digit)
+                        .collect();
+                    let addr = discovered
+                        .read()
+                        .ok()
+                        .and_then(|guard| {
+                            guard
+                                .values()
+                                .find(|d| d.connection_digits == digits)
+                                .map(|d| d.lan_address.clone())
+                        })
+                        .or_else(|| peer.last_lan_address.clone());
+                    let Some(addr) = addr.and_then(|a| a.parse::<SocketAddr>().ok()) else {
+                        continue;
+                    };
+                    let ep = endpoint.clone();
+                    let hub2 = hub.clone();
+                    let peer_id = peer.peer_id_hex.clone();
+                    let name = peer.display_name.clone();
+                    tauri::async_runtime::spawn(async move {
+                        match ep.connect_office(addr, Some(&peer_id)).await {
+                            Ok(conn) => hub2.run_office_connection(conn, name).await,
+                            Err(err) => log_line(
+                                LogLevel::Info,
+                                "workdesk",
+                                &format!("work desk dial {peer_id} at {addr} failed: {err}"),
+                            ),
+                        }
+                    });
+                }
+            }
+        });
     }
 
     pub(crate) fn broadcast_office(&self, json: &str) -> usize {
@@ -2139,14 +2366,81 @@ impl ServerHub {
                 }
             }
         }
+        let mut reached: Vec<String> = Vec::new();
+        if let Ok(guard) = self.peers.read() {
+            for (id, peer) in guard.iter() {
+                if peer.connected.load(Ordering::Acquire) {
+                    reached.push(id.clone());
+                }
+            }
+        }
         if let Ok(guard) = self.inbound_clients.read() {
-            for entry in guard.values() {
+            for (id, entry) in guard.iter() {
                 if entry.office_tx.send(json.to_owned()).is_ok() {
+                    sent += 1;
+                    reached.push(id.clone());
+                }
+            }
+        }
+        if let Ok(guard) = self.office_peers.read() {
+            for (id, entry) in guard.iter() {
+                if reached.contains(id) {
+                    continue; // already sent via its control session
+                }
+                if entry.tx.send(json.to_owned()).is_ok() {
                     sent += 1;
                 }
             }
         }
         sent
+    }
+
+    /// Manual Work Desk connect (People page): dials the chat
+    /// channel to a paired friendly system right now, either side.
+    /// No control approval is requested or granted.
+    pub(crate) async fn dial_office(&self, peer_id_hex: &str) -> Result<String, String> {
+        if self.has_office_channel(peer_id_hex) {
+            return Ok("Already connected for chat".to_owned());
+        }
+        let (endpoint, trust, discovered) = self
+            .office_dial
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or("Work Desk channel is not ready yet")?;
+        let peer = trust
+            .list_peers()
+            .into_iter()
+            .find(|peer| peer.peer_id_hex == peer_id_hex && !peer.revoked)
+            .ok_or("That system is not a paired friendly system yet")?;
+        let digits: String = peer
+            .fingerprint
+            .connection_number()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        let addr = discovered
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .values()
+                    .find(|d| d.connection_digits == digits)
+                    .map(|d| d.lan_address.clone())
+            })
+            .or_else(|| peer.last_lan_address.clone())
+            .and_then(|a| a.parse::<SocketAddr>().ok())
+            .ok_or("That system is not seen on this network right now")?;
+        let conn = endpoint
+            .connect_office(addr, Some(peer_id_hex))
+            .await
+            .map_err(|err| format!("Could not connect for chat: {err}"))?;
+        let hub = self.clone();
+        let name = peer.display_name.clone();
+        tauri::async_runtime::spawn(async move {
+            hub.run_office_connection(conn, name).await;
+        });
+        Ok(format!("Connected to {} for chat", peer.display_name))
     }
 
     pub(crate) fn record_office(&self, peer_id_hex: &str, json: String) {

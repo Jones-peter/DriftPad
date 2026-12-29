@@ -19,8 +19,8 @@ const ReminderIcon = ({ kind, size = 16 }: { kind?: ReminderKind; size?: number 
   }
 };
 import {
-  identityFor, sendOffice, snoozeReminderAt, uid, updateOffice, useOfficeState,
-  REMINDER_PRESETS, type Reminder, type ReminderKind, type ReminderRepeat, type Task,
+  buildUpcoming, identityFor, sendOffice, snoozeReminderAt, uid, updateOffice, useOfficeState,
+  REMINDER_PRESETS, type Meeting, type Reminder, type ReminderKind, type ReminderRepeat, type Task,
 } from "./officeStore";
 
 
@@ -59,6 +59,16 @@ export function WorkDeskPage(props: {
   const [reminderEvery, setReminderEvery] = useState(60);
   const [eventText, setEventText] = useState("");
   const [eventDate, setEventDate] = useState("");
+  const [reminderDesc, setReminderDesc] = useState("");
+  const [reminderLink, setReminderLink] = useState("");
+  const [meetingTitle, setMeetingTitle] = useState("");
+  const [meetingAt, setMeetingAt] = useState("");
+  const [meetingDuration, setMeetingDuration] = useState(30);
+  const [meetingLink, setMeetingLink] = useState("");
+  const [meetingDesc, setMeetingDesc] = useState("");
+  const [meetingInvitees, setMeetingInvitees] = useState<string[]>([]);
+  const [meetingFilter, setMeetingFilter] = useState<"upcoming" | "history">("upcoming");
+  const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
   const [pollQ, setPollQ] = useState("");
   const [pollOptions, setPollOptions] = useState("Yes, No");
   const [taskAssignee, setTaskAssignee] = useState("");
@@ -72,9 +82,9 @@ export function WorkDeskPage(props: {
   const focusLeft = state.focusEndsAt ? Math.max(0, Math.round((state.focusEndsAt - Date.now()) / 1000)) : null;
   const setFocusLeft = (secs: number | null) =>
     updateOffice((st) => ({ ...st, focusEndsAt: secs === null ? null : Date.now() + secs * 1000 }));
-  const [tab, setTab] = useState<"tasks"|"reminders"|"notes"|"desk">(() => {
+  const [tab, setTab] = useState<"upcoming"|"tasks"|"reminders"|"calendar"|"notes"|"desk">(() => {
     const t = new URLSearchParams(window.location.search).get("officeTab");
-    return t === "reminders" || t === "notes" || t === "desk" ? t : "tasks";
+    return t === "tasks" || t === "reminders" || t === "calendar" || t === "notes" || t === "desk" ? t : "upcoming";
   });
   const [noteSearch, setNoteSearch] = useState("");
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
@@ -112,9 +122,11 @@ export function WorkDeskPage(props: {
       at: new Date(reminderAt).toISOString(), repeat: reminderRepeat,
       everyMinutes: reminderRepeat === "interval" ? Math.max(1, reminderEvery) : undefined,
       enabled: true,
+      description: reminderDesc.trim() || undefined,
+      link: /^https?:\/\//.test(reminderLink.trim()) ? reminderLink.trim() : undefined,
     };
     setState((st) => ({ ...st, reminders: [...st.reminders, reminder] }));
-    setReminderText("");
+    setReminderText(""); setReminderDesc(""); setReminderLink("");
   };
 
   const repeatLabel = (r: Reminder) => {
@@ -126,8 +138,6 @@ export function WorkDeskPage(props: {
     return base + rep;
   };
 
-  const setStatus = (status: "online" | "away" | "busy") =>
-    onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, presence_status: status } }));
 
 
   const addTask = () => {
@@ -143,6 +153,88 @@ export function WorkDeskPage(props: {
     };
     setState((s) => ({ ...s, tasks: [...s.tasks, task] }));
     if (taskShared) send({ type: "shared-task", task });
+  };
+
+  const peerName = (peerId: string) =>
+    state.presence[peerId]?.name
+    || connectedPeers.find((m) => m.peer_id_hex === peerId)?.display_name
+    || snapshot.peers.find((x) => x.peer_id_hex === peerId)?.display_name
+    || "System";
+  const friendlyPeers = snapshot.peers.filter((x) => !x.revoked);
+
+  const createMeeting = () => {
+    const title = meetingTitle.trim();
+    if (!title || !meetingAt) { onToast("warn", "Meeting", "Title and start time both needed."); return; }
+    const meeting: Meeting = {
+      id: uid(), title, startAt: new Date(meetingAt).toISOString(),
+      durationMin: meetingDuration,
+      description: meetingDesc.trim() || undefined,
+      link: /^https?:\/\//.test(meetingLink.trim()) ? meetingLink.trim() : undefined,
+      organizer: myName, organizerId: myId,
+      inviteeIds: meetingInvitees,
+      inviteeNames: meetingInvitees.map(peerName),
+      status: "accepted", responses: {},
+      history: [{ at: Date.now(), text: meetingInvitees.length
+        ? `You invited ${meetingInvitees.map(peerName).join(", ")}` : "You created the meeting" }],
+    };
+    setState((st) => ({ ...st, meetings: [...(st.meetings ?? []), meeting] }));
+    if (meetingInvitees.length) {
+      void sendOffice(identity, { type: "meeting-invite", meeting }, meetingInvitees);
+      // Also drop a heads-up in each invitee's private chat.
+      for (const peerId of meetingInvitees) {
+        void sendOffice(identity, {
+          type: "chat", channel: `private:${peerId}`, msgId: uid(),
+          text: `Meeting invite: ${title} — ${new Date(meeting.startAt).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} (${meetingDuration} min)${meeting.link ? ` ${meeting.link}` : ""}`,
+        }, [peerId]);
+      }
+    }
+    // A reminder 10 min before, with the join link, so the island
+    // and mascot card can launch it in one tap.
+    const remindAt = new Date(new Date(meeting.startAt).getTime() - 10 * 60000);
+    if (remindAt.getTime() > Date.now()) {
+      setState((st) => ({ ...st, reminders: [...st.reminders, {
+        id: uid(), kind: "meeting" as ReminderKind, title: `${title} in 10 min`,
+        at: remindAt.toISOString(), repeat: "none" as ReminderRepeat, enabled: true,
+        description: meeting.description, link: meeting.link,
+      }] }));
+    }
+    setMeetingTitle(""); setMeetingLink(""); setMeetingDesc(""); setMeetingInvitees([]);
+    onToast("info", "Meeting scheduled", meetingInvitees.length ? "Invite sent to friendly systems." : "Saved to your calendar.");
+  };
+
+  const respondMeeting = (m: Meeting, response: "accepted" | "declined") => {
+    setState((st) => ({ ...st, meetings: (st.meetings ?? []).map((x) => x.id === m.id
+      ? { ...x, status: response, history: [...x.history, { at: Date.now(), text: `You ${response}` }] } : x) }));
+    void sendOffice(identity, { type: "meeting-response", meetingId: m.id, response }, [m.organizerId]);
+  };
+
+  const cancelMeeting = (m: Meeting) => {
+    setState((st) => ({ ...st, meetings: (st.meetings ?? []).map((x) => x.id === m.id
+      ? { ...x, status: "cancelled" as const, history: [...x.history, { at: Date.now(), text: "You cancelled the meeting" }] } : x) }));
+    if (m.inviteeIds.length) void sendOffice(identity, { type: "meeting-cancel", meetingId: m.id }, m.inviteeIds);
+  };
+
+  const saveMeetingNotes = (m: Meeting) => {
+    const notes = notesDraft[m.id] ?? m.notes ?? "";
+    setState((st) => ({ ...st, meetings: (st.meetings ?? []).map((x) => x.id === m.id ? { ...x, notes } : x) }));
+    onToast("info", "Meeting notes saved", m.title);
+  };
+
+  const actionsToTasks = (m: Meeting) => {
+    const lines = (notesDraft[m.id] ?? m.notes ?? "").split("\n")
+      .map((l) => l.replace(/^\s*(action:|[-*•])\s*/i, "").trim())
+      .filter((l) => /^(action:)/i.test(l) || l.length > 0);
+    const actionLines = (notesDraft[m.id] ?? m.notes ?? "").split("\n")
+      .filter((l) => /^\s*action:/i.test(l))
+      .map((l) => l.replace(/^\s*action:\s*/i, "").trim()).filter(Boolean);
+    const use = actionLines.length ? actionLines : lines.slice(0, 0);
+    if (!use.length) { onToast("warn", "Meeting notes", "Add lines starting with Action: to turn them into tasks."); return; }
+    setState((st) => ({ ...st, tasks: [...st.tasks, ...use.map((title) => ({
+      id: uid(), title, done: false, shared: true, owner: myName, ownerId: myId,
+      priority: "medium" as const, assignee: myName, assigneeId: myId,
+    }))] }));
+    for (const title of use) send({ type: "shared-task", task: { id: uid(), title, done: false, shared: true, owner: myName, ownerId: myId, priority: "medium" } });
+    onToast("info", "Tasks created", `${use.length} action item${use.length === 1 ? "" : "s"} from ${m.title}.`);
   };
 
   const toggleTask = (task: Task) => {
@@ -203,19 +295,6 @@ export function WorkDeskPage(props: {
           <p>{today.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })} · tasks, reminders, notes &amp; wellbeing for your desk</p>
         </div>
         <div className="dp-ofc-head-actions">
-          <div className="dp-ofc-presence">
-            {settings.profile_picture
-              ? <img className="dp-ofc-avatar dp-ofc-avatar--sm" src={settings.profile_picture} alt="" />
-              : <span className={`dp-ofc-avatar dp-ofc-avatar--sm dp-ofc-avatar--${myName.length % 4}`}>{myName.slice(0, 1).toUpperCase()}</span>}
-            <strong>{myName}</strong>
-            {(["online", "away", "busy"] as const).map((st) => (
-              <button key={st} type="button" className={settings.presence_status === st ? "on" : ""} onClick={() => setStatus(st)}>
-                <i className={`dp-presence-dot dp-presence-dot--${st}`} />{st}
-              </button>
-            ))}
-            <label className="dp-ofc-dnd"><input type="checkbox" checked={settings.dnd_enabled ?? false}
-              onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, dnd_enabled: e.target.checked } }))} /> DND</label>
-          </div>
           <button type="button" className="dp-ofc-primary" onClick={() => { setTab("tasks"); window.setTimeout(() => taskInputRef.current?.focus(), 50); }}><PlusIcon /> New Task</button>
         </div>
       </header>
@@ -232,8 +311,10 @@ export function WorkDeskPage(props: {
 
       <nav className="dp-ofc-tabs" role="tablist" aria-label="Work Desk sections">
         {([
+          { id: "upcoming", label: "Upcoming", icon: <ClockIcon size={16} /> },
           { id: "tasks", label: "Tasks", icon: <CheckSquareIcon size={16} /> },
           { id: "reminders", label: "Reminders", icon: <BellIcon size={16} /> },
+          { id: "calendar", label: "Calendar", icon: <CalendarIcon size={16} /> },
           { id: "notes", label: "Notes", icon: <NoteIcon size={16} /> },
           { id: "desk", label: "More", icon: <BoardIcon size={16} /> },
         ] as const).map((t) => (
@@ -246,6 +327,175 @@ export function WorkDeskPage(props: {
           </button>
         ))}
       </nav>
+
+      {tab === "upcoming" && (
+      <section className="dp-ofc-upcoming">
+        <div className="dp-ofc-reminders-head">
+          <h3 className="dp-ofc-inline-icon"><ClockIcon size={17} /> Upcoming</h3>
+          <small>meetings, reminders, due tasks &amp; pinned notes — one place, time order</small>
+        </div>
+        {buildUpcoming(state, Date.now()).length === 0 && (
+          <div className="dp-ofc-notes-empty"><Mascot pose="connected" size={64} />
+            <strong>All clear</strong><span>Schedule a meeting in Calendar, or add a task or reminder.</span></div>
+        )}
+        {buildUpcoming(state, Date.now()).map((u) => (
+          <div key={u.id} className={`dp-ofc-upcoming-row${u.overdue ? " overdue" : ""}`}>
+            <span className={`dp-ofc-rem-icon dp-ofc-rem-icon--${u.kind === "meeting" ? "meeting" : u.kind === "task" ? "task" : "custom"}`}>
+              {u.kind === "meeting" ? <CalendarIcon size={16} /> : u.kind === "task" ? <CheckSquareIcon size={16} />
+                : u.kind === "note" ? <NoteIcon size={16} /> : <BellIcon size={16} />}
+            </span>
+            <span className="dp-ofc-rem-text"><strong>{u.title}</strong>
+              <small>{u.at === Number.MAX_SAFE_INTEGER ? u.detail
+                : `${new Date(u.at).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}${u.detail ? ` · ${u.detail}` : ""}${u.overdue ? " · overdue" : ""}`}</small></span>
+            {u.link && <a className="dp-ofc-primary dp-ofc-join" href={u.link} target="_blank" rel="noreferrer">Join</a>}
+            <button type="button" className="dp-ofc-ghost"
+              onClick={() => setTab(u.kind === "meeting" ? "calendar" : u.kind === "task" ? "tasks" : u.kind === "note" ? "notes" : "reminders")}>Open</button>
+          </div>
+        ))}
+      </section>
+      )}
+
+      {tab === "calendar" && (
+      <section className="dp-ofc-calendar-page">
+        <div className="dp-ofc-reminders-head">
+          <h3 className="dp-ofc-inline-icon"><CalendarIcon size={17} /> Calendar &amp; meetings</h3>
+          <span className="dp-ofc-chips">
+            <button type="button" className={meetingFilter === "upcoming" ? "on" : ""} onClick={() => setMeetingFilter("upcoming")}>Upcoming</button>
+            <button type="button" className={meetingFilter === "history" ? "on" : ""} onClick={() => setMeetingFilter("history")}>History</button>
+          </span>
+        </div>
+
+        <div className="dp-ofc-cal-layout">
+          <form className="dp-ofc-meeting-form" onSubmit={(e) => { e.preventDefault(); createMeeting(); }}>
+            <h4>Schedule a meeting</h4>
+            <label>Title
+              <input value={meetingTitle} onChange={(e) => setMeetingTitle(e.target.value)} placeholder="e.g. Q2 roadmap review" />
+            </label>
+            <div className="dp-ofc-form-row">
+              <label>Starts
+                <input type="datetime-local" value={meetingAt} onChange={(e) => setMeetingAt(e.target.value)} />
+              </label>
+              <label>Duration
+                <select value={meetingDuration} onChange={(e) => setMeetingDuration(Number(e.target.value))}>
+                  {[15, 30, 45, 60, 90].map((m) => <option key={m} value={m}>{m} min</option>)}
+                </select>
+              </label>
+            </div>
+            <label>Meeting link <small>Meet / Teams / Zoom — becomes the Join button</small>
+              <input value={meetingLink} onChange={(e) => setMeetingLink(e.target.value)} placeholder="https://…" />
+            </label>
+            <label>Description <small>agenda, optional</small>
+              <textarea rows={2} value={meetingDesc} onChange={(e) => setMeetingDesc(e.target.value)} placeholder="What is this meeting about?" />
+            </label>
+            <div className="dp-ofc-invitees" role="group" aria-label="Invite friendly systems">
+              <small>Invite friendly systems</small>
+              <span className="dp-ofc-invitee-chips">
+                {friendlyPeers.length === 0 && <small>No friendly systems yet — pair once from Discover.</small>}
+                {friendlyPeers.map((x) => {
+                  const on = meetingInvitees.includes(x.peer_id_hex);
+                  return (
+                    <button key={x.peer_id_hex} type="button" className={`dp-ofc-chipbtn${on ? " on" : ""}`}
+                      aria-pressed={on}
+                      onClick={() => setMeetingInvitees((ids) => on ? ids.filter((i) => i !== x.peer_id_hex) : [...ids, x.peer_id_hex])}>
+                      <i className={`dp-presence-dot dp-presence-dot--${connectedPeers.some((m) => m.peer_id_hex === x.peer_id_hex) ? (state.presence[x.peer_id_hex]?.status ?? "online") : "offline"}`} />
+                      {peerName(x.peer_id_hex)}
+                    </button>
+                  );
+                })}
+              </span>
+            </div>
+            <button type="submit" className="dp-ofc-primary dp-ofc-schedule-btn">
+              <CalendarIcon size={15} /> Schedule &amp; invite
+            </button>
+            <small className="dp-ofc-form-note">Invite goes over the Work Desk channel (queued if offline), a heads-up lands in their chat, and a Join reminder fires 10 min before.</small>
+          </form>
+
+          <div className="dp-ofc-cal-side">
+            <section className="dp-ofc-calendar dp-ofc-calendar--mini">
+              <div className="dp-ofc-cal-head">
+                <button type="button" aria-label="Previous month" onClick={() => setCalOffset((o) => o - 1)}>‹</button>
+                <strong>{calDate.toLocaleDateString([], { month: "long", year: "numeric" })}</strong>
+                <button type="button" aria-label="Next month" onClick={() => setCalOffset((o) => o + 1)}>›</button>
+                {calOffset !== 0 && <button type="button" onClick={() => setCalOffset(0)}>Today</button>}
+              </div>
+              <div className="dp-ofc-cal-grid dp-ofc-cal-dow">{["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <span key={i}>{d}</span>)}</div>
+              <div className="dp-ofc-cal-grid">
+                {calCells.map((d, i) => d === null ? <span key={i} /> : (
+                  <span key={i} className={`dp-ofc-cal-day${calOffset === 0 && d === today.getDate() ? " today" : ""}`}>{d}
+                    {(eventDays.has(d) || (state.meetings ?? []).some((m) => {
+                      const dt = new Date(m.startAt);
+                      return m.status !== "cancelled" && dt.getFullYear() === calYear && dt.getMonth() === calMonth && dt.getDate() === d;
+                    })) && <i />}</span>
+                ))}
+              </div>
+            </section>
+
+            <div className="dp-ofc-meeting-list">
+              {[...(state.meetings ?? [])]
+                .filter((m) => {
+                  const end = new Date(m.startAt).getTime() + m.durationMin * 60000;
+                  return meetingFilter === "upcoming"
+                    ? end >= Date.now() && m.status !== "cancelled"
+                    : end < Date.now() || m.status === "cancelled" || m.status === "declined";
+                })
+                .sort((a, b) => meetingFilter === "upcoming"
+                  ? a.startAt.localeCompare(b.startAt) : b.startAt.localeCompare(a.startAt))
+                .map((m) => (
+                <article key={m.id} className={`dp-ofc-meeting${m.status === "cancelled" ? " cancelled" : ""}`}>
+                  <div className="dp-ofc-meeting-head">
+                    <span className="dp-ofc-meeting-date">
+                      <strong>{new Date(m.startAt).getDate()}</strong>
+                      <small>{new Date(m.startAt).toLocaleDateString([], { month: "short" })}</small>
+                    </span>
+                    <span className="dp-ofc-rem-text"><strong>{m.title}</strong>
+                      <small>{new Date(m.startAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}
+                        {" · "}{m.durationMin} min · {m.organizerId === myId ? "organized by you" : `by ${m.organizer}`}
+                        {m.inviteeNames.length ? ` · with ${m.inviteeNames.join(", ")}` : ""}
+                        {" · "}{m.status}</small>
+                      {m.description && <small>{m.description}</small>}
+                      {m.organizerId === myId && m.inviteeIds.length > 0 && (
+                        <small>{m.inviteeIds.map((id) => `${peerName(id)}: ${m.responses?.[id] ?? "waiting"}`).join(" · ")}</small>
+                      )}
+                    </span>
+                    <span className="dp-ofc-meeting-actions">
+                      {m.link && m.status !== "cancelled" && (
+                        <a className="dp-ofc-primary dp-ofc-join" href={m.link} target="_blank" rel="noreferrer">Join</a>
+                      )}
+                      {m.status === "invited" && (<>
+                        <button type="button" className="dp-ofc-primary" onClick={() => respondMeeting(m, "accepted")}>Accept</button>
+                        <button type="button" className="dp-ofc-ghost" onClick={() => respondMeeting(m, "declined")}>Decline</button>
+                      </>)}
+                      {m.organizerId === myId && m.status !== "cancelled" && (
+                        <button type="button" className="dp-ofc-ghost" onClick={() => cancelMeeting(m)}>Cancel</button>
+                      )}
+                    </span>
+                  </div>
+                  <details className="dp-ofc-meeting-notes">
+                    <summary>Meeting notes{m.notes ? " · saved" : ""}</summary>
+                    <textarea rows={3} value={notesDraft[m.id] ?? m.notes ?? ""}
+                      placeholder={"Notes from the meeting…\nAction: follow-up task"}
+                      onChange={(e) => setNotesDraft((d) => ({ ...d, [m.id]: e.target.value }))} />
+                    <span className="dp-ofc-meeting-note-actions">
+                      <button type="button" className="dp-ofc-ghost" onClick={() => saveMeetingNotes(m)}>Save notes</button>
+                      <button type="button" className="dp-ofc-ghost" onClick={() => actionsToTasks(m)}>Action lines to tasks</button>
+                    </span>
+                    <ul className="dp-ofc-meeting-history">
+                      {m.history.map((h, i) => (
+                        <li key={i}>{new Date(h.at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} — {h.text}</li>
+                      ))}
+                    </ul>
+                  </details>
+                </article>
+              ))}
+              {(state.meetings ?? []).length === 0 && (
+                <div className="dp-ofc-notes-empty"><Mascot pose="searching" size={56} />
+                  <strong>No meetings yet</strong><span>Schedule one on the left and invite friendly systems.</span></div>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+      )}
 
       {tab === "tasks" && (
       <div className="dp-ofc-tasks-top">
@@ -287,9 +537,9 @@ export function WorkDeskPage(props: {
         <section className="dp-ofc-wellbeing">
           <h3>Wellbeing</h3>
           {([
-            { key: "health_water_minutes" as const, label: "Drink water", pose: "idle" as const, fallback: 60 },
-            { key: "health_stand_minutes" as const, label: "Stand & walk", pose: "connected" as const, fallback: 45 },
-            { key: "health_stretch_minutes" as const, label: "Stretch", pose: "success" as const, fallback: 90 },
+            { key: "health_water_minutes" as const, label: "Drink water", pose: "water" as const, fallback: 60 },
+            { key: "health_stand_minutes" as const, label: "Stand & walk", pose: "stand" as const, fallback: 45 },
+            { key: "health_stretch_minutes" as const, label: "Stretch", pose: "stretch" as const, fallback: 90 },
           ]).map((h) => {
             const mins = settings[h.key] ?? h.fallback;
             return (
@@ -372,7 +622,8 @@ export function WorkDeskPage(props: {
           return (
             <div key={r.id} className={`dp-ofc-reminder-row${off ? " is-off" : ""}`}>
               <span className={`dp-ofc-rem-icon dp-ofc-rem-icon--${r.kind ?? "custom"}`}><ReminderIcon kind={r.kind ?? "custom"} /></span>
-              <span className="dp-ofc-rem-text"><strong>{r.title}</strong><small>{repeatLabel(r)}{off ? " · done/off" : ""}</small></span>
+              <span className="dp-ofc-rem-text"><strong>{r.title}</strong><small>{repeatLabel(r)}{off ? " · done/off" : ""}{r.description ? ` · ${r.description}` : ""}</small></span>
+              {r.link && !off && <a className="dp-ofc-primary dp-ofc-join" href={r.link} target="_blank" rel="noreferrer">Join</a>}
               {!off && new Date(r.snoozeUntil ?? r.at).getTime() <= Date.now() + 60_000 &&
                 <button type="button" className="dp-ofc-snooze" onClick={() => snoozeReminder(r.id, 10)}>Snooze 10m</button>}
               <button type="button" role="switch" aria-checked={!off} aria-label={`${r.title} on/off`}
@@ -408,6 +659,10 @@ export function WorkDeskPage(props: {
               )}
             </span>
           )}
+          <input value={reminderDesc} onChange={(e) => setReminderDesc(e.target.value)}
+            placeholder="Description (optional)…" aria-label="Reminder description" />
+          <input value={reminderLink} onChange={(e) => setReminderLink(e.target.value)}
+            placeholder="Link — Join button (optional)…" aria-label="Reminder link" />
           <button type="button" className="dp-ofc-primary" onClick={addReminder}>Add reminder</button>
         </div>
         <div className="dp-ofc-addtask">

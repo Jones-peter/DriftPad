@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  advanceReminder, applyOfficeEvent, channelTargets, emptyOffice, getOffice,
+  advanceReminder, buildUpcoming, applyOfficeEvent, channelTargets, emptyOffice, getOffice,
   snoozeReminderAt, updateOffice, type Reminder,
 } from "./officeStore";
 
@@ -77,5 +77,36 @@ describe("reminders", () => {
     const future = { ...base, at: new Date(10_000_000).toISOString() };
     expect(new Date(snoozeReminderAt(future, 10, 2_000_000)).getTime())
       .toBe(10_000_000 + 10 * 60000);
+  });
+});
+
+describe("meetings + upcoming", () => {
+  it("meeting invite only from organizer to invitees; upcoming combines", () => {
+    updateOffice(() => ({ ...emptyOffice }));
+    const meeting = {
+      id: "mt1", title: "Review", startAt: new Date(Date.now() + 3600000).toISOString(),
+      durationMin: 30, link: "https://meet.example.com/x", organizer: "A", organizerId: "peer-a",
+      inviteeIds: ["peer-me"], inviteeNames: ["Me"], status: "invited", history: [],
+    };
+    // Spoofed organizer (sender is not the organizer) is dropped.
+    applyOfficeEvent("peer-b", { type: "meeting-invite", meeting }, me);
+    expect(getOffice().meetings).toHaveLength(0);
+    applyOfficeEvent("peer-a", { type: "meeting-invite", meeting }, me);
+    expect(getOffice().meetings).toHaveLength(1);
+    expect(getOffice().meetings[0]?.status).toBe("invited");
+    updateOffice((st) => ({ ...st,
+      reminders: [{ id: "r9", title: "Water", at: new Date(Date.now() + 600000).toISOString(), enabled: true }],
+      tasks: [{ id: "t9", title: "Due task", done: false, due: new Date().toISOString().slice(0, 10) }],
+      noteItems: [{ id: "n9", title: "Pinned", body: "", pinned: true, updatedAt: Date.now() }],
+    }));
+    const up = buildUpcoming(getOffice(), Date.now());
+    expect(up.map((u) => u.kind)).toContain("meeting");
+    expect(up.map((u) => u.kind)).toContain("reminder");
+    expect(up[up.length - 1]?.kind).toBe("note");
+    // Cancel only by organizer.
+    applyOfficeEvent("peer-b", { type: "meeting-cancel", meetingId: "mt1" }, me);
+    expect(getOffice().meetings[0]?.status).toBe("invited");
+    applyOfficeEvent("peer-a", { type: "meeting-cancel", meetingId: "mt1" }, me);
+    expect(getOffice().meetings[0]?.status).toBe("cancelled");
   });
 });

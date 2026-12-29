@@ -85,6 +85,11 @@ export interface AppSettings {
   remote_power_enabled?: boolean;
   profile_name?: string;
   profile_picture?: string;
+  profile_company?: string;
+  profile_employee_code?: string;
+  /** Date of birth, YYYY-MM-DD; empty when not set. */
+  profile_dob?: string;
+  profile_status_message?: string;
   presence_status?: "online" | "away" | "busy";
   dnd_enabled?: boolean;
   health_water_minutes?: number;
@@ -127,6 +132,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   remote_power_enabled: false,
   profile_name: "",
   profile_picture: "",
+  profile_company: "",
+  profile_employee_code: "",
+  profile_dob: "",
+  profile_status_message: "",
   presence_status: "online",
   dnd_enabled: false,
   health_water_minutes: 60,
@@ -146,6 +155,12 @@ export async function peekOfficeEvents(): Promise<Array<[string, string]>> {
   try {
     return await invoke<Array<[string, string]>>("peek_office_events");
   } catch { return []; }
+}
+/** Manual Work Desk (chat) connect to a paired friendly system.
+ * Independent of mouse/keyboard control approval. */
+export async function connectWorkdeskPeer(peerIdHex: string): Promise<string> {
+  if (!isTauriRuntime()) return "Preview mode: would connect for chat";
+  return await invoke<string>("connect_workdesk_peer", { peerIdHex });
 }
 export async function drainOfficeEvents(): Promise<Array<[string, string]>> {
   if (!isTauriRuntime()) return [];
@@ -456,6 +471,7 @@ export async function fetchUiSnapshot(): Promise<UiSnapshotData> {
       quic_error: reply.quic_error ?? null,
       health: reply.health ?? createFallbackSnapshot().health,
       discover_mode: reply.discover_mode,
+      local_peer_id_hex: reply.local_peer_id_hex,
     };
   }
   return createFallbackSnapshot();

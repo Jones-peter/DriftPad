@@ -14,7 +14,7 @@ import { Mascot, type MascotPose } from "./ui/Mascot";
 import {
   loadOffice, uid, updateOffice, useOfficeState, type OfficeState,
 } from "../pages/officeStore";
-import { BatteryIcon, BellIcon, BoltIcon, CalendarIcon, ChatIcon, ClipboardIcon, ClockIcon, ComputerIcon, MusicIcon, NextIcon, NoteIcon, PlayPauseIcon, SparklesIcon, TrashIcon, VolumeIcon } from "./ui/Icons";
+import { BatteryIcon, BellIcon, CheckIcon, BoltIcon, CalendarIcon, ChatIcon, ClipboardIcon, ComputerIcon, NextIcon, NoteIcon, PlayPauseIcon, SparklesIcon, TrashIcon } from "./ui/Icons";
 
 /**
  * Drift Island (`?island=1`): a compact mascot pill overlay at the
@@ -198,7 +198,7 @@ export function DriftIsland() {
     ] : []);
   const [localStatus, setLocalStatus] = useState<SystemStatus | null>(() =>
     devMockName() ? { battery_percent: 82, charging: true, volume_percent: 40, muted: false } : null);
-  const [tab, setTab] = useState<"devices" | "batteries" | "music" | "alerts" | "calendar" | "note" | "clipboard">(
+  const [tab, setTab] = useState<"devices" | "batteries" | "alerts" | "calendar" | "note" | "clipboard">(
     () => (devMockName() === "batteries" ? "batteries" : devMockName() === "today" ? "calendar" : devMockName() === "note" ? "note" : devMockName() === "clipboard" ? "clipboard" : "devices"));
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -377,16 +377,13 @@ export function DriftIsland() {
     return { day: d.getDate(), inMonth: d.getMonth() === calMonth, isToday: d.toDateString() === now.toDateString() };
   });
   const tabs = [
-    { id: "music", label: "Music", icon: <MusicIcon size={19} />, act: () => setTab("music") },
-    { id: "chat", label: "Chat", icon: <ChatIcon size={19} />, act: () => openMain("chat") },
-    { id: "clipboard", label: "Clipboard", icon: <ClipboardIcon size={19} />, act: () => setTab("clipboard") },
-    { id: "devices", label: "Devices", icon: <ComputerIcon size={19} />, act: () => setTab("devices") },
-    { id: "alerts", label: "Alerts", icon: <BellIcon size={19} />, act: () => setTab("alerts") },
-    { id: "calendar", label: "Today", icon: <CalendarIcon size={19} />, act: () => setTab("calendar") },
-    { id: "spark", label: "Work Desk", icon: <SparklesIcon size={19} />, act: () => openMain("workdesk") },
-    { id: "batteries", label: "Batteries", icon: <BatteryIcon size={19} />, act: () => setTab("batteries") },
-    { id: "note", label: "Note", icon: <NoteIcon size={19} />, act: () => setTab("note") },
-    { id: "timer", label: "Focus", icon: <ClockIcon size={19} />, act: () => openMain("workdesk") },
+    { id: "chat", label: "Chat", icon: <ChatIcon size={16} />, act: () => openMain("chat") },
+    { id: "clipboard", label: "Clipboard", icon: <ClipboardIcon size={16} />, act: () => setTab("clipboard") },
+    { id: "devices", label: "Devices", icon: <ComputerIcon size={16} />, act: () => setTab("devices") },
+    { id: "alerts", label: "Alerts", icon: <BellIcon size={16} />, act: () => setTab("alerts") },
+    { id: "calendar", label: "Today", icon: <CalendarIcon size={16} />, act: () => setTab("calendar") },
+    { id: "batteries", label: "Batteries", icon: <BatteryIcon size={16} />, act: () => setTab("batteries") },
+    { id: "note", label: "Note", icon: <NoteIcon size={16} />, act: () => setTab("note") },
   ] as const;
 
   if (!open) {
@@ -396,7 +393,7 @@ export function DriftIsland() {
           <button type="button" className="dp-island-main" aria-expanded={false}
             onClick={() => { setNotice(null); setExpanded(true); }}
             onMouseEnter={() => setExpanded(true)}>
-            <span className="dp-island-mascot"><Mascot pose={state.pose} size={30} /></span>
+            <span className="dp-island-mascot"><Mascot pose={state.pose} size={36} /></span>
             <span className="dp-island-text"><span className="dp-island-title">{state.title}</span></span>
             {state.progress !== undefined && <span className="dp-island-pct">{state.progress}%</span>}
             {state.kind === "connected" && <span className="dp-island-dot" aria-hidden="true" />}
@@ -509,17 +506,6 @@ export function DriftIsland() {
           </div>
         )}
 
-        {tab === "music" && (
-          <div className="dp-isl-rows">
-            <div className="dp-isl-row">
-              <span className="dp-isl-thumb blue"><MusicIcon size={22} /></span>
-              <span className="dp-isl-rowtext"><strong>This computer</strong><small>Media keys · play, pause, next, volume</small></span>
-              <button type="button" className="dp-isl-iconbtn" aria-label="Play or pause" onClick={() => media("play_pause")}><PlayPauseIcon size={20} /></button>
-              <button type="button" className="dp-isl-iconbtn" aria-label="Next track" onClick={() => media("next")}><NextIcon size={20} /></button>
-              <button type="button" className="dp-isl-iconbtn" aria-label="Volume up" onClick={() => media("volume_up")}><VolumeIcon size={20} /></button>
-            </div>
-          </div>
-        )}
 
         {tab === "alerts" && (
           <div className="dp-isl-rows">
@@ -556,7 +542,7 @@ export function DriftIsland() {
                   <button type="button" className={`dp-isl-check${t.done ? " done" : ""}`}
                     aria-label={t.done ? `Reopen ${t.title}` : `Complete ${t.title}`}
                     onClick={() => setOffice({ ...office, tasks: office.tasks.map((x) => x.id === t.id ? { ...x, done: !x.done } : x) })}>
-                    {t.done ? "✓" : ""}
+                    {t.done ? <CheckIcon size={12} /> : null}
                   </button>
                   <span className={`dp-isl-rowtext${t.done ? " struck" : ""}`}><strong>{t.title}</strong></span>
                 </div>

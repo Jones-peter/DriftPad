@@ -343,7 +343,10 @@ export function SettingsPage({
   const [profileName, setProfileName] = useState("");
   const [profilePicture, setProfilePicture] = useState("");
   const [profilePresence, setProfilePresence] = useState<"online" | "away" | "busy">("online");
-  const [profileHealth, setProfileHealth] = useState({ water: 60, stand: 45, stretch: 90 });
+  const [profileCompany, setProfileCompany] = useState("");
+  const [profileCode, setProfileCode] = useState("");
+  const [profileDob, setProfileDob] = useState("");
+  const [profileMessage, setProfileMessage] = useState("");
   const [resetDone, setResetDone] = useState(false);
 
   const resetToDefaults = () => {
@@ -1018,7 +1021,7 @@ export function SettingsPage({
             <GroupedRow
               icon={<GroupedIconBadge tone="teal"><ComputerIcon size={15} /></GroupedIconBadge>}
               title={snapshot.config.settings.profile_name?.trim() || snapshot.config.machine_name}
-              description={`Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""} · water ${snapshot.config.settings.health_water_minutes ?? 60}m · stand ${snapshot.config.settings.health_stand_minutes ?? 45}m · stretch ${snapshot.config.settings.health_stretch_minutes ?? 90}m`}
+              description={[snapshot.config.settings.profile_company, snapshot.config.settings.profile_employee_code, `Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""}`].filter(Boolean).join(" · ")}
               trailing={
                 <>
                   {snapshot.config.settings.profile_picture ? (
@@ -1028,11 +1031,10 @@ export function SettingsPage({
                     setProfileName(snapshot.config.settings.profile_name ?? "");
                     setProfilePicture(snapshot.config.settings.profile_picture ?? "");
                     setProfilePresence(snapshot.config.settings.presence_status ?? "online");
-                    setProfileHealth({
-                      water: snapshot.config.settings.health_water_minutes ?? 60,
-                      stand: snapshot.config.settings.health_stand_minutes ?? 45,
-                      stretch: snapshot.config.settings.health_stretch_minutes ?? 90,
-                    });
+                    setProfileCompany(snapshot.config.settings.profile_company ?? "");
+                    setProfileCode(snapshot.config.settings.profile_employee_code ?? "");
+                    setProfileDob(snapshot.config.settings.profile_dob ?? "");
+                    setProfileMessage(snapshot.config.settings.profile_status_message ?? "");
                     setProfileOpen(true);
                   }}>Edit profile</ActionButton>
                 </>
@@ -1048,7 +1050,7 @@ export function SettingsPage({
               {profilePicture
                 ? <img className="dp-avatar dp-avatar--large" src={profilePicture} alt="" />
                 : <Mascot pose="idle" size={64} />}
-              <label>Display name
+              <label>Name (optional)
                 <input value={profileName} maxLength={48} placeholder={snapshot.config.machine_name}
                   onChange={(e) => setProfileName(e.target.value)} />
               </label>
@@ -1078,16 +1080,23 @@ export function SettingsPage({
                   <option value="online">Online</option><option value="away">Away</option><option value="busy">Busy</option>
                 </select>
               </label>
-              <label>Water reminder (minutes, 0 off)
-                <input type="number" min={0} max={480} value={profileHealth.water}
-                  onChange={(e) => setProfileHealth((h) => ({ ...h, water: Math.max(0, Number(e.target.value) || 0) }))} />
+              <label>Company
+                <input value={profileCompany} maxLength={64} placeholder="Company name"
+                  onChange={(e) => setProfileCompany(e.target.value)} />
               </label>
-              <label>Stand reminder (minutes, 0 off)
-                <input type="number" min={0} max={480} value={profileHealth.stand}
-                  onChange={(e) => setProfileHealth((h) => ({ ...h, stand: Math.max(0, Number(e.target.value) || 0) }))} />
-              </label>
-                <label>Stretch reminder (minutes, 0 = off)<input type="number" min={0} max={480} value={profileHealth.stretch}
-                  onChange={(e) => setProfileHealth((h) => ({ ...h, stretch: Math.max(0, Number(e.target.value) || 0) }))} />
+              <div className="dp-profile-popup-grid">
+                <label>Employee code
+                  <input value={profileCode} maxLength={32} placeholder="EMP-0000"
+                    onChange={(e) => setProfileCode(e.target.value)} />
+                </label>
+                <label>Date of birth
+                  <input type="date" value={profileDob}
+                    onChange={(e) => setProfileDob(e.target.value)} />
+                </label>
+              </div>
+              <label>Status message
+                <input value={profileMessage} maxLength={80} placeholder="e.g. In a meeting until 4"
+                  onChange={(e) => setProfileMessage(e.target.value)} />
               </label>
               <div className="dp-office-row">
                 <button type="button" onClick={() => setProfileOpen(false)}>Cancel</button>
@@ -1097,9 +1106,10 @@ export function SettingsPage({
                     profile_name: profileName.trim(),
                     profile_picture: profilePicture,
                     presence_status: profilePresence,
-                    health_water_minutes: profileHealth.water,
-                    health_stand_minutes: profileHealth.stand,
-                    health_stretch_minutes: profileHealth.stretch,
+                    profile_company: profileCompany.trim(),
+                    profile_employee_code: profileCode.trim(),
+                    profile_dob: profileDob,
+                    profile_status_message: profileMessage.trim(),
                   } }));
                   setProfileOpen(false);
                 }}>Save profile</button>
