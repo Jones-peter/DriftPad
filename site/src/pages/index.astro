@@ -62,6 +62,53 @@ h2{font-size:clamp(1.8rem,2.4vw,2.4rem);line-height:1.1;letter-spacing:-.025em;f
 .how .side p{margin-top:1.1rem;color:#33363d;max-width:24rem}.textlink{display:inline-block;margin-top:1.1rem;color:var(--accent);font-weight:680}
 .rows{border:1px solid var(--line2);background:#fff;border-radius:6px}.row{display:grid;grid-template-columns:3rem 11.5rem 1fr;gap:1.2rem;align-items:center;padding:1.25rem 1.5rem}.row+.row{border-top:1px solid var(--line)}
 .row .num{color:var(--accent);font-family:"JetBrains Mono Variable",monospace;font-weight:750}.row h3{font-size:1.1rem}.row p{color:#33363d}
+
+.office{padding:2.6rem 0 0;border-bottom:1px solid var(--line)}
+.office .head{display:grid;grid-template-columns:1fr 1.2fr;gap:clamp(2rem,4vw,4.5rem);align-items:end;margin-bottom:1.8rem}
+.office .head p{color:#33363d;max-width:34rem}
+.explain{display:grid;grid-template-columns:1fr 1fr 1fr;border-top:1px solid var(--line)}
+.explain>div{padding:1.7rem 1.6rem 1.9rem 0;min-width:0}
+.explain>div+div{border-left:1px solid var(--line);padding-left:1.6rem}
+.explain h3{font-size:1.18rem;margin-bottom:.5rem}.explain h3 b{color:var(--accent);font-family:"JetBrains Mono Variable",monospace;font-size:.85rem;display:block;margin-bottom:.55rem}
+.explain p{color:#33363d}.explain .tags{margin-top:.8rem;color:var(--muted);font-size:.92rem}
+/* Drift Island scroll stage */
+.notchsec{height:260vh;position:relative}
+.notchsticky{position:sticky;top:66px;height:calc(100vh - 66px);min-height:560px;display:grid;grid-template-columns:.85fr 1.4fr;gap:clamp(2rem,4vw,4rem);align-items:center;padding:2rem 0}
+.notchcopy .step{opacity:.28;transition:opacity .35s ease;padding:.85rem 0;border-top:1px solid var(--line)}
+.notchcopy .step.on{opacity:1}
+.notchcopy .step h3{font-size:1.08rem}.notchcopy .step h3 b{color:var(--accent);font-family:"JetBrains Mono Variable",monospace;font-size:.82rem;margin-right:.6rem}
+.notchcopy .step p{color:#33363d;margin-top:.25rem;max-width:24rem}
+.notchcopy h2{margin:.7rem 0 1.2rem}
+.screen{background:linear-gradient(160deg,#e8edf5,#dfe7f2 55%,#eef1f6);border:1px solid var(--line2);border-radius:14px;height:min(560px,72vh);position:relative;overflow:hidden;box-shadow:0 24px 60px rgba(17,19,24,.12)}
+.screen .bar{height:38px;background:rgba(255,255,255,.75);border-bottom:1px solid rgba(17,19,24,.08);display:flex;align-items:center;gap:.55rem;padding:0 1rem}
+.screen .dot{width:11px;height:11px;border-radius:50%;background:#c9ced8}.screen .dot:first-child{background:#f0b4ac}.screen .dot:nth-child(2){background:#f4d9a0}.screen .dot:nth-child(3){background:#b5dcc4}
+.screen .tab{background:#fff;border:1px solid rgba(17,19,24,.08);border-bottom:0;border-radius:7px 7px 0 0;padding:.32rem 1rem;font-size:.82rem;color:#44474f;margin-left:.6rem}
+.screen .ghost{position:absolute;left:6%;right:6%;top:110px}
+.screen .ghost i{display:block;height:14px;border-radius:7px;background:rgba(17,19,24,.09);margin-bottom:18px}
+.screen .ghost i:nth-child(2){width:72%}.screen .ghost i:nth-child(3){width:86%}.screen .ghost i:nth-child(4){width:55%}
+.notch{position:absolute;top:0;left:50%;transform:translateX(-50%);background:linear-gradient(180deg,#17191f,#050608);color:#f5f6f8;border-radius:0 0 26px 26px;box-shadow:0 18px 44px rgba(5,6,8,.35);overflow:hidden;will-change:width,height}
+.notch .inner{position:absolute;inset:0;padding:1rem 1.2rem 1.1rem;display:flex;flex-direction:column}
+.notch .top{display:flex;align-items:center;gap:.55rem;font-size:.9rem;white-space:nowrap}
+.notch .bolt{width:20px;height:20px;border:2px solid #3ddc84;border-radius:50%;color:#3ddc84;display:grid;place-items:center;font-size:.68rem;font-weight:800;flex:none}
+.notch .top time{font-weight:750}.notch .top .masc{margin-left:auto;flex:none}
+.notch .pillrow{display:flex;align-items:center;gap:.6rem;justify-content:center;height:100%;font-weight:680;white-space:nowrap}
+.notch .greendot{width:9px;height:9px;border-radius:50%;background:#3ddc84;box-shadow:0 0 0 0 rgba(61,220,132,.5);animation:pulse 1.8s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(61,220,132,0)}100%{box-shadow:0 0 0 0 rgba(61,220,132,0)}}
+.notch .nrows{margin-top:.9rem;display:flex;flex-direction:column;gap:.55rem}
+.notch .drow{background:#1d1f26;border-radius:14px;padding:.75rem .95rem;display:flex;align-items:center;gap:.8rem;min-width:0}
+.notch .thumb{width:38px;height:38px;border-radius:10px;background:#2a2d36;display:grid;place-items:center;font-size:1rem;flex:none}
+.notch .drow b{font-size:.95rem;display:block;white-space:nowrap}.notch .drow small{color:#a7abb6;white-space:nowrap}
+.notch .batt{margin-left:auto;display:flex;align-items:center;gap:.5rem;flex:none}
+.notch .track{width:92px;height:14px;border-radius:8px;background:#33363f;overflow:hidden}.notch .fill{height:100%;border-radius:8px;background:linear-gradient(90deg,#0b63f6,#00a6ff)}
+.notch .accept{background:#0b63f6;color:#fff;border-radius:999px;padding:.45rem 1.1rem;font-weight:720;flex:none}
+.notch .reject{background:#2a2d36;color:#e8eaf0;border-radius:999px;padding:.45rem 1.1rem;font-weight:680;flex:none}
+.notch .tabs{margin-top:auto;display:flex;gap:.35rem;align-items:center;padding-top:.9rem;overflow:hidden}
+.notch .tabs span{padding:.42rem .42rem;border-radius:999px;color:#c8ccd6;font-size:.8rem;white-space:nowrap}
+.notch .tabs span.on{background:#23262f;color:#7db8ff;font-weight:720}
+.notch .stage{position:absolute;inset:0;opacity:0;pointer-events:none}
+@media(max-width:1100px){.office .head{grid-template-columns:1fr}.notchsticky{grid-template-columns:1fr;align-content:center;gap:1.2rem}.notchcopy .step p{display:none}.notchcopy h2{margin:.5rem 0 .6rem}.screen{height:min(480px,58vh)}}
+@media(max-width:640px){.explain{grid-template-columns:1fr}.explain>div+div{border-left:0;padding-left:0;border-top:1px solid var(--line)}.office{padding-top:2.2rem}.notchsec{height:240vh}.notchsticky{top:68px;min-height:520px}.notch .track{width:56px}}
+@media(prefers-reduced-motion:reduce){.notchsec{height:auto}.notchsticky{position:static;height:auto}.notchcopy .step{opacity:1}.notch .greendot{animation:none}}
 .bottom{display:grid;grid-template-columns:1fr 1fr 1fr;padding:2.1rem 0 2.4rem}
 .bottom>div{padding-right:2.2rem}.bottom>div+div{border-left:1px solid var(--line);padding-left:2.2rem}
 .bottom h3{font-family:"JetBrains Mono Variable",monospace;font-size:.74rem;letter-spacing:.13em;text-transform:uppercase}
@@ -91,7 +138,7 @@ footer{border-top:1px solid var(--line)}
 </style></head><body>
 <header><div class="wrap nav">
 <a class="brand" href={baseUrl}><img src={`${baseUrl}logo.svg`} alt=""/>DriftPad</a>
-<nav class="links"><a href="#how">How it works</a><a href="#files">File sharing</a><a href="#compat">Compatibility</a><a href={changelogUrl}>Changelog</a><a href={`${baseUrl}docs/getting-started/`}>Docs</a></nav>
+<nav class="links"><a href="#how">How it works</a><a href="#files">File sharing</a><a href="#workdesk">Work Desk</a><a href="#compat">Compatibility</a><a href={changelogUrl}>Changelog</a><a href={`${baseUrl}docs/getting-started/`}>Docs</a></nav>
 <div class="navright"><a href={repoUrl}>GitHub</a><a class="cta" href="#install">Get DriftPad ↗</a></div>
 </div></header>
 <main class="wrap">
@@ -268,11 +315,53 @@ footer{border-top:1px solid var(--line)}
                   <path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
                 </g>
               <circle cx="96" cy="96" r="17" fill="#0b6b5c"/><path d="M88 96 l6 6 l11-12" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="speech">Approve? Every time.</span></div></div>
-<div class="rows">
+<div class="nrows">
 <div class="row"><span class="num">01</span><h3>Move the cursor</h3><p>Glide past the edge. Pointer speed, scroll direction and shortcuts stay intact.</p></div>
 <div class="row"><span class="num">02</span><h3>Use everything</h3><p>Your keyboard and clipboard follow you. Copy on one system, paste on another.</p></div>
 <div class="row"><span class="num">03</span><h3>Share a folder</h3><p>Other systems browse level by level and download a file — or the whole folder as a zip.</p></div>
 </div></section>
+<section class="office reveal" id="workdesk">
+<div class="head"><div><p class="kicker">New — local office</p><h2 style="margin-top:.7rem">More than control.<br/>Your whole desk, together.</h2></div>
+<p>Friendly systems pair <strong>once</strong> and are remembered — no daily re-approval for chat. Mouse and keyboard control still asks every time. Everything below stays on your local network: no account, no cloud. <a class="textlink" href={`${baseUrl}docs/work-desk/`}>Work Desk docs →</a></p></div>
+<div class="explain">
+<div><h3><b>01</b>Chat</h3><p>Private, group and whole-desk chat between connected systems — only member systems receive a private or group message, and offline messages queue until they reconnect.</p><p class="tags">Reply · reactions · pin &amp; star · typing · read ticks · edit &amp; delete · forward · search · voice notes</p></div>
+<div><h3><b>02</b>People</h3><p>Your friendly systems in one place, with live presence and profile pictures. See who is online, away or busy before you connect or message.</p><p class="tags">Presence · teams · friend lists · requests · do-not-disturb</p></div>
+<div><h3><b>03</b>Work Desk</h3><p>Private and shared tasks with priority, due dates and assignees, plus notes, a calendar and reminders for everything — water, stand, stretch, medicine, meetings, even every 15 minutes.</p><p class="tags">Tasks · reminders · notes · calendar · focus timer · team board · polls</p></div>
+</div>
+<div class="notchsec" id="island">
+<div class="notchsticky">
+<div class="notchcopy">
+<p class="kicker">04 — Drift Island</p>
+<h2>A notch that stays<br/>out of your way.</h2>
+<div class="step" data-step="0"><h3><b>Hidden</b>Flush with the top edge</h3><p>Just a thin strip and a presence dot. Your tabs stay visible and clickable — nothing invisible blocks them.</p></div>
+<div class="step" data-step="1"><h3><b>Hover</b>It wakes up</h3><p>Push the mouse to the top edge and the pill appears: connected system, transfer progress, battery at a glance.</p></div>
+<div class="step" data-step="2"><h3><b>Request</b>Approve in the notch</h3><p>A connection request expands it with Accept and Reject — even when the app is minimised. Notch off? The approval window appears instead.</p></div>
+<div class="step" data-step="3"><h3><b>Open</b>Your whole desk</h3><p>Devices, batteries, today, notes, clipboard, music and alerts — one panel, no window hunting.</p></div>
+</div>
+<div class="screen" aria-label="Drift Island expanding from a hidden notch as you scroll">
+<div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="tab">Docs</span><span class="tab">Mail</span><span class="tab">Design</span></div>
+<div class="ghost"><i></i><i></i><i></i><i></i></div>
+<div class="notch" id="notch">
+<div class="stage" data-stage="0"><div style="display:grid;place-items:center;height:100%"><span style="width:7px;height:7px;border-radius:50%;background:#0b63f6;display:block"></span></div></div>
+<div class="stage" data-stage="1"><div class="pillrow"><svg class="masc" width="30" height="30" viewBox="0 0 120 120" fill="none" aria-hidden="true"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#fff" stroke="#071f4d" stroke-width="4" stroke-linejoin="round"/><path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="#0b63f6"/><rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d"/><path d="M49.5 41 Q54.5 34.5 59.5 41 M67.5 41 Q72.5 34.5 77.5 41" fill="none" stroke="#7db8ff" stroke-width="4" stroke-linecap="round"/><path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></svg><span>Studio connected</span><span class="greendot"></span></div></div>
+<div class="stage" data-stage="2"><div class="inner">
+<div class="top"><span class="bolt">↯</span><span>Connection request</span><svg class="masc" width="30" height="30" viewBox="0 0 120 120" fill="none" aria-hidden="true"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#fff" stroke="#071f4d" stroke-width="4" stroke-linejoin="round"/><path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="#0b63f6"/><rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d"/><path d="M49.5 41 Q54.5 34.5 59.5 41 M67.5 41 Q72.5 34.5 77.5 41" fill="none" stroke="#7db8ff" stroke-width="4" stroke-linecap="round"/><path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></svg></div>
+<div class="nrows"><div class="drow"><span class="thumb">▣</span><div><b>Studio wants to connect</b><small>Can access my shared files</small></div><span class="reject">Reject</span><span class="accept">Accept</span></div></div>
+</div></div>
+<div class="stage" data-stage="3"><div class="inner">
+<div class="top"><span class="bolt">↯</span><span class="js-notch-date">Today</span><time class="js-notch-time"></time><svg class="masc" width="30" height="30" viewBox="0 0 120 120" fill="none" aria-hidden="true"><path d="M38 18 Q38 12 46 11.5 L73 12.5 Q81 13 84 20 L94 52 Q96 59 89 61 L77 63.5 L83 83 Q84.5 89 78 89.5 L69 90 Q64 90 62 85 L57.5 74 L44 78 Q34.5 79 33.5 68 L33 27 Q33 20 38 18 Z" fill="#fff" stroke="#071f4d" stroke-width="4" stroke-linejoin="round"/><path d="M50 96 Q64 68 90 48 L98 62 L84 65 L92 96 Z" fill="#0b63f6"/><rect x="42" y="23" width="42" height="33" rx="11" fill="#071f4d"/><path d="M49.5 41 Q54.5 34.5 59.5 41 M67.5 41 Q72.5 34.5 77.5 41" fill="none" stroke="#7db8ff" stroke-width="4" stroke-linecap="round"/><path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></svg></div>
+<div class="nrows">
+<div class="drow"><span class="thumb">▣</span><div><b>This computer</b><small>Charging</small></div><span class="batt"><span class="track"><span class="fill" style="display:block;width:82%"></span></span><b>82%</b></span></div>
+<div class="drow"><span class="thumb">▣</span><div><b>Studio</b><small>Connected · volume 55%</small></div><span class="batt"><span class="track"><span class="fill" style="display:block;width:55%"></span></span><b>55%</b></span></div>
+<div class="drow"><span class="thumb">♪</span><div><b>Nothing is playing</b><small>Music controls for connected systems</small></div><span class="accept">Play</span></div>
+</div>
+<div class="tabs"><span>♪ Music</span><span>✉ Chat</span><span>▦ Clipboard</span><span class="on">▣ Devices</span><span>◔ Alerts</span><span>▤ Today</span><span>▧ Batteries</span><span>✎ Note</span><span>◷ Focus</span></div>
+</div></div>
+</div>
+</div>
+</div>
+</div>
+</section>
 <section class="bottom reveal">
 <div id="files"><h3>File sharing</h3><div class="howmascot"><svg width="76" height="76" viewBox="0 0 120 120" fill="none" role="img" aria-label="Mascot carrying a shared folder" class="dp-mascot-svg">
                 <defs>
@@ -356,7 +445,7 @@ footer{border-top:1px solid var(--line)}
                   <path d="M58.5 46.5 Q63.5 51.5 68.5 46.5" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
                 </g>
               <circle cx="96" cy="96" r="17" fill="#0b6b5c"/><path d="M88 96 l6 6 l11-12" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="speech" style="color:#111318">See you on the next screen!</span></div></div>
-<div><h4>Product</h4><nav><a href="#how">How it works</a><a href="#files">File sharing</a><a href="#compat">Compatibility</a><a href="#install">Install</a></nav></div>
+<div><h4>Product</h4><nav><a href="#how">How it works</a><a href="#files">File sharing</a><a href="#workdesk">Work Desk</a><a href="#compat">Compatibility</a><a href="#install">Install</a></nav></div>
 <div><h4>Resources</h4><nav><a href={`${baseUrl}docs/getting-started/`}>Documentation</a><a href={repoUrl}>GitHub</a><a href={releaseUrl}>Latest release</a><a href={changelogUrl}>Changelog</a></nav></div>
 <div><h4>Legal</h4><nav><a href={`${baseUrl}docs/privacy/`}>Privacy</a><a href={`${baseUrl}docs/terms/`}>Terms</a><a href={`${baseUrl}docs/pairing/`}>Pairing</a><a href="https://jonespeter.in">Jones Peter</a></nav></div>
 </div>
@@ -385,5 +474,51 @@ if(cmd&&copy){
 }
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}}),{threshold:.02,rootMargin:"0px 0px -30px 0px"});
 document.querySelectorAll(".reveal:not(.in)").forEach(el=>io.observe(el));
+
+const notch=document.getElementById("notch");
+const notchSec=document.getElementById("island");
+if(notch&&notchSec){
+  const stages=[...notch.querySelectorAll(".stage")];
+  const steps=[...document.querySelectorAll(".notchcopy .step")];
+  const sizes=[[120,14],[300,54],[560,150],[640,420]];
+  const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+  const ease=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+  function render(p){
+    const seg=clamp(p,0,0.999)*3, i=Math.floor(seg), t=ease(seg-i);
+    const wMax=notch.parentElement.clientWidth-24;
+    const w=Math.min(wMax,sizes[i][0]+(sizes[i+1][0]-sizes[i][0])*t);
+    const h=sizes[i][1]+(sizes[i+1][1]-sizes[i][1])*t;
+    notch.style.width=w+"px"; notch.style.height=h+"px";
+    notch.style.borderRadius=`0 0 ${14+16*t+ (i===2?6:0)}px ${14+16*t+(i===2?6:0)}px`;
+    stages.forEach((el,j)=>{
+      let o=0;
+      if(j===i)o=1-clamp((t-.55)/.45,0,1);
+      if(j===i+1)o=clamp((t-.45)/.55,0,1);
+      if(p>=0.999&&j===3)o=1;
+      el.style.opacity=String(o);
+      el.style.transform=`translateY(${(1-o)*10}px) scale(${0.98+0.02*o})`;
+    });
+    const active=p>=0.999?3:Math.round(seg);
+    steps.forEach((el,j)=>el.classList.toggle("on",j===active));
+  }
+  if(reduced){render(1);}
+  else{
+    let ticking=false;
+    const update=()=>{
+      ticking=false;
+      const r=notchSec.getBoundingClientRect();
+      const total=notchSec.offsetHeight-innerHeight;
+      render(clamp(-r.top/Math.max(total,1),0,1));
+    };
+    addEventListener("scroll",()=>{if(!ticking){ticking=true;requestAnimationFrame(update);}},{passive:true});
+    addEventListener("resize",update);
+    update();
+  }
+  const now=new Date();
+  const dEl=notch.querySelector(".js-notch-date"),tEl=notch.querySelector(".js-notch-time");
+  if(dEl)dEl.textContent=now.toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric"});
+  if(tEl)tEl.textContent=now.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"});
+}
 fetch("https://api.github.com/repos/Jones-peter/DriftPad/releases/latest").then(r=>r.ok?r.json():null).then(d=>{if(d&&d.tag_name){document.querySelectorAll(".js-version").forEach(el=>el.textContent=d.tag_name.startsWith("v")?d.tag_name:"v"+d.tag_name);}}).catch(()=>{});
 </script></body></html>
