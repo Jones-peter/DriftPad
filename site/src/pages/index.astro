@@ -475,9 +475,9 @@ if(cmd&&copy){
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}}),{threshold:.02,rootMargin:"0px 0px -30px 0px"});
 document.querySelectorAll(".reveal:not(.in)").forEach(el=>io.observe(el));
 
-const notch=document.getElementById("notch") as HTMLElement|null;
+const notchEl=document.getElementById("notch");
 const notchSec=document.getElementById("island");
-if(notch&&notchSec){
+if(notchEl&&notchSec){ const notch=notchEl;
   const stages=[...notch.querySelectorAll<HTMLElement>(".stage")];
   const steps=[...document.querySelectorAll(".notchcopy .step")];
   const sizes=[[120,14],[300,54],[560,150],[640,420]];
