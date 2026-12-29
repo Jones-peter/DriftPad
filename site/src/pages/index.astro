@@ -475,18 +475,18 @@ if(cmd&&copy){
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}}),{threshold:.02,rootMargin:"0px 0px -30px 0px"});
 document.querySelectorAll(".reveal:not(.in)").forEach(el=>io.observe(el));
 
-const notch=document.getElementById("notch");
+const notch=document.getElementById("notch") as HTMLElement|null;
 const notchSec=document.getElementById("island");
 if(notch&&notchSec){
-  const stages=[...notch.querySelectorAll(".stage")];
+  const stages=[...notch.querySelectorAll<HTMLElement>(".stage")];
   const steps=[...document.querySelectorAll(".notchcopy .step")];
   const sizes=[[120,14],[300,54],[560,150],[640,420]];
   const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
-  const ease=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
-  function render(p){
+  const clamp=(v:number,a:number,b:number)=>Math.min(b,Math.max(a,v));
+  const ease=(t:number)=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+  function render(p:number){
     const seg=clamp(p,0,0.999)*3, i=Math.floor(seg), t=ease(seg-i);
-    const wMax=notch.parentElement.clientWidth-24;
+    const wMax=(notch.parentElement?.clientWidth??664)-24;
     const w=Math.min(wMax,sizes[i][0]+(sizes[i+1][0]-sizes[i][0])*t);
     const h=sizes[i][1]+(sizes[i+1][1]-sizes[i][1])*t;
     notch.style.width=w+"px"; notch.style.height=h+"px";
