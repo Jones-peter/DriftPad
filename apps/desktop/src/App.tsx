@@ -16,6 +16,8 @@ import {
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { CrossingOverlay } from "./components/CrossingOverlay";
 import { DriftIsland } from "./components/DriftIsland";
+import { QuickNote } from "./components/QuickNote";
+import { MascotReminder } from "./components/MascotReminder";
 import { QrShareModal } from "./components/QrShareModal";
 import { QrApprovalWindow } from "./components/QrApprovalWindow";
 import { IdentifyOverlay } from "./components/shell/IdentifyOverlay";
@@ -58,7 +60,10 @@ import {
 import { DeskPage } from "./pages/DeskPage";
 import { HomePage } from "./pages/HomePage";
 import { SettingsPage } from "./pages/SettingsPage";
-import { OfficePage } from "./pages/OfficePage";
+import { WorkDeskPage } from "./pages/WorkDeskPage";
+import { ChatPage } from "./pages/ChatPage";
+import { PeoplePage } from "./pages/PeoplePage";
+import { OfficeEngine } from "./components/OfficeEngine";
 import { TransfersPage, type QueuedTransfer } from "./pages/TransfersPage";
 import { mergeDeskMonitors } from "./deskLayout";
 import { buildRadarPeers } from "./components/home/radarLayout";
@@ -193,6 +198,30 @@ function devGetConnectedMock() {
   return { snapshot, metrics: [] as LivePeerMetric[] };
 }
 
+
+/** Dev-only Work Desk preview (?officeMock=1): friendly systems online. */
+function devOfficeMock() {
+  if (!devPreviewFlag("officeMock")) return null;
+  const people = ["Priya Nair", "Alex Morgan", "Sarah Chen", "Raj Patel", "Emma Wilson"];
+  const peerIds = ["peer-priya", "peer-alex", "peer-sarah", "peer-raj", "peer-emma"];
+  const snapshot = createFallbackSnapshot();
+  snapshot.config.machine_name = "Jones-PC";
+  snapshot.config.settings.profile_name = "Jones Peter";
+  snapshot.config.settings.presence_status = "online";
+  snapshot.local_peer_id_hex = "peer-me";
+  snapshot.peers = people.map((display_name, i) => ({
+    peer_id_hex: peerIds[i] ?? `peer-${i}`, display_name, paired_at_unix_s: 0, revoked: false,
+  }));
+  return {
+    snapshot,
+    metrics: people.map((display_name, i) => ({
+      peer_id_hex: peerIds[i] ?? `peer-${i}`, screen_number: i + 2, connected: true,
+      rtt_ms: 3 + i, motion_coalesced: 0, enter_acked: true, injection_failures: 0,
+      display_name, battery_percent: 82 - i * 9, charging: i === 0, volume_percent: 60 - i * 8, muted: false,
+    })) as LivePeerMetric[],
+  };
+}
+
 /**
  * Dev-only transfers preview session (?transfersMock=1): controlling
  * Home PC, so the network-share page shows a connected system.
@@ -252,6 +281,12 @@ export function App() {
   if (overlayParams?.get("island") === "1") {
     return <DriftIsland />;
   }
+  if (overlayParams?.get("quicknote") === "1") {
+    return <QuickNote />;
+  }
+  if (overlayParams?.get("mascotReminder")) {
+    return <MascotReminder />;
+  }
   if (overlayParams?.get("approval") === "1") {
     return <ApprovalWindow />;
   }
@@ -293,7 +328,8 @@ function MainApp() {
   const radarMock = useMemo(devRadarMock, []);
   const getConnectedMock = useMemo(devGetConnectedMock, []);
   const transfersSessionMock = useMemo(devTransfersSessionMock, []);
-  const devMock = clientMock ?? radarMock ?? getConnectedMock ?? transfersSessionMock;
+  const officeMock = useMemo(devOfficeMock, []);
+  const devMock = clientMock ?? radarMock ?? getConnectedMock ?? transfersSessionMock ?? officeMock;
   const [isLoading, setIsLoading] = useState(true);
   const [snapshot, setSnapshot] = useState<UiSnapshotData>(
     () => devMock?.snapshot ?? createFallbackSnapshot(),
@@ -307,9 +343,30 @@ function MainApp() {
     const tab = import.meta.env.DEV
       ? new URLSearchParams(window.location.search).get("tab")
       : null;
-    return tab === "arrange" || tab === "transfers" || tab === "settings" || tab === "office" ? tab : "home";
+    if (tab === "office") return "workdesk"; // pre-rename deep-link alias
+    return tab === "arrange" || tab === "transfers" || tab === "settings" || tab === "workdesk" || tab === "chat" || tab === "people" ? tab : "home";
   });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  // Channel Chat should open (set from People / island), consumed once.
+  const [chatChannel, setChatChannel] = useState<string | null>(null);
+  const openChat = useCallback((channel?: string) => {
+    if (channel) setChatChannel(channel);
+    setActiveTab("chat");
+  }, []);
+  // Island tabs navigate the main window to the named page.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => listen<string>("driftpad://open-tab", (e) => {
+        const tab = e.payload;
+        if (tab === "home" || tab === "chat" || tab === "people" || tab === "workdesk" || tab === "transfers" || tab === "settings") {
+          setActiveTab(tab);
+        }
+      }))
+      .then((fn) => { unlisten = fn; })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, []);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>(() => devTransfersMock());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   // Command palette (Ctrl+K / Cmd+K); ?palette=1 auto-opens it in dev
@@ -1187,8 +1244,22 @@ function MainApp() {
           />
         )}
 
-        {activeTab === "office" && (
-          <OfficePage
+        {activeTab === "chat" && (
+          <ChatPage snapshot={snapshot} liveMetrics={liveMetrics} onToast={pushToast}
+            initialChannel={chatChannel} onChannelConsumed={() => setChatChannel(null)} />
+        )}
+        {activeTab === "people" && (
+          <PeoplePage snapshot={snapshot} liveMetrics={liveMetrics} onUpdateConfig={updateConfig} onToast={pushToast}
+            onOpenChat={openChat} onAddFriend={() => setActiveTab("home")}
+            pendingPairing={pendingPairing}
+            onConnectPeer={(peerIdHex) => {
+              const num = peerIdHexToConnectionNumber(peerIdHex);
+              if (num) void connectByConnectionNumber(num).catch(() => pushToast("warn", "Connect", "Could not reach that system — check it is online on this network."));
+              else setActiveTab("home");
+            }} />
+        )}
+        {activeTab === "workdesk" && (
+          <WorkDeskPage
             snapshot={snapshot}
             liveMetrics={liveMetrics}
             onUpdateConfig={updateConfig}
@@ -1206,6 +1277,7 @@ function MainApp() {
         )}
       </div>
 
+      <OfficeEngine snapshot={snapshot} liveMetrics={liveMetrics} activeTab={activeTab} onToast={pushToast} />
       <StatusBar
         quicListening={snapshot.quic_listening}
         lanAddress={snapshot.local_lan_address}

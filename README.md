@@ -70,7 +70,7 @@ warn on first install.
 
 ## Features
 
-- **Local Office** — friendly systems pair once: chat, presence, shared tasks, team board, polls, notes, reminders, calendar, health reminders, focus and music, with a hidden top-edge Drift Island notch (hover to reveal).
+- **Work Desk** — friendly systems pair once: chat, presence, shared tasks, team board, polls, notes, reminders, calendar, health reminders, focus and music, with a hidden top-edge Drift Island notch (hover to reveal).
 
 | | |
 | --- | --- |

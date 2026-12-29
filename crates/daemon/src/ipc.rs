@@ -240,6 +240,9 @@ pub enum IpcResponse {
         /// `"get-connected"`); `"connect"` until the UI pushes one.
         #[serde(default = "default_discover_mode")]
         discover_mode: String,
+        /// This system's stable peer id (hex) — Work Desk identity.
+        #[serde(default)]
+        local_peer_id_hex: String,
     },
     /// Local monitor list.
     Monitors {
@@ -858,6 +861,7 @@ impl DaemonIpcState {
                     quic_error,
                     health: self.health(),
                     discover_mode: self.discover_mode(),
+                    local_peer_id_hex: self.local_peer_id_hex.clone(),
                 }
             }
             DaemonCommand::SetDiscoverMode { mode } => {

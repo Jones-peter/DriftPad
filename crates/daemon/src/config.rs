@@ -76,6 +76,9 @@ fn default_water_minutes() -> u32 {
 fn default_stand_minutes() -> u32 {
     45
 }
+fn default_stretch_minutes() -> u32 {
+    90
+}
 fn default_true() -> bool {
     true
 }
@@ -241,6 +244,9 @@ pub struct AppSettings {
     /// Stand/stretch reminder interval minutes (0 = off, default 45).
     #[serde(default = "default_stand_minutes")]
     pub health_stand_minutes: u32,
+    /// Stretch reminder interval minutes (0 = off, default 90).
+    #[serde(default = "default_stretch_minutes")]
+    pub health_stretch_minutes: u32,
 }
 
 impl AppSettings {
@@ -292,6 +298,7 @@ impl Default for AppSettings {
             dnd_enabled: false,
             health_water_minutes: default_water_minutes(),
             health_stand_minutes: default_stand_minutes(),
+            health_stretch_minutes: default_stretch_minutes(),
         }
     }
 }

@@ -13,7 +13,7 @@ import {
 import { DeviceIllustration } from "../ui/Illustrations";
 import { t } from "../../i18n";
 
-export type ActiveTab = "home" | "arrange" | "transfers" | "office" | "settings";
+export type ActiveTab = "home" | "arrange" | "transfers" | "chat" | "people" | "workdesk" | "settings";
 
 interface AppSidebarProps {
   activeTab: ActiveTab;
@@ -35,7 +35,9 @@ const NAV_ITEMS: Array<{ value: ActiveTab; label: string; icon: React.ReactNode 
   { value: "home", label: t("nav.home"), icon: <RadarIcon size={16} /> },
   { value: "arrange", label: t("nav.arrange"), icon: <DeskIcon size={16} /> },
   { value: "transfers", label: t("nav.transfers"), icon: <TransferIcon size={16} /> },
-  { value: "office", label: "Office", icon: <NetworkIcon size={16} /> },
+  { value: "chat", label: "Chat", icon: <NetworkIcon size={16} /> },
+  { value: "people", label: "People", icon: <ShieldCheckIcon size={16} /> },
+  { value: "workdesk", label: "Work Desk", icon: <DeskIcon size={16} /> },
   { value: "settings", label: t("nav.settings"), icon: <SettingsIcon size={16} /> },
 ];
 

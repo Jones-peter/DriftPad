@@ -1495,8 +1495,8 @@ fn close_approval_window(app: &AppHandle) {
 /// anything under the top-centre even where nothing painted, so
 /// the window now shrinks to what is actually visible.
 const ISLAND_HIDDEN_SIZE: (f64, f64) = (240.0, 10.0);
-const ISLAND_PILL_SIZE: (f64, f64) = (290.0, 54.0);
-const ISLAND_OPEN_SIZE: (f64, f64) = (380.0, 240.0);
+const ISLAND_PILL_SIZE: (f64, f64) = (290.0, 72.0);
+const ISLAND_OPEN_SIZE: (f64, f64) = (640.0, 480.0);
 
 fn island_size(mode: &str) -> (f64, f64) {
     match mode {
@@ -1708,9 +1708,111 @@ fn island_open_approval(app: AppHandle) {
     show_approval_window(&app);
 }
 
+/// Island shortcut: spot quick-note window (separate, focused,
+/// top-centre under the island). Saves into Office Notes, then
+/// closes itself via `quick_note_close`.
+#[tauri::command]
+fn island_open_quick_note(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let builder = WebviewWindowBuilder::new(
+        &app,
+        "quick-note",
+        WebviewUrl::App("index.html?quicknote=1".into()),
+    )
+    .title("DriftPad Quick Note")
+    .inner_size(400.0, 430.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(true);
+    if let Ok(window) = builder.build() {
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = f64::from(pos.x) / scale + (f64::from(size.width) / scale - 400.0) / 2.0;
+            let y = f64::from(pos.y) / scale + 64.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn quick_note_close(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.close();
+    }
+}
+
+/// Notch-off wellbeing reminder: mascot walks in from the side
+/// (bottom-right transparent overlay), shows the reminder, then
+/// walks away and closes itself. Never focusable.
+#[tauri::command]
+fn show_mascot_reminder(app: AppHandle, kind: String) {
+    let kind = match kind.as_str() {
+        "stand" => "stand",
+        "stretch" => "stretch",
+        _ => "water",
+    };
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
+        let _ = window.close();
+    }
+    let builder = WebviewWindowBuilder::new(
+        &app,
+        "mascot-reminder",
+        WebviewUrl::App(format!("index.html?mascotReminder={kind}").into()),
+    )
+    .title("DriftPad Reminder")
+    .inner_size(380.0, 190.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focused(false)
+    .focusable(false);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(true);
+    if let Ok(window) = builder.build() {
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = f64::from(pos.x) / scale + f64::from(size.width) / scale - 380.0;
+            let y = f64::from(pos.y) / scale + f64::from(size.height) / scale - 230.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
+    }
+}
+
+#[tauri::command]
+fn mascot_reminder_close(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
+        let _ = window.close();
+    }
+}
+
 /// Island shortcut: bring the main window forward.
 #[tauri::command]
-fn island_open_main(app: AppHandle) {
+fn island_open_main(app: AppHandle, tab: Option<String>) {
+    if let Some(tab) = tab.as_deref() {
+        if matches!(
+            tab,
+            "home" | "chat" | "people" | "workdesk" | "transfers" | "settings"
+        ) {
+            let _ = app.emit_to("main", "driftpad://open-tab", tab.to_owned());
+        }
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -1727,6 +1829,12 @@ fn shutdown_app(app: &AppHandle) {
     bridge.hub.disconnect_all_peers(GoodbyeReason::AppShutdown);
     bridge.qr_share.stop();
     if let Some(window) = app.get_webview_window("island") {
+        let _ = window.close();
+    }
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.close();
+    }
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
         let _ = window.close();
     }
     session_bridge::close_all_identify_overlays(app);
@@ -2162,6 +2270,10 @@ pub fn run() -> Result<(), tauri::Error> {
             revoke_qr_session,
             island_open_approval,
             island_open_main,
+            island_open_quick_note,
+            quick_note_close,
+            show_mascot_reminder,
+            mascot_reminder_close,
             island_set_mode,
             send_office_event,
             drain_office_events,

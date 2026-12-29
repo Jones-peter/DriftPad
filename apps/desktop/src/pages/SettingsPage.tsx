@@ -342,6 +342,8 @@ export function SettingsPage({
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileName, setProfileName] = useState("");
   const [profilePicture, setProfilePicture] = useState("");
+  const [profilePresence, setProfilePresence] = useState<"online" | "away" | "busy">("online");
+  const [profileHealth, setProfileHealth] = useState({ water: 60, stand: 45, stretch: 90 });
   const [resetDone, setResetDone] = useState(false);
 
   const resetToDefaults = () => {
@@ -1012,11 +1014,11 @@ export function SettingsPage({
         )}
 
         {showNetworkSummary && (
-          <GroupedSection title="Profile & office">
+          <GroupedSection title="Profile & Work Desk">
             <GroupedRow
               icon={<GroupedIconBadge tone="teal"><ComputerIcon size={15} /></GroupedIconBadge>}
               title={snapshot.config.settings.profile_name?.trim() || snapshot.config.machine_name}
-              description={`Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""} · water ${snapshot.config.settings.health_water_minutes ?? 60}m · stand ${snapshot.config.settings.health_stand_minutes ?? 45}m`}
+              description={`Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""} · water ${snapshot.config.settings.health_water_minutes ?? 60}m · stand ${snapshot.config.settings.health_stand_minutes ?? 45}m · stretch ${snapshot.config.settings.health_stretch_minutes ?? 90}m`}
               trailing={
                 <>
                   {snapshot.config.settings.profile_picture ? (
@@ -1025,6 +1027,12 @@ export function SettingsPage({
                   <ActionButton size="sm" onClick={() => {
                     setProfileName(snapshot.config.settings.profile_name ?? "");
                     setProfilePicture(snapshot.config.settings.profile_picture ?? "");
+                    setProfilePresence(snapshot.config.settings.presence_status ?? "online");
+                    setProfileHealth({
+                      water: snapshot.config.settings.health_water_minutes ?? 60,
+                      stand: snapshot.config.settings.health_stand_minutes ?? 45,
+                      stretch: snapshot.config.settings.health_stretch_minutes ?? 90,
+                    });
                     setProfileOpen(true);
                   }}>Edit profile</ActionButton>
                 </>
@@ -1054,7 +1062,9 @@ export function SettingsPage({
                     img.onload = () => {
                       const canvas = document.createElement("canvas");
                       canvas.width = 96; canvas.height = 96;
-                      canvas.getContext("2d")?.drawImage(img, 0, 0, 96, 96);
+                      const side = Math.min(img.width, img.height);
+                      canvas.getContext("2d")?.drawImage(
+                        img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
                       setProfilePicture(canvas.toDataURL("image/jpeg", 0.82));
                     };
                     img.src = String(reader.result ?? "");
@@ -1063,23 +1073,34 @@ export function SettingsPage({
                 }} />
               </label>
               <label>Presence
-                <select value={snapshot.config.settings.presence_status ?? "online"}
-                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, presence_status: e.target.value as "online" | "away" | "busy" } }))}>
+                <select value={profilePresence}
+                  onChange={(e) => setProfilePresence(e.target.value as "online" | "away" | "busy")}>
                   <option value="online">Online</option><option value="away">Away</option><option value="busy">Busy</option>
                 </select>
               </label>
               <label>Water reminder (minutes, 0 off)
-                <input type="number" min={0} max={480} value={snapshot.config.settings.health_water_minutes ?? 60}
-                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, health_water_minutes: Math.max(0, Number(e.target.value) || 0) } }))} />
+                <input type="number" min={0} max={480} value={profileHealth.water}
+                  onChange={(e) => setProfileHealth((h) => ({ ...h, water: Math.max(0, Number(e.target.value) || 0) }))} />
               </label>
               <label>Stand reminder (minutes, 0 off)
-                <input type="number" min={0} max={480} value={snapshot.config.settings.health_stand_minutes ?? 45}
-                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, health_stand_minutes: Math.max(0, Number(e.target.value) || 0) } }))} />
+                <input type="number" min={0} max={480} value={profileHealth.stand}
+                  onChange={(e) => setProfileHealth((h) => ({ ...h, stand: Math.max(0, Number(e.target.value) || 0) }))} />
+              </label>
+                <label>Stretch reminder (minutes, 0 = off)<input type="number" min={0} max={480} value={profileHealth.stretch}
+                  onChange={(e) => setProfileHealth((h) => ({ ...h, stretch: Math.max(0, Number(e.target.value) || 0) }))} />
               </label>
               <div className="dp-office-row">
                 <button type="button" onClick={() => setProfileOpen(false)}>Cancel</button>
                 <button type="button" onClick={() => {
-                  onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, profile_name: profileName.trim(), profile_picture: profilePicture } }));
+                  onUpdateConfig((cfg) => ({ ...cfg, settings: {
+                    ...cfg.settings,
+                    profile_name: profileName.trim(),
+                    profile_picture: profilePicture,
+                    presence_status: profilePresence,
+                    health_water_minutes: profileHealth.water,
+                    health_stand_minutes: profileHealth.stand,
+                    health_stretch_minutes: profileHealth.stretch,
+                  } }));
                   setProfileOpen(false);
                 }}>Save profile</button>
               </div>

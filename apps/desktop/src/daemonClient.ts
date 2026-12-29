@@ -89,6 +89,7 @@ export interface AppSettings {
   dnd_enabled?: boolean;
   health_water_minutes?: number;
   health_stand_minutes?: number;
+  health_stretch_minutes?: number;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -130,9 +131,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   dnd_enabled: false,
   health_water_minutes: 60,
   health_stand_minutes: 45,
+  health_stretch_minutes: 90,
 };
 
-/** Office event send/drain (chat, presence, shared tasks, poll). */
+/** Work Desk event send/drain (chat, presence, shared tasks, poll). */
 export async function sendOfficeEvent(json: string, peerIdHex?: string): Promise<number> {
   if (!isTauriRuntime()) return 0;
   try {
@@ -333,6 +335,8 @@ export interface UiSnapshotData {
    * stays authoritative for the toggle.
    */
   discover_mode?: string;
+  /** This system's stable peer id (hex); absent on old backends. */
+  local_peer_id_hex?: string;
 }
 
 export function createFallbackSnapshot(): UiSnapshotData {

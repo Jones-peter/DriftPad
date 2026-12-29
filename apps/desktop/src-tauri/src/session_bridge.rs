@@ -402,8 +402,17 @@ fn spawn_drag_snapshot(slot: Arc<Mutex<Option<Vec<PathBuf>>>>) {
         }
         return;
     }
+    // Clear any stale snapshot first: a previous drag's files must
+    // never be sent for this click. If a snapshot is already
+    // running, ask it to rerun for the newest click instead of
+    // dropping this one (which left the old slot in place).
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
     static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static RERUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        RERUN.store(true, Ordering::Release);
         return;
     }
     std::thread::spawn(move || {
@@ -414,16 +423,25 @@ fn spawn_drag_snapshot(slot: Arc<Mutex<Option<Vec<PathBuf>>>>) {
             }
         }
         let _guard = Guard;
-        let mut files = Vec::new();
-        for attempt in 0..6 {
-            std::thread::sleep(Duration::from_millis(if attempt == 0 { 30 } else { 60 }));
-            files = foreground_drag_files();
-            if !files.is_empty() {
+        loop {
+            RERUN.store(false, Ordering::Release);
+            let mut files = Vec::new();
+            for attempt in 0..6 {
+                std::thread::sleep(Duration::from_millis(if attempt == 0 { 30 } else { 60 }));
+                files = foreground_drag_files();
+                if !files.is_empty() {
+                    break;
+                }
+            }
+            if RERUN.load(Ordering::Acquire) {
+                continue; // a newer click superseded this snapshot
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(files);
+            }
+            if !RERUN.load(Ordering::Acquire) {
                 break;
             }
-        }
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(files);
         }
     });
 }
