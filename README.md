@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshots/discover.svg" alt="DriftPad Discover screen while controlling Home PC, with other online systems on the radar" width="960" />
+  <img src="docs/assets/screenshots/discover.svg" alt="DriftPad home while controlling Home PC, with other online systems on the radar and Chat, People and Work Desk in the sidebar" width="960" />
 </p>
 
 ## Install
