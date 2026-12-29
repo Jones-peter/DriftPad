@@ -44,7 +44,9 @@ export function PeoplePage(props: {
         online: true,
         status: pr?.status ?? "online",
         picture: pr?.picture,
-        detail: `Connected system · ${m.rtt_ms} ms${m.battery_percent != null ? ` · Battery ${m.battery_percent}%${m.charging ? " charging" : ""}` : ""}${m.volume_percent != null ? ` · Volume ${m.muted ? "muted" : `${m.volume_percent}%`}` : ""}`,
+        // Chat connection only — no system details (battery/volume/RTT)
+        // here; those belong to mouse/keyboard-connected systems.
+        detail: "Connected for chat · friendly system",
         lastChatAt: lastChat(m.peer_id_hex),
       });
     }

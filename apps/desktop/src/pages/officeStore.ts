@@ -74,7 +74,9 @@ export interface Meeting {
 export interface PresenceInfo { name: string; status: "online" | "away" | "busy"; picture?: string; at: number }
 export interface FriendList { id: string; name: string; memberIds: string[] }
 export interface OutboxItem { id: string; peerId: string; json: string; at: number; msgId?: string }
-export interface AlertItem { id: string; title: string; body?: string; at: number; read?: boolean }
+export type AlertKind = "chat" | "mention" | "reaction" | "group" | "task" | "reminder" | "meeting" | "health" | "focus" | "board" | "poll" | "system";
+export interface AlertItem { id: string; title: string; body?: string; at: number; read?: boolean;
+  kind?: AlertKind; channel?: string; refId?: string; link?: string }
 export interface OfficeState {
   chat: ChatMsg[]; groups: Group[]; notes: string; noteItems: NoteItem[]; tasks: Task[];
   reminders: Reminder[]; events: CalEvent[]; meetings: Meeting[]; board: string; boardAt?: number; boardFrom?: string;
@@ -152,6 +154,13 @@ function devOfficeSeed(): OfficeState | null {
       "peer-sarah": { name: "Sarah Chen", status: "busy", at: now },
     },
     chatRead: { "group:product": now },
+    alerts: [
+      { id: "al1", kind: "chat", channel: "private:peer-priya", refId: "m5", title: "Priya Nair", body: "That works! Let's sync at 3 PM", at: now - 21 * 60000 },
+      { id: "al2", kind: "chat", channel: "private:peer-alex", refId: "m6", title: "Alex Morgan", body: "Sent the design files", at: now - 55 * 60000 },
+      { id: "al3", kind: "meeting", refId: "mt1", title: "Meeting invite", body: "Q2 roadmap review", at: now - 3600000 },
+      { id: "al4", kind: "task", refId: "t3", title: "Task due today", body: "Team standup notes", at: now - 7200000 },
+      { id: "al5", kind: "reminder", title: "Reminder", body: "Eye break — look 20 ft away, 20 sec", at: now - 10800000, read: true },
+    ],
     typing: { "group:product": { peerId: "peer-sarah", name: "Sarah Chen", until: now + 600_000 } },
   };
   return seed;
@@ -323,7 +332,7 @@ export async function flushOutbox(connectedPeerIds: string[]): Promise<void> {
 
 // ---- inbound event application -------------------------------------------
 
-export interface OfficeNotice { title: string; body?: string; kind: "chat" | "task" | "poll" | "board" | "group" | "meeting" }
+export interface OfficeNotice { title: string; body?: string; kind: AlertKind; channel?: string; refId?: string; link?: string }
 
 function displayName(state: OfficeState, peerId: string, claimed?: unknown): string {
   return state.presence[peerId]?.name
@@ -367,7 +376,7 @@ export function applyOfficeEvent(
         const g = ev.group as Group | undefined;
         if (!g || !Array.isArray(g.memberIds) || !g.memberIds.includes(identity.myId)) return s;
         if (!g.memberIds.includes(peerId)) return s; // creator must be a member
-        notice = { title: "Added to group", body: g.name, kind: "group" };
+        notice = { title: "Added to group", body: g.name, kind: "group", channel: `group:${g.id}`, refId: String(g.id) };
         const clean: Group = {
           id: String(g.id), name: String(g.name ?? "Group").slice(0, 64),
           members: Array.isArray(g.members) ? g.members.map(String) : [],
@@ -394,7 +403,10 @@ export function applyOfficeEvent(
           forwarded: Boolean(ev.forwarded),
         };
         if (s.chat.some((m) => m.id === msg.id)) return s;
-        notice = { title: from, body: msg.deleted ? "" : msg.voice ? "Voice message" : msg.attachment ? `Attachment: ${msg.attachment.name}` : msg.text, kind: "chat" };
+        const mentioned = identity.myName && msg.text.toLowerCase().includes(`@${identity.myName.toLowerCase()}`);
+        notice = { title: mentioned ? `${from} mentioned you` : msg.replyTo ? `${from} replied` : from,
+          body: msg.voice ? "Voice message" : msg.attachment ? `Attachment: ${msg.attachment.name}` : msg.text,
+          kind: mentioned ? "mention" : "chat", channel: ch, refId: msg.id };
         return { ...s, chat: [...s.chat.slice(-399), msg] };
       }
       case "typing": {
@@ -404,6 +416,15 @@ export function applyOfficeEvent(
       case "chat-react": case "chat-edit": case "chat-delete": case "chat-pin":
       case "chat-read": case "chat-delivered": {
         const ids = new Set(((ev.msgIds as string[] | undefined) ?? [String(ev.msgId ?? "")]).map(String));
+        const target = s.chat.find((m) => ids.has(m.id));
+        if (target && type === "chat-react" && ev.on && (target.mine || target.fromId === identity.myId))
+          notice = { title: `${from} reacted ${String(ev.emoji ?? "")}`, body: target.text.slice(0, 120), kind: "reaction", channel: target.channel ?? "desk", refId: `react:${target.id}:${peerId}` };
+        else if (target && type === "chat-pin" && ev.on)
+          notice = { title: `${from} pinned a message`, body: target.text.slice(0, 120), kind: "chat", channel: target.channel ?? "desk", refId: `pin:${target.id}` };
+        else if (target && type === "chat-edit" && target.fromId === peerId)
+          notice = { title: `${from} edited a message`, body: String(ev.text ?? "").slice(0, 120), kind: "chat", channel: target.channel ?? "desk", refId: `edit:${target.id}:${Date.now()}` };
+        else if (target && type === "chat-delete" && target.fromId === peerId)
+          notice = { title: `${from} deleted a message`, kind: "chat", channel: target.channel ?? "desk", refId: `del:${target.id}` };
         return {
           ...s,
           chat: s.chat.map((m) => {
@@ -429,7 +450,7 @@ export function applyOfficeEvent(
         const task = ev.task as Task | undefined;
         if (!task?.id) return s;
         const clean: Task = { ...task, shared: true, owner: from, ownerId: peerId };
-        notice = { title: "Shared task updated", body: clean.title, kind: "task" };
+        notice = { title: clean.done ? "Shared task completed" : "Shared task updated", body: clean.title, kind: "task", refId: `task:${clean.id}:${clean.done ? "done" : Date.now()}` };
         return s.tasks.some((t) => t.id === clean.id)
           ? { ...s, tasks: s.tasks.map((t) => t.id === clean.id ? { ...clean, assignee: t.assignee, assigneeId: t.assigneeId } : t) }
           : { ...s, tasks: [...s.tasks, clean] };
@@ -438,18 +459,19 @@ export function applyOfficeEvent(
         const id = String(ev.taskId ?? "");
         const existing = s.tasks.find((t) => t.id === id);
         if (!existing || (existing.ownerId && existing.ownerId !== peerId)) return s;
+        notice = { title: "Shared task removed", body: existing.title, kind: "task", refId: `task-del:${id}` };
         return { ...s, tasks: s.tasks.filter((t) => t.id !== id) };
       }
       case "board": {
         const at = Number(ev.at ?? 0);
         if (at && (s.boardAt ?? 0) > at) return s; // last-writer-wins
-        notice = { title: "Team board updated", body: from, kind: "board" };
+        notice = { title: "Team board updated", body: from, kind: "board", refId: `board:${at || Date.now()}` };
         return { ...s, board: String(ev.text ?? "").slice(0, 4000), boardAt: at || Date.now(), boardFrom: from };
       }
       case "poll": {
         const options = Array.isArray(ev.options) ? ev.options.map(String).slice(0, 6) : [];
         if (!options.length) return s;
-        notice = { title: "New poll", body: String(ev.question ?? ""), kind: "poll" };
+        notice = { title: "New poll", body: String(ev.question ?? ""), kind: "poll", refId: `poll:${String(ev.pollId ?? "")}` };
         return { ...s, poll: { id: String(ev.pollId ?? uid()), question: String(ev.question ?? "").slice(0, 200), options, votes: {}, votesBy: {} } };
       }
       case "poll-vote": {
@@ -460,6 +482,7 @@ export function applyOfficeEvent(
         const votes: Record<string, number> = {};
         for (const o of Object.values(votesBy)) votes[o] = (votes[o] ?? 0) + 1;
         if (s.poll.myVote) votes[s.poll.myVote] = (votes[s.poll.myVote] ?? 0) + 1;
+        notice = { title: "Poll vote", body: `${from} voted ${option}`, kind: "poll", refId: `poll-vote:${s.poll.id ?? ""}:${peerId}:${option}` };
         return { ...s, poll: { ...s.poll, votesBy, votes } };
       }
       case "meeting-invite": {
@@ -476,8 +499,8 @@ export function applyOfficeEvent(
           status: "invited", notes: typeof m.notes === "string" ? m.notes.slice(0, 4000) : undefined,
           history: [{ at: Date.now(), text: `${from} invited you` }],
         };
-        notice = { title: "Meeting invite", body: clean.title, kind: "meeting" };
         const existing = s.meetings.find((x) => x.id === clean.id);
+        notice = { title: existing ? "Meeting updated" : "Meeting invite", body: clean.title, kind: "meeting", refId: `meeting:${clean.id}:${clean.startAt}`, link: clean.link };
         return existing
           ? { ...s, meetings: s.meetings.map((x) => x.id === clean.id
               ? { ...clean, status: x.status === "cancelled" ? "cancelled" : x.status, notes: x.notes ?? clean.notes,
@@ -489,7 +512,7 @@ export function applyOfficeEvent(
         const response = ev.response === "declined" ? "declined" : "accepted";
         const existing = s.meetings.find((x) => x.id === id);
         if (!existing || existing.organizerId !== identity.myId || !existing.inviteeIds.includes(peerId)) return s;
-        notice = { title: "Meeting response", body: `${from} ${response} ${existing.title}`, kind: "meeting" };
+        notice = { title: "Meeting response", body: `${from} ${response} ${existing.title}`, kind: "meeting", refId: `meeting-resp:${id}:${peerId}:${response}` };
         return { ...s, meetings: s.meetings.map((x) => x.id === id
           ? { ...x, responses: { ...(x.responses ?? {}), [peerId]: response },
               history: [...x.history, { at: Date.now(), text: `${from} ${response}` }] } : x) };
@@ -498,7 +521,7 @@ export function applyOfficeEvent(
         const id = String(ev.meetingId ?? "");
         const existing = s.meetings.find((x) => x.id === id);
         if (!existing || existing.organizerId !== peerId) return s;
-        notice = { title: "Meeting cancelled", body: existing.title, kind: "meeting" };
+        notice = { title: "Meeting cancelled", body: existing.title, kind: "meeting", refId: `meeting-cancel:${id}` };
         return { ...s, meetings: s.meetings.map((x) => x.id === id
           ? { ...x, status: "cancelled" as MeetingStatus,
               history: [...x.history, { at: Date.now(), text: `${from} cancelled the meeting` }] } : x) };
@@ -553,6 +576,188 @@ export function buildUpcoming(state: OfficeState, now: number): UpcomingItem[] {
   return items;
 }
 
+// ---- one day, unified (calendar date click) ------------------------------
+
+export interface DayItem {
+  id: string; refId: string;
+  kind: "meeting" | "reminder" | "task" | "event";
+  title: string;
+  /** Epoch ms on the selected day; null = all-day (tasks/events). */
+  at: number | null;
+  endAt?: number; detail?: string; link?: string; done?: boolean;
+}
+
+const localDayKey = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Does a reminder land on `dayKey` (local YYYY-MM-DD)? Repeats are
+ *  projected forward from their start date at the same time of day. */
+function reminderOnDay(r: Reminder, dayKey: string): number | null {
+  if (r.enabled === false) return null;
+  const start = new Date(r.snoozeUntil ?? r.at);
+  if (!Number.isFinite(start.getTime())) return null;
+  if (r.snoozeUntil) return localDayKey(start) === dayKey ? start.getTime() : null;
+  const [y, mo, d] = dayKey.split("-").map(Number);
+  const day = new Date(y ?? 1970, (mo ?? 1) - 1, d ?? 1);
+  const startDay = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  if (day.getTime() < startDay.getTime()) return null;
+  const at = new Date(y ?? 1970, (mo ?? 1) - 1, d ?? 1, start.getHours(), start.getMinutes()).getTime();
+  switch (r.repeat ?? "none") {
+    case "none": return localDayKey(start) === dayKey ? start.getTime() : null;
+    case "daily": case "interval": return at;
+    case "weekdays": return [0, 6].includes(day.getDay()) ? null : at;
+    case "weekly": return day.getDay() === start.getDay() ? at : null;
+    default: return null;
+  }
+}
+
+/** Full schedule for one calendar day: meetings, reminders, due
+ *  tasks and events combined — all-day first, then time order. */
+export function buildDaySchedule(state: OfficeState, dayKey: string): DayItem[] {
+  const items: DayItem[] = [];
+  for (const e of state.events) {
+    if (e.date === dayKey) items.push({ id: `event:${e.id}`, refId: e.id, kind: "event", title: e.title, at: null, detail: "Calendar event" });
+  }
+  for (const t of state.tasks) {
+    if (t.due === dayKey) items.push({ id: `task:${t.id}`, refId: t.id, kind: "task", title: t.title, at: null,
+      done: t.done, detail: `${t.priority ?? "medium"} priority${t.assignee ? ` · ${t.assignee}` : ""}${t.shared ? " · shared" : ""}` });
+  }
+  for (const m of state.meetings ?? []) {
+    const at = new Date(m.startAt).getTime();
+    if (!Number.isFinite(at) || m.status === "cancelled") continue;
+    if (localDayKey(new Date(at)) !== dayKey) continue;
+    items.push({ id: `meeting:${m.id}`, refId: m.id, kind: "meeting", title: m.title, at,
+      endAt: at + m.durationMin * 60000, link: m.link,
+      detail: `${m.durationMin} min · ${m.organizer}${m.inviteeNames.length ? ` · with ${m.inviteeNames.join(", ")}` : ""}${m.status === "invited" ? " · invite pending" : m.status === "declined" ? " · declined" : ""}` });
+  }
+  for (const r of state.reminders) {
+    const at = reminderOnDay(r, dayKey);
+    if (at === null) continue;
+    items.push({ id: `reminder:${r.id}`, refId: r.id, kind: "reminder", title: r.title, at, link: r.link,
+      detail: r.description || (r.repeat === "interval" ? `every ${r.everyMinutes ?? 60} min` : r.repeat && r.repeat !== "none" ? r.repeat : undefined) });
+  }
+  const rank = { event: 0, task: 1, reminder: 2, meeting: 3 } as const;
+  items.sort((a, b) => (a.at ?? -1) - (b.at ?? -1) || rank[a.kind] - rank[b.kind] || a.title.localeCompare(b.title));
+  return items;
+}
+
+/** Days of a month that carry anything, for calendar dots. */
+export function monthDayKinds(state: OfficeState, year: number, month: number): Map<number, Set<DayItem["kind"]>> {
+  const out = new Map<number, Set<DayItem["kind"]>>();
+  const days = new Date(year, month + 1, 0).getDate();
+  for (let d = 1; d <= days; d++) {
+    const key = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const kinds = new Set(buildDaySchedule(state, key).map((i) => i.kind));
+    if (kinds.size) out.set(d, kinds);
+  }
+  return out;
+}
+
+
+// ---- smart capture + scheduling intelligence ---------------------------
+
+export interface QuickCapture {
+  kind: "meeting" | "task" | "reminder" | "note";
+  title: string;
+  /** Epoch ms for meeting/reminder; due-day start for tasks. */
+  at: number;
+  due: string;
+  durationMin: number;
+  inviteName?: string;
+}
+
+/** Parse one line like "tomorrow 3pm meeting Priya" / "task submit
+ *  report friday" / "remind water in 15 min" into a real item.
+ *  Deterministic and local — no guessing beyond date/time words. */
+export function parseQuickCapture(input: string, now: number, selectedDay?: string): QuickCapture | null {
+  let text = ` ${input.trim()} `;
+  if (!text.trim()) return null;
+  const lower = text.toLowerCase();
+  const kind: QuickCapture["kind"] = /\b(note|jot)\b/.test(lower) ? "note"
+    : /\b(remind|reminder)\b/.test(lower) ? "reminder"
+    : /\b(meeting|meet|call|sync|standup|stand-up|review|demo)\b/.test(lower) ? "meeting"
+    : "task";
+  const base = new Date(now);
+  let day = selectedDay ? new Date(`${selectedDay}T00:00`) : new Date(base.getFullYear(), base.getMonth(), base.getDate());
+  let explicitDay = Boolean(selectedDay);
+  if (/\btomorrow\b/.test(lower)) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1); explicitDay = true; }
+  else if (/\btoday\b/.test(lower)) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate()); explicitDay = true; }
+  else {
+    const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const di = days.findIndex((d) => new RegExp(`\\b${d}\\b`).test(lower));
+    if (di >= 0) {
+      const add = (di - base.getDay() + 7) % 7;
+      day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + add);
+      explicitDay = true;
+    }
+  }
+  let at: number | null = null;
+  const rel = lower.match(/\bin\s+(\d{1,3})\s*(min|mins|minutes|hour|hours|hr|hrs)\b/);
+  if (rel) at = now + Number(rel[1]) * (/hour|hr/.test(rel[2] ?? "") ? 3600000 : 60000);
+  const tm = lower.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) ?? lower.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (at === null && tm) {
+    let hour = Number(tm[1]); const minute = Number(tm[2] ?? 0);
+    if (tm[3] === "pm" && hour < 12) hour += 12;
+    if (tm[3] === "am" && hour === 12) hour = 0;
+    const when = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute);
+    if (!explicitDay && when.getTime() <= now) when.setDate(when.getDate() + 1);
+    at = when.getTime();
+  }
+  if (at === null) {
+    at = kind === "reminder" ? now + 3600000
+      : new Date(day.getFullYear(), day.getMonth(), day.getDate(), 10, 0).getTime();
+    if (kind === "meeting" && at <= now) at = now + 3600000;
+  }
+  const dur = lower.match(/\bfor\s+(\d{1,3})\s*(min|mins|minutes|hour|hours)\b/);
+  const durationMin = dur ? Number(dur[1]) * (/hour/.test(dur[2] ?? "") ? 60 : 1) : 30;
+  let inviteName: string | undefined;
+  const withM = text.match(/\bwith\s+([A-Za-z][A-Za-z .'-]{0,40}?)(?=\s+(?:tomorrow|today|at|on|for|in)\b|$)/i);
+  if (kind === "meeting" && withM) inviteName = (withM[1] ?? "").trim();
+  text = text
+    .replace(/\b(tomorrow|today|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, " ")
+    .replace(/\bin\s+\d{1,3}\s*(min|mins|minutes|hour|hours|hr|hrs)\b/gi, " ")
+    .replace(/\bfor\s+\d{1,3}\s*(min|mins|minutes|hour|hours)\b/gi, " ")
+    .replace(/\b\d{1,2}(?::\d{2})?\s*(am|pm)\b/gi, " ")
+    .replace(/\b([01]?\d|2[0-3]):[0-5]\d\b/g, " ")
+    .replace(/^\s*(task|todo|remind me to|remind|reminder|meeting|note)\b[:\s-]*/i, " ")
+    .replace(/\s+/g, " ").trim();
+  if (inviteName && !/\bwith\b/i.test(text)) text = `${text} with ${inviteName}`.trim();
+  const title = text || (kind === "meeting" ? "Meeting" : kind === "reminder" ? "Reminder" : kind === "note" ? "Note" : "Task");
+  const dueDate = new Date(at);
+  return { kind, title: title[0]?.toUpperCase() + title.slice(1), at, due: localDayKey(dueDate), durationMin, inviteName };
+}
+
+/** Meetings that overlap [start, start+duration) — cancelled and
+ *  declined meetings never block a slot. */
+export function meetingConflicts(state: OfficeState, start: number, durationMin: number, excludeId?: string): Meeting[] {
+  const end = start + durationMin * 60000;
+  return (state.meetings ?? []).filter((m) => {
+    if (m.id === excludeId || m.status === "cancelled" || m.status === "declined") return false;
+    const ms = new Date(m.startAt).getTime();
+    return Number.isFinite(ms) && ms < end && start < ms + m.durationMin * 60000;
+  }).sort((a, b) => a.startAt.localeCompare(b.startAt));
+}
+
+/** First free slot at/after `from` for `durationMin`, inside
+ *  09:00–20:00 local days, skipping conflicting meetings. */
+export function nextFreeSlot(state: OfficeState, from: number, durationMin: number, excludeId?: string): number {
+  let start = Math.ceil(from / 300000) * 300000;
+  for (let guard = 0; guard < 500; guard++) {
+    const d = new Date(start);
+    const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9, 0).getTime();
+    const dayEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 20, 0).getTime();
+    if (start < dayStart) { start = dayStart; continue; }
+    if (start + durationMin * 60000 > dayEnd) {
+      start = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 9, 0).getTime();
+      continue;
+    }
+    const clash = meetingConflicts(state, start, durationMin, excludeId)[0];
+    if (!clash) return start;
+    start = new Date(clash.startAt).getTime() + clash.durationMin * 60000;
+  }
+  return start;
+}
+
 // ---- reminders -----------------------------------------------------------
 
 /** Next state of a reminder after it fires at `now`. */
@@ -583,12 +788,57 @@ export function snoozeReminderAt(r: Reminder, minutes: number, now: number): str
   return new Date(Math.max(due, now) + minutes * 60000).toISOString();
 }
 
-export function pushAlert(title: string, body?: string) {
-  updateOffice((s) => ({
-    ...s,
-    alerts: [{ id: uid(), title, body, at: Date.now() }, ...s.alerts].slice(0, 30),
-    notice: { title, body, at: Date.now() },
-  }));
+/**
+ * The one unread count behind the header bell. Every notification
+ * (chat, mention, reaction, group, task, reminder, meeting,
+ * health, focus, board, poll, system) lands as an alert in the
+ * notification center; unread chat messages that predate alerts
+ * (or arrived while alerts were pruned) still count, deduped by
+ * message id so nothing is ever counted twice. Reading a chat
+ * channel marks its alerts read, and Mark-all-read in the center
+ * marks chat read too — the two always stay in sync.
+ */
+export function unreadNotificationCount(state: OfficeState, pendingRequests = 0): number {
+  const read = state.chatRead ?? {};
+  const alerted = new Set(state.alerts.map((a) => a.refId).filter(Boolean));
+  const unreadChat = state.chat.filter((m) => !m.mine && !m.deleted
+    && m.at > (read[m.channel ?? "desk"] ?? 0) && !alerted.has(m.id)).length;
+  const unreadAlerts = state.alerts.filter((a) => !a.read).length;
+  return unreadChat + unreadAlerts + Math.max(0, pendingRequests);
+}
+
+/** Reading a chat channel reads its notifications too. */
+export function markChannelRead(state: OfficeState, channel: string, now: number): OfficeState {
+  return {
+    ...state,
+    chatRead: { ...(state.chatRead ?? {}), [channel]: Math.max(state.chatRead?.[channel] ?? 0, now) },
+    alerts: state.alerts.map((a) => a.channel === channel && !a.read ? { ...a, read: true } : a),
+  };
+}
+
+/** Mark-all-read in the center also reads every chat channel. */
+export function markAllNotificationsRead(state: OfficeState, now: number): OfficeState {
+  const chatRead = { ...(state.chatRead ?? {}) };
+  for (const m of state.chat) {
+    const ch = m.channel ?? "desk";
+    chatRead[ch] = Math.max(chatRead[ch] ?? 0, now);
+  }
+  return { ...state, chatRead, alerts: state.alerts.map((a) => ({ ...a, read: true })) };
+}
+
+export function pushAlert(title: string, body?: string,
+  opts?: { kind?: AlertKind; channel?: string; refId?: string; link?: string }) {
+  updateOffice((s) => {
+    // Same notification twice (engine tick, resend) = one entry.
+    if (opts?.refId && s.alerts.some((a) => a.refId === opts.refId)) {
+      return { ...s, notice: { title, body, at: Date.now() } };
+    }
+    return {
+      ...s,
+      alerts: [{ id: uid(), title, body, at: Date.now(), ...opts }, ...s.alerts].slice(0, 60),
+      notice: { title, body, at: Date.now() },
+    };
+  });
 }
 
 /** Identity for this system from the UI snapshot. */

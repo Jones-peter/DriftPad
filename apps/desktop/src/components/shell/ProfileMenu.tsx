@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { DaemonPersistentConfig, UiSnapshotData } from "../../daemonClient";
-import { Mascot } from "../ui/Mascot";
+import { ProfileCard, ProfileEditor } from "./ProfileEditor";
 
 type Presence = "online" | "away" | "busy";
 
@@ -33,15 +34,17 @@ export function ProfileMenu(props: {
   const dnd = settings.dnd_enabled ?? false;
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState({
-    name: "", picture: "", company: "", code: "", dob: "", message: "",
-  });
   const rootRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  // Card/modal render in a portal: the header's backdrop-filter would
+  // otherwise trap fixed/absolute children inside the 54px topbar.
+  const [cardPos, setCardPos] = useState<{ top: number; right: number } | null>(null);
 
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (!rootRef.current?.contains(t) && !cardRef.current?.contains(t)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
     document.addEventListener("mousedown", onDoc);
@@ -59,18 +62,7 @@ export function ProfileMenu(props: {
   const dotTone = dnd || presence === "busy" ? "red" : presence === "away" ? "amber" : "green";
   const initials = name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
-  const openEditor = () => {
-    setDraft({
-      name: settings.profile_name ?? "",
-      picture: settings.profile_picture ?? "",
-      company: settings.profile_company ?? "",
-      code: settings.profile_employee_code ?? "",
-      dob: settings.profile_dob ?? "",
-      message: settings.profile_status_message ?? "",
-    });
-    setOpen(false);
-    setEditing(true);
-  };
+  const openEditor = () => { setOpen(false); setEditing(true); };
 
   return (
     <div className="dp-profile-menu" ref={rootRef}>
@@ -80,7 +72,11 @@ export function ProfileMenu(props: {
         aria-haspopup="menu"
         aria-expanded={open}
         title={`${name} — ${STATUSES.find((s) => s.id === activeStatus)?.label ?? "Available"}`}
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setCardPos({ top: r.bottom + 8, right: Math.max(8, window.innerWidth - r.right) });
+          setOpen((v) => !v);
+        }}
       >
         {settings.profile_picture
           ? <img className="dp-profile-avatar" src={settings.profile_picture} alt="" />
@@ -88,23 +84,18 @@ export function ProfileMenu(props: {
         <span className={`dp-profile-dot dp-profile-dot--${dotTone}`} aria-hidden="true" />
       </button>
 
-      {open && (
-        <div className="dp-profile-card" role="menu" aria-label="Profile and status">
-          <div className="dp-profile-card-head">
-            {settings.profile_picture
-              ? <img className="dp-profile-avatar dp-profile-avatar--lg" src={settings.profile_picture} alt="" />
-              : <span className="dp-profile-avatar dp-profile-avatar--lg dp-profile-avatar--initials">{initials}</span>}
-            <div className="dp-profile-card-meta">
-              <strong>{name}</strong>
-              <small>
-                {[settings.profile_company, settings.profile_employee_code]
-                  .filter(Boolean).join(" · ") || snapshot.config.machine_name}
-              </small>
-              {settings.profile_status_message
-                ? <small className="dp-profile-status-msg">{settings.profile_status_message}</small>
-                : null}
-            </div>
-          </div>
+      {open && cardPos && createPortal(
+        <div className="dp-profile-card" role="menu" aria-label="Profile and status" ref={cardRef}
+          style={{ position: "fixed", top: cardPos.top, right: cardPos.right }}>
+          <ProfileCard compact
+            name={settings.profile_name ?? ""}
+            picture={settings.profile_picture}
+            company={settings.profile_company}
+            code={settings.profile_employee_code}
+            message={settings.profile_status_message}
+            presence={presence}
+            machineName={snapshot.config.machine_name}
+          />
           <div className="dp-profile-status-list">
             {STATUSES.map((s) => (
               <button
@@ -124,79 +115,36 @@ export function ProfileMenu(props: {
           <button type="button" className="dp-profile-edit-btn" onClick={openEditor}>
             Edit profile
           </button>
-        </div>
+        </div>,
+        document.body,
       )}
 
-      {editing && (
-        <div className="dp-profile-overlay" role="dialog" aria-modal="true" aria-label="Edit profile">
-          <div className="dp-profile-popup">
-            <div className="dp-profile-popup-head">
-              {draft.picture
-                ? <img className="dp-avatar dp-avatar--large" src={draft.picture} alt="" />
-                : <Mascot pose="idle" size={56} />}
-              <div>
-                <h3>Edit profile</h3>
-                <p>Every field is optional.</p>
-              </div>
-            </div>
-            <label>Name (optional)
-              <input value={draft.name} maxLength={48} placeholder={snapshot.config.machine_name}
-                onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} />
-            </label>
-            <label>Company
-              <input value={draft.company} maxLength={64} placeholder="Company name"
-                onChange={(e) => setDraft((d) => ({ ...d, company: e.target.value }))} />
-            </label>
-            <div className="dp-profile-popup-grid">
-              <label>Employee code
-                <input value={draft.code} maxLength={32} placeholder="EMP-0000"
-                  onChange={(e) => setDraft((d) => ({ ...d, code: e.target.value }))} />
-              </label>
-              <label>Date of birth
-                <input type="date" value={draft.dob}
-                  onChange={(e) => setDraft((d) => ({ ...d, dob: e.target.value }))} />
-              </label>
-            </div>
-            <label>Status message
-              <input value={draft.message} maxLength={80} placeholder="e.g. In a meeting until 4"
-                onChange={(e) => setDraft((d) => ({ ...d, message: e.target.value }))} />
-            </label>
-            <label>Profile picture
-              <input type="file" accept="image/*" onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                const reader = new FileReader();
-                reader.onload = () => {
-                  const img = new Image();
-                  img.onload = () => {
-                    const canvas = document.createElement("canvas");
-                    canvas.width = 96; canvas.height = 96;
-                    const side = Math.min(img.width, img.height);
-                    canvas.getContext("2d")?.drawImage(
-                      img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
-                    setDraft((d) => ({ ...d, picture: canvas.toDataURL("image/jpeg", 0.82) }));
-                  };
-                  img.src = String(reader.result ?? "");
-                };
-                reader.readAsDataURL(file);
-              }} />
-            </label>
-            <div className="dp-office-row dp-profile-popup-actions">
-              <button type="button" onClick={() => setEditing(false)}>Cancel</button>
-              <button type="button" className="dp-ofc-primary" onClick={() => {
-                save({
-                  profile_name: draft.name.trim(),
-                  profile_picture: draft.picture,
-                  profile_company: draft.company.trim(),
-                  profile_employee_code: draft.code.trim(),
-                  profile_dob: draft.dob,
-                  profile_status_message: draft.message.trim(),
-                });
-                setEditing(false);
-              }}>Save profile</button>
-            </div>
-          </div>
-        </div>
+      {editing && createPortal(
+        <ProfileEditor
+          machineName={snapshot.config.machine_name}
+          initial={{
+            name: settings.profile_name ?? "",
+            picture: settings.profile_picture ?? "",
+            company: settings.profile_company ?? "",
+            code: settings.profile_employee_code ?? "",
+            dob: settings.profile_dob ?? "",
+            message: settings.profile_status_message ?? "",
+            presence,
+          }}
+          onCancel={() => setEditing(false)}
+          onSave={(d) => {
+            save({
+              profile_name: d.name,
+              profile_picture: d.picture,
+              profile_company: d.company,
+              profile_employee_code: d.code,
+              profile_dob: d.dob,
+              profile_status_message: d.message,
+            });
+            setEditing(false);
+          }}
+        />,
+        document.body,
       )}
     </div>
   );

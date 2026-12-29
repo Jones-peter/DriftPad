@@ -21,6 +21,7 @@ import {
 } from "../components/ui/Icons";
 import { DriftpadLogo } from "../components/DriftpadLogo";
 import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
+import { ProfileCard, ProfileEditor } from "../components/shell/ProfileEditor";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -340,13 +341,6 @@ export function SettingsPage({
   const [pluginMessage, setPluginMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [profileName, setProfileName] = useState("");
-  const [profilePicture, setProfilePicture] = useState("");
-  const [profilePresence, setProfilePresence] = useState<"online" | "away" | "busy">("online");
-  const [profileCompany, setProfileCompany] = useState("");
-  const [profileCode, setProfileCode] = useState("");
-  const [profileDob, setProfileDob] = useState("");
-  const [profileMessage, setProfileMessage] = useState("");
   const [resetDone, setResetDone] = useState(false);
 
   const resetToDefaults = () => {
@@ -1018,104 +1012,49 @@ export function SettingsPage({
 
         {showNetworkSummary && (
           <GroupedSection title="Profile & Work Desk">
-            <GroupedRow
-              icon={<GroupedIconBadge tone="teal"><ComputerIcon size={15} /></GroupedIconBadge>}
-              title={snapshot.config.settings.profile_name?.trim() || snapshot.config.machine_name}
-              description={[snapshot.config.settings.profile_company, snapshot.config.settings.profile_employee_code, `Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""}`].filter(Boolean).join(" · ")}
-              trailing={
-                <>
-                  {snapshot.config.settings.profile_picture ? (
-                    <img className="dp-avatar" src={snapshot.config.settings.profile_picture} alt="" />
-                  ) : null}
-                  <ActionButton size="sm" onClick={() => {
-                    setProfileName(snapshot.config.settings.profile_name ?? "");
-                    setProfilePicture(snapshot.config.settings.profile_picture ?? "");
-                    setProfilePresence(snapshot.config.settings.presence_status ?? "online");
-                    setProfileCompany(snapshot.config.settings.profile_company ?? "");
-                    setProfileCode(snapshot.config.settings.profile_employee_code ?? "");
-                    setProfileDob(snapshot.config.settings.profile_dob ?? "");
-                    setProfileMessage(snapshot.config.settings.profile_status_message ?? "");
-                    setProfileOpen(true);
-                  }}>Edit profile</ActionButton>
-                </>
-              }
-            />
+            <div className="dp-settings-pcard">
+              <ProfileCard
+                name={snapshot.config.settings.profile_name ?? ""}
+                picture={snapshot.config.settings.profile_picture}
+                company={snapshot.config.settings.profile_company}
+                code={snapshot.config.settings.profile_employee_code}
+                message={snapshot.config.settings.profile_status_message}
+                presence={snapshot.config.settings.presence_status ?? "online"}
+                machineName={snapshot.config.machine_name}
+              />
+              <ActionButton size="sm" onClick={() => setProfileOpen(true)}>Edit profile</ActionButton>
+            </div>
           </GroupedSection>
         )}
 
         {profileOpen && (
-          <div className="dp-profile-overlay" role="dialog" aria-modal="true" aria-label="Edit profile">
-            <div className="dp-profile-popup">
-              <h3>Edit profile</h3>
-              {profilePicture
-                ? <img className="dp-avatar dp-avatar--large" src={profilePicture} alt="" />
-                : <Mascot pose="idle" size={64} />}
-              <label>Name (optional)
-                <input value={profileName} maxLength={48} placeholder={snapshot.config.machine_name}
-                  onChange={(e) => setProfileName(e.target.value)} />
-              </label>
-              <label>Profile picture
-                <input type="file" accept="image/*" onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  const reader = new FileReader();
-                  reader.onload = () => {
-                    const img = new Image();
-                    img.onload = () => {
-                      const canvas = document.createElement("canvas");
-                      canvas.width = 96; canvas.height = 96;
-                      const side = Math.min(img.width, img.height);
-                      canvas.getContext("2d")?.drawImage(
-                        img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
-                      setProfilePicture(canvas.toDataURL("image/jpeg", 0.82));
-                    };
-                    img.src = String(reader.result ?? "");
-                  };
-                  reader.readAsDataURL(file);
-                }} />
-              </label>
-              <label>Presence
-                <select value={profilePresence}
-                  onChange={(e) => setProfilePresence(e.target.value as "online" | "away" | "busy")}>
-                  <option value="online">Online</option><option value="away">Away</option><option value="busy">Busy</option>
-                </select>
-              </label>
-              <label>Company
-                <input value={profileCompany} maxLength={64} placeholder="Company name"
-                  onChange={(e) => setProfileCompany(e.target.value)} />
-              </label>
-              <div className="dp-profile-popup-grid">
-                <label>Employee code
-                  <input value={profileCode} maxLength={32} placeholder="EMP-0000"
-                    onChange={(e) => setProfileCode(e.target.value)} />
-                </label>
-                <label>Date of birth
-                  <input type="date" value={profileDob}
-                    onChange={(e) => setProfileDob(e.target.value)} />
-                </label>
-              </div>
-              <label>Status message
-                <input value={profileMessage} maxLength={80} placeholder="e.g. In a meeting until 4"
-                  onChange={(e) => setProfileMessage(e.target.value)} />
-              </label>
-              <div className="dp-office-row">
-                <button type="button" onClick={() => setProfileOpen(false)}>Cancel</button>
-                <button type="button" onClick={() => {
-                  onUpdateConfig((cfg) => ({ ...cfg, settings: {
-                    ...cfg.settings,
-                    profile_name: profileName.trim(),
-                    profile_picture: profilePicture,
-                    presence_status: profilePresence,
-                    profile_company: profileCompany.trim(),
-                    profile_employee_code: profileCode.trim(),
-                    profile_dob: profileDob,
-                    profile_status_message: profileMessage.trim(),
-                  } }));
-                  setProfileOpen(false);
-                }}>Save profile</button>
-              </div>
-            </div>
-          </div>
+          <ProfileEditor
+            showPresence
+            machineName={snapshot.config.machine_name}
+            initial={{
+              name: snapshot.config.settings.profile_name ?? "",
+              picture: snapshot.config.settings.profile_picture ?? "",
+              company: snapshot.config.settings.profile_company ?? "",
+              code: snapshot.config.settings.profile_employee_code ?? "",
+              dob: snapshot.config.settings.profile_dob ?? "",
+              message: snapshot.config.settings.profile_status_message ?? "",
+              presence: snapshot.config.settings.presence_status ?? "online",
+            }}
+            onCancel={() => setProfileOpen(false)}
+            onSave={(d) => {
+              onUpdateConfig((cfg) => ({ ...cfg, settings: {
+                ...cfg.settings,
+                profile_name: d.name,
+                profile_picture: d.picture,
+                presence_status: d.presence,
+                profile_company: d.company,
+                profile_employee_code: d.code,
+                profile_dob: d.dob,
+                profile_status_message: d.message,
+              } }));
+              setProfileOpen(false);
+            }}
+          />
         )}
 
         {showNetworkSummary && (

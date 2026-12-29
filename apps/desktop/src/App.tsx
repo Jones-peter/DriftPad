@@ -25,6 +25,7 @@ import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
 import { ProfileMenu } from "./components/shell/ProfileMenu";
 import { NotificationsSidebar } from "./components/shell/NotificationsSidebar";
+import { pushAlert } from "./pages/officeStore";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ApprovalWindow } from "./components/ApprovalWindow";
@@ -590,6 +591,7 @@ function MainApp() {
       setIsLoading(false);
       if (loaded.quic_error) {
         pushToast("error", "QUIC listener error", loaded.quic_error);
+        pushAlert("Connection error", loaded.quic_error, { kind: "system", refId: `quic:${loaded.quic_error}` });
       }
     });
 
@@ -673,6 +675,7 @@ function MainApp() {
         if (!transferFailedToastedRef.current.has(ev.id)) {
           transferFailedToastedRef.current.add(ev.id);
           pushToast("error", "File transfer failed", `${ev.file_name} could not be transferred.`);
+          pushAlert("File transfer failed", `${ev.file_name} could not be transferred.`, { kind: "system" });
         }
       } else {
         transferFailedToastedRef.current.delete(ev.id);
@@ -1125,6 +1128,7 @@ function MainApp() {
             <ReturnHomeIcon size={14} />
             <span>{t("action.panicRelease")}</span>
           </button>
+          <NotificationsSidebar onOpenTab={setActiveTab} onOpenChat={openChat} pendingRequests={pendingPairing ? 1 : 0} />
           <ProfileMenu snapshot={snapshot} onUpdateConfig={updateConfig} />
         </div>
       </div>
@@ -1303,7 +1307,6 @@ function MainApp() {
         version={snapshot.version}
       />
       </div>
-      <NotificationsSidebar onOpenTab={setActiveTab} />
     </div>
   );
 }
