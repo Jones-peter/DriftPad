@@ -68,6 +68,14 @@ describe("deriveIslandState", () => {
     expect(done.title).toContain("Home PC");
   });
 
+  it("chat-channel-only system is not shown as connected", () => {
+    const state = deriveIslandState({
+      pending: null, transfer: null,
+      metrics: [{ ...metric("Home PC"), direction: "office" }],
+    });
+    expect(state.kind).toBe("idle");
+  });
+
   it("idle when nothing is connected", () => {
     expect(
       deriveIslandState({ pending: null, transfer: null, metrics: [] }).kind,

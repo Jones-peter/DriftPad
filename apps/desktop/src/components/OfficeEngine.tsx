@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Mascot } from "./ui/Mascot";
 import { playReminderChime } from "./reminderSound";
 import {
-  drainOfficeEvents, type LivePeerMetric, type UiSnapshotData,
+  drainOfficeEvents, openJoinUrl, type LivePeerMetric, type UiSnapshotData,
 } from "../daemonClient";
 import {
-  advanceReminder, applyOfficeEvent, dueReminder, flushOutbox, getOffice,
+  advanceReminder, applyOfficeEvent, dueReminder, flushOutbox, getOffice, inboundChannel,
   identityFor, pushAlert, sendOffice, updateOffice,
 } from "../pages/officeStore";
 
@@ -69,11 +69,14 @@ export function OfficeEngine(props: {
             continue;
           }
           const notice = applyOfficeEvent(peerId, ev, identityRef.current);
-          if (notice && ev.type === "chat") {
-            // Delivered receipt back to the sender only.
+          if (ev.type === "chat" && inboundChannel(ev.channel, peerId, identityRef.current.myId)) {
+            // Delivered receipt back to the sender only — also for a
+            // duplicate desk copy, so the sender's ticks are honest.
             const ch = String(ev.channel ?? "desk");
             void sendOffice(identityRef.current,
               { type: "chat-delivered", channel: ch, msgId: String(ev.msgId ?? "") }, [peerId]);
+          }
+          if (notice && ev.type === "chat") {
             if (!dndRef.current && tabRef.current !== "chat") {
               onToast("info", notice.title, notice.body);
             }
@@ -204,7 +207,7 @@ export function OfficeEngine(props: {
         showAlertRef.current("Focus done", "Take a break");
       }
     };
-    const id = window.setInterval(tick, 1000);
+    const id = window.setInterval(tick, 5000); // idle-light focus check
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -249,7 +252,7 @@ export function OfficeEngine(props: {
               setAlerts((prev) => prev.filter((x) => x.id !== a.id));
               window.setTimeout(() => showAlertRef.current(a.title, a.body, a.pose, a.link), 10 * 60_000);
             }}>Snooze 10m</button>
-            {a.link && <a className="dp-ofc-primary dp-reminder-join" href={a.link} target="_blank" rel="noreferrer">Join</a>}
+            {a.link && <button type="button" className="dp-ofc-primary dp-reminder-join" onClick={() => void openJoinUrl(a.link!)}>Join</button>}
             <button type="button" className="dp-ofc-primary" onClick={() =>
               setAlerts((prev) => prev.filter((x) => x.id !== a.id))}>Dismiss</button>
           </span>

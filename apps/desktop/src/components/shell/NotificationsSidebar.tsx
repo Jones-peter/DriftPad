@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Mascot } from "../ui/Mascot";
 import { BellIcon, CalendarIcon, CheckSquareIcon, ChatIcon, CloseIcon, NoteIcon } from "../ui/Icons";
+import { openJoinUrl } from "../../daemonClient";
 import { buildUpcoming, markAllNotificationsRead, markChannelRead, unreadNotificationCount, updateOffice, useOfficeState, type AlertItem } from "../../pages/officeStore";
 
 /**
@@ -117,8 +118,8 @@ export function NotificationsSidebar(props: {
                     <small>{u.at === Number.MAX_SAFE_INTEGER ? u.detail
                       : `${new Date(u.at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}${u.detail ? ` · ${u.detail}` : ""}`}</small></span>
                 </button>
-                {u.link && <a className="dp-notif-join" href={u.link} target="_blank" rel="noreferrer"
-                  tabIndex={open ? 0 : -1}>Join</a>}
+                {u.link && <button type="button" className="dp-notif-join" onClick={() => void openJoinUrl(u.link!)}
+                  tabIndex={open ? 0 : -1}>Join</button>}
               </div>
             ))}
           </section>
@@ -149,7 +150,7 @@ export function NotificationsSidebar(props: {
                         <small className="dp-notif-time">{new Date(a.at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</small></span>
                       {!a.read && <i className="dp-notif-dot" />}
                     </button>
-                    {a.link && <a className="dp-notif-join" href={a.link} target="_blank" rel="noreferrer" tabIndex={open ? 0 : -1}>Join</a>}
+                    {a.link && <button type="button" className="dp-notif-join" onClick={() => void openJoinUrl(a.link!)} tabIndex={open ? 0 : -1}>Join</button>}
                   </div>
                 ))}
               </div>

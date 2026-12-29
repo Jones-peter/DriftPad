@@ -18,9 +18,8 @@ export function PeoplePage(props: {
   onOpenChat?: (channel?: string) => void;
   onAddFriend?: () => void;
   pendingPairing?: PendingPairingRequest | null;
-  onConnectPeer?: (peerIdHex: string) => void;
 }) {
-  const { snapshot, liveMetrics, onOpenChat, onAddFriend, pendingPairing, onConnectPeer } = props;
+  const { snapshot, liveMetrics, onOpenChat, onAddFriend, pendingPairing } = props;
   const office = useOfficeState();
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState<"all" | "online" | "teams" | "lists" | "requests">("all");
@@ -46,7 +45,7 @@ export function PeoplePage(props: {
         picture: pr?.picture,
         // Chat connection only — no system details (battery/volume/RTT)
         // here; those belong to mouse/keyboard-connected systems.
-        detail: "Connected for chat · friendly system",
+        detail: "On your network · chat ready",
         lastChatAt: lastChat(m.peer_id_hex),
       });
     }
@@ -59,7 +58,7 @@ export function PeoplePage(props: {
         online: false,
         status: "offline",
         picture: pr?.picture,
-        detail: "Friendly system · remembered, pairs once",
+        detail: "Offline · remembered, messages queue",
         lastChatAt: lastChat(x.peer_id_hex),
       });
     }
@@ -92,7 +91,7 @@ export function PeoplePage(props: {
       <header className="dp-ofc-page-head">
         <div>
           <h2>Friends</h2>
-          <p>Manage your network &amp; teams · friendly systems pair once, no daily re-connect</p>
+          <p>Everyone on your network, ready to chat · pair once, no connect step</p>
         </div>
         <div className="dp-ofc-head-actions">
           <button type="button" className="dp-ofc-primary" onClick={() => onAddFriend?.()}><PlusIcon size={14} /> Add Friend</button>
@@ -105,7 +104,7 @@ export function PeoplePage(props: {
 
       <div className="dp-ofc-tabs">
         <button type="button" className={tab === "all" ? "on" : ""} onClick={() => setTab("all")}>All <b>{people.length}</b></button>
-        <button type="button" className={tab === "online" ? "on" : ""} onClick={() => setTab("online")}>Connected <b>{connectedIds.size}</b></button>
+        <button type="button" className={tab === "online" ? "on" : ""} onClick={() => setTab("online")}>On network <b>{connectedIds.size}</b></button>
         <button type="button" className={tab === "teams" ? "on" : ""} onClick={() => setTab("teams")}>Teams <b>{office.groups.length}</b></button>
         <button type="button" className={tab === "lists" ? "on" : ""} onClick={() => setTab("lists")}>My Lists <b>{office.friendLists.length}</b></button>
         <button type="button" className={tab === "requests" ? "on" : ""} onClick={() => setTab("requests")}>
@@ -120,7 +119,7 @@ export function PeoplePage(props: {
 
       {(tab === "all" || tab === "online") && onlineVisible.length > 0 && (
         <section className="dp-ofc-online-now">
-          <h3>Connected now — {onlineVisible.length}</h3>
+          <h3>On your network now — {onlineVisible.length}</h3>
           <div className="dp-ofc-online-row">
             {onlineVisible.map((person) => (
               <button key={person.id} type="button" className="dp-ofc-online-person"
@@ -147,16 +146,13 @@ export function PeoplePage(props: {
               <button type="button" className="dp-ofc-ghost" onClick={() => onOpenChat?.(`private:${person.id}`)}>
                 <ChatIcon size={14} /> Message
               </button>
-              {!person.online && (
-                <button type="button" className="dp-ofc-ghost" onClick={() => onConnectPeer?.(person.id)}>Connect</button>
-              )}
             </article>
           ))}
           {visible.length === 0 && (
             <div className="dp-ofc-thread-empty">
               <Mascot pose="empty" size={96} />
               <strong>{q ? "No matching friends" : "No one here yet"}</strong>
-              <p>Connect a system once from Discover — it becomes a friendly system here, remembered for chat, tasks and files.</p>
+              <p>Pair a system once from Discover — it appears here automatically, ready for chat, tasks and files.</p>
               <button type="button" className="dp-ofc-primary" onClick={() => onAddFriend?.()}><PlusIcon size={14} /> Add Friend</button>
             </div>
           )}
@@ -273,7 +269,7 @@ export function PeoplePage(props: {
       <section className="dp-ofc-suggest">
         <Mascot pose="connected" size={54} />
         <div><strong>Friendly connect — pair once</strong>
-          <small>Approved systems are remembered for chat, tasks and files. Mouse/keyboard control still asks approval every time.</small></div>
+          <small>Approved systems appear automatically for chat, tasks and files. Mouse/keyboard control still asks approval every time.</small></div>
         <button type="button" className="dp-ofc-ghost" onClick={() => onAddFriend?.()}>Discover</button>
       </section>
     </div>

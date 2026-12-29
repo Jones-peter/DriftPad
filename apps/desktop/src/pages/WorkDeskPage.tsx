@@ -3,6 +3,7 @@ import {
   type DaemonPersistentConfig,
   type LivePeerMetric,
   type UiSnapshotData,
+  openJoinUrl,
 } from "../daemonClient";
 import { Mascot } from "../components/ui/Mascot";
 import { ActivityIcon, BellIcon, BoardIcon, CalendarIcon, CheckSquareIcon, ClockIcon, CloseIcon, DropletIcon, EyeIcon, MusicIcon, NextIcon, NoteIcon, PillIcon, PinIcon, PlayPauseIcon, PlusIcon, PrevIcon, SearchIcon, TargetIcon, TrashIcon, VolumeIcon, WalkIcon, LockIcon, SparklesIcon } from "../components/ui/Icons";
@@ -19,7 +20,7 @@ const ReminderIcon = ({ kind, size = 16 }: { kind?: ReminderKind; size?: number 
   }
 };
 import {
-  buildDaySchedule, buildUpcoming, identityFor, meetingConflicts, monthDayKinds, nextFreeSlot, parseQuickCapture, sendOffice, snoozeReminderAt, uid, updateOffice, useOfficeState,
+  buildDaySchedule, buildSmartDay, buildUpcoming, identityFor, recordAudit, meetingConflicts, monthDayKinds, nextFreeSlot, parseQuickCapture, sendOffice, snoozeReminderAt, uid, updateOffice, useOfficeState,
   REMINDER_PRESETS, type Meeting, type Reminder, type ReminderKind, type ReminderRepeat, type Task,
 } from "./officeStore";
 
@@ -136,7 +137,7 @@ export function WorkDeskPage(props: {
       everyMinutes: reminderRepeat === "interval" ? Math.max(1, reminderEvery) : undefined,
       enabled: true,
       description: reminderDesc.trim() || undefined,
-      link: /^https?:\/\//.test(reminderLink.trim()) ? reminderLink.trim() : undefined,
+      link: /^https:\/\//.test(reminderLink.trim()) ? reminderLink.trim() : undefined,
     };
     setState((st) => ({ ...st, reminders: [...st.reminders, reminder] }));
     setReminderText(""); setReminderDesc(""); setReminderLink(""); setModal(null);
@@ -183,7 +184,7 @@ export function WorkDeskPage(props: {
       id: uid(), title, startAt: new Date(meetingAt).toISOString(),
       durationMin: meetingDuration,
       description: meetingDesc.trim() || undefined,
-      link: /^https?:\/\//.test(meetingLink.trim()) ? meetingLink.trim() : undefined,
+      link: /^https:\/\//.test(meetingLink.trim()) ? meetingLink.trim() : undefined,
       organizer: myName, organizerId: myId,
       inviteeIds: meetingInvitees,
       inviteeNames: meetingInvitees.map(peerName),
@@ -331,6 +332,8 @@ export function WorkDeskPage(props: {
   const dayPlan = today.getHours() >= 17
     ? `Evening summary: ${doneToday} done today, ${inProgress} still open${nextItem ? `, next is ${nextItem.title}` : ""}.`
     : `${meetingsToday} meeting${meetingsToday === 1 ? "" : "s"} today · ${dueToday} task${dueToday === 1 ? "" : "s"} due · ${inProgress} open${nextItem ? ` · next: ${nextItem.title}` : " · all clear"}`;
+  const smartDay = buildSmartDay(state, Date.now());
+  const meetingMode = busyMeeting ?? (state.meetings ?? []).find((m) => m.status !== "cancelled" && m.status !== "declined" && new Date(m.startAt).getTime() - Date.now() <= 10 * 60000 && new Date(m.startAt).getTime() > Date.now());
   const formConflicts = meetingAt
     ? meetingConflicts(state, new Date(meetingAt).getTime(), meetingDuration) : [];
   const toLocalInput = (ms: number) => {
@@ -379,12 +382,6 @@ export function WorkDeskPage(props: {
   useEffect(() => {
     if (state.focusEndsAt && state.focusEndsAt <= Date.now() && focusGuardRef.current) stopFocus();
   }, [state.focusEndsAt, stopFocus]);
-  const openUpcoming = (u: (typeof upcomingItems)[number]) => {
-    const ref = u.id.split(":").slice(1).join(":");
-    if (u.kind === "meeting") setMeetingDetailId(ref);
-    else if (u.kind === "note") setTab("notes");
-    else if (u.at !== Number.MAX_SAFE_INTEGER) selectDay(dayKeyOf(new Date(u.at)));
-  };
   const quickParsed = quickText.trim() ? parseQuickCapture(quickText, Date.now(), selectedDay) : null;
   const submitQuick = () => {
     const q = quickParsed; if (!q) return;
@@ -428,12 +425,7 @@ export function WorkDeskPage(props: {
       <header className="dp-ofc-page-head">
         <div>
           <h2>Work Desk</h2>
-          <p>{today.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })} · your whole day on one calendar — meetings, tasks, reminders &amp; wellbeing</p>
-        </div>
-        <div className="dp-ofc-head-actions">
-          <button type="button" className="dp-ofc-ghost" onClick={() => { setTaskDue(selectedDay); setModal("task"); }}><PlusIcon size={13} /> Task</button>
-          <button type="button" className="dp-ofc-ghost" onClick={() => setModal("reminder")}><PlusIcon size={13} /> Reminder</button>
-          <button type="button" className="dp-ofc-primary" onClick={() => setModal("meeting")}><PlusIcon size={13} /> Meeting</button>
+          <p>{today.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })} · one calm calendar for your day</p>
         </div>
       </header>
 
@@ -466,25 +458,38 @@ export function WorkDeskPage(props: {
         <Mascot pose={focusActive ? "searching" : busyMeeting ? "connected" : "idle"} size={54} />
         <div className="dp-wd-now-text">
           <strong>{availability}</strong>
-          <span>{dayPlan}</span>
+          <span>{smartDay.headline} · {dayPlan}</span>
+          <small className="dp-smartday">{smartDay.nextAction}{smartDay.freeGapMin ? ` · biggest free gap ${smartDay.freeGapMin} min` : ""}{smartDay.overloaded ? " · heavy day" : ""}</small>
           <small>
             <LockIcon size={11} /> Private stays on this system · shared goes to friendly systems only
             {state.outbox.length > 0 ? ` · ${state.outbox.length} queued offline — sends on reconnect` : ""}
           </small>
-          <span className="dp-wd-kpis">
-            <b>{dayItems.filter((i) => i.kind === "meeting").length} meetings today</b>
-            <b>{inProgress} open tasks</b>
-            <b>{state.reminders.filter((r) => r.enabled !== false).length} reminders on</b>
-            <b>{upcomingItems.filter((u) => u.overdue).length} overdue</b>
-          </span>
         </div>
         <div className="dp-wd-now-actions">
           {focusActive
             ? <button type="button" className="dp-ofc-ghost" onClick={stopFocus}>Stop focus {focusLeft !== null ? `${Math.floor(focusLeft / 60)}:${String(focusLeft % 60).padStart(2, "0")}` : ""}</button>
-            : <button type="button" className="dp-ofc-ghost" onClick={() => startFocus(25)}><TargetIcon size={14} /> Focus 25m</button>}
-          {nextItem?.link && <a className="dp-ofc-primary dp-ofc-join" href={nextItem.link} target="_blank" rel="noreferrer">Join next</a>}
+            : <button type="button" className="dp-ofc-ghost" onClick={() => startFocus(smartDay.focusSuggestionMin || 25)}><TargetIcon size={14} /> Focus {smartDay.focusSuggestionMin || 25}m</button>}
+          {nextItem?.link && <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => void openJoinUrl(nextItem.link!)}>Join next</button>}
         </div>
       </section>
+
+      {meetingMode && (
+        <section className="dp-meeting-mode" aria-label="Meeting mode">
+          <Mascot pose="connected" size={44} />
+          <div className="dp-meeting-mode-text">
+            <strong>Meeting mode · {meetingMode.title}</strong>
+            <small>{busyMeeting ? `${Math.max(0, Math.ceil((new Date(meetingMode.startAt).getTime() + meetingMode.durationMin * 60000 - Date.now()) / 60000))} min left` : `starts in ${Math.max(1, Math.ceil((new Date(meetingMode.startAt).getTime() - Date.now()) / 60000))} min`} · notes and action items in one place</small>
+          </div>
+          <textarea aria-label="Meeting notes" placeholder="Notes… lines starting “Action:” become tasks"
+            value={notesDraft[meetingMode.id] ?? meetingMode.notes ?? ""}
+            onChange={(e) => setNotesDraft((d) => ({ ...d, [meetingMode.id]: e.target.value }))} />
+          <span className="dp-meeting-mode-actions">
+            {meetingMode.link && <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => { recordAudit("meeting-join", meetingMode.title); void openJoinUrl(meetingMode.link!); }}>Join</button>}
+            <button type="button" className="dp-ofc-ghost" onClick={() => saveMeetingNotes(meetingMode)}>Save notes</button>
+            <button type="button" className="dp-ofc-ghost" onClick={() => actionsToTasks(meetingMode)}>Actions to tasks</button>
+          </span>
+        </section>
+      )}
 
       <form className="dp-wd-quick" onSubmit={(e) => { e.preventDefault(); submitQuick(); }}>
         <SparklesIcon size={16} />
@@ -571,7 +576,7 @@ export function WorkDeskPage(props: {
                       {task && <input type="checkbox" checked={task.done} aria-label={`Mark ${task.title} done`}
                         onChange={() => toggleTask(task)} />}
                       {meeting && <button type="button" className="dp-ofc-ghost" onClick={() => setMeetingDetailId(meeting.id)}>Details</button>}
-                      {item.link && <a className="dp-ofc-primary dp-ofc-join" href={item.link} target="_blank" rel="noreferrer">Join</a>}
+                      {item.link && <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => void openJoinUrl(item.link!)}>Join</button>}
                       {meeting?.status === "invited" && (<>
                         <button type="button" className="dp-ofc-primary" onClick={() => respondMeeting(meeting, "accepted")}>Accept</button>
                         <button type="button" className="dp-ofc-ghost" onClick={() => respondMeeting(meeting, "declined")}>Decline</button>
@@ -596,29 +601,6 @@ export function WorkDeskPage(props: {
       </section>
 
       <div className="dp-wd-grid3">
-      <section className="dp-ofc-upcoming dp-wd-card">
-        <div className="dp-ofc-reminders-head">
-          <h3 className="dp-ofc-inline-icon"><ClockIcon size={17} /> Upcoming</h3>
-          <small>one place, time order</small>
-        </div>
-        {upcomingItems.length === 0 && (
-          <div className="dp-ofc-notes-empty"><Mascot pose="connected" size={64} />
-            <strong>All clear</strong><span>Add a meeting, task or reminder above.</span></div>
-        )}
-        {upcomingItems.slice(0, 6).map((u) => (
-          <div key={u.id} className={`dp-ofc-upcoming-row${u.overdue ? " overdue" : ""}`}>
-            <span className={`dp-ofc-rem-icon dp-ofc-rem-icon--${u.kind === "meeting" ? "meeting" : u.kind === "task" ? "task" : "custom"}`}>
-              {u.kind === "meeting" ? <CalendarIcon size={16} /> : u.kind === "task" ? <CheckSquareIcon size={16} />
-                : u.kind === "note" ? <NoteIcon size={16} /> : <BellIcon size={16} />}
-            </span>
-            <span className="dp-ofc-rem-text"><strong>{u.title}</strong>
-              <small>{u.at === Number.MAX_SAFE_INTEGER ? u.detail
-                : `${new Date(u.at).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}${u.detail ? ` · ${u.detail}` : ""}${u.overdue ? " · overdue" : ""}`}</small></span>
-            {u.link && <a className="dp-ofc-primary dp-ofc-join" href={u.link} target="_blank" rel="noreferrer">Join</a>}
-            <button type="button" className="dp-ofc-ghost" onClick={() => openUpcoming(u)}>Open</button>
-          </div>
-        ))}
-      </section>
         <section className="dp-ofc-checklist dp-wd-card">
           <div className="dp-wd-card-head">
             <h3 className="dp-ofc-inline-icon"><CheckSquareIcon size={17} /> Tasks</h3>
@@ -668,7 +650,7 @@ export function WorkDeskPage(props: {
             <div key={r.id} className={`dp-ofc-reminder-row${off ? " is-off" : ""}`}>
               <span className={`dp-ofc-rem-icon dp-ofc-rem-icon--${r.kind ?? "custom"}`}><ReminderIcon kind={r.kind ?? "custom"} /></span>
               <span className="dp-ofc-rem-text"><strong>{r.title}</strong><small>{repeatLabel(r)}{off ? " · done/off" : ""}{r.description ? ` · ${r.description}` : ""}</small></span>
-              {r.link && !off && <a className="dp-ofc-primary dp-ofc-join" href={r.link} target="_blank" rel="noreferrer">Join</a>}
+              {r.link && !off && <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => void openJoinUrl(r.link!)}>Join</button>}
               {!off && new Date(r.snoozeUntil ?? r.at).getTime() <= Date.now() + 60_000 &&
                 <button type="button" className="dp-ofc-snooze" onClick={() => snoozeReminder(r.id, 10)}>Snooze 10m</button>}
               <button type="button" role="switch" aria-checked={!off} aria-label={`${r.title} on/off`}
@@ -742,7 +724,7 @@ export function WorkDeskPage(props: {
                   </span>
                   <span className="dp-ofc-meeting-actions">
                     {m.link && m.status !== "cancelled" && (
-                      <a className="dp-ofc-primary dp-ofc-join" href={m.link} target="_blank" rel="noreferrer">Join</a>
+                      <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => void openJoinUrl(m.link!)}>Join</button>
                     )}
                     {m.status === "invited" && (<>
                       <button type="button" className="dp-ofc-primary" onClick={() => respondMeeting(m, "accepted")}>Accept</button>
@@ -763,6 +745,8 @@ export function WorkDeskPage(props: {
           </div>
       </section>
 
+      <details className="dp-wd-more">
+        <summary>More tools — focus, music, clipboard, team board &amp; polls</summary>
       <div className="dp-office-grid dp-ofc-office-grid">
         <section className="dp-office-card">
           <h3 className="dp-ofc-inline-icon"><MusicIcon size={16} /> Focus guard &amp; music</h3>
@@ -837,6 +821,7 @@ export function WorkDeskPage(props: {
           </div>
         </section>
       </div>
+      </details>
       </div>
       </>)}
 
@@ -1103,7 +1088,7 @@ export function WorkDeskPage(props: {
             )}
             <div className="dp-wd-detail-actions">
               {detailMeeting.link && detailMeeting.status !== "cancelled" && (
-                <a className="dp-ofc-primary dp-ofc-join" href={detailMeeting.link} target="_blank" rel="noreferrer">Join</a>)}
+                <button type="button" className="dp-ofc-primary dp-ofc-join" onClick={() => void openJoinUrl(detailMeeting.link!)}>Join</button>)}
               {detailMeeting.status === "invited" && (<>
                 <button type="button" className="dp-ofc-primary" onClick={() => respondMeeting(detailMeeting, "accepted")}>Accept</button>
                 <button type="button" className="dp-ofc-ghost" onClick={() => respondMeeting(detailMeeting, "declined")}>Decline</button>

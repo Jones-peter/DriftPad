@@ -12,9 +12,9 @@ import {
 } from "../daemonClient";
 import { Mascot, type MascotPose } from "./ui/Mascot";
 import {
-  loadOffice, uid, updateOffice, useOfficeState, type OfficeState,
+  liveActivity, loadOffice, uid, updateOffice, useOfficeState, type OfficeState,
 } from "../pages/officeStore";
-import { BatteryIcon, BellIcon, CheckIcon, BoltIcon, CalendarIcon, ChatIcon, ClipboardIcon, ComputerIcon, NextIcon, NoteIcon, PlayPauseIcon, SparklesIcon, TrashIcon } from "./ui/Icons";
+import { BatteryIcon, BellIcon, CheckIcon, BoltIcon, CalendarIcon, ChatIcon, ClipboardIcon, ComputerIcon, NextIcon, NoteIcon, PlayPauseIcon, SparklesIcon, } from "./ui/Icons";
 
 /**
  * Drift Island (`?island=1`): a compact mascot pill overlay at the
@@ -39,6 +39,11 @@ export interface IslandState {
   chips: string[];
 }
 
+/** Control-connected only: a chat/presence (office) link or a
+ *  system merely seen on the network is NOT "connected" here. */
+export const controlConnected = (metrics: LivePeerMetric[]) =>
+  metrics.filter((m) => m.connected && (m.direction ?? "").trim().toLowerCase() !== "office");
+
 export function deriveIslandState(input: {
   pending: PendingPairingRequest | null;
   transfer: TransferProgressEvent | null;
@@ -49,7 +54,7 @@ export function deriveIslandState(input: {
   const ls = input.localStatus;
   if (ls?.battery_percent != null) chips.push(`Battery ${ls.battery_percent}%${ls.charging ? " charging" : ""}`);
   if (ls?.volume_percent != null) chips.push(ls.muted ? "Muted" : `Volume ${ls.volume_percent}%`);
-  for (const m of input.metrics.filter((x) => x.connected)) {
+  for (const m of controlConnected(input.metrics)) {
     const name = m.display_name?.trim() || "System";
     if (m.battery_percent != null) chips.push(`${name} battery ${m.battery_percent}%`);
     if (m.volume_percent != null) chips.push(`${name} volume ${m.muted ? "muted" : `${m.volume_percent}%`}`);
@@ -75,7 +80,7 @@ export function deriveIslandState(input: {
       chips,
     };
   }
-  const connected = input.metrics.filter((m) => m.connected);
+  const connected = controlConnected(input.metrics);
   if (connected.length > 0) {
     const names = connected
       .map((m) => m.display_name?.trim())
@@ -198,8 +203,8 @@ export function DriftIsland() {
     ] : []);
   const [localStatus, setLocalStatus] = useState<SystemStatus | null>(() =>
     devMockName() ? { battery_percent: 82, charging: true, volume_percent: 40, muted: false } : null);
-  const [tab, setTab] = useState<"devices" | "batteries" | "alerts" | "calendar" | "note" | "clipboard">(
-    () => (devMockName() === "batteries" ? "batteries" : devMockName() === "today" ? "calendar" : devMockName() === "note" ? "note" : devMockName() === "clipboard" ? "clipboard" : "devices"));
+  const [tab, setTab] = useState<"devices" | "batteries" | "alerts" | "calendar" | "clipboard">(
+    () => (devMockName() === "batteries" ? "batteries" : devMockName() === "today" ? "calendar" : devMockName() === "clipboard" ? "clipboard" : "devices"));
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 30_000);
@@ -207,7 +212,7 @@ export function DriftIsland() {
   }, []);
   const [expanded, setExpanded] = useState(() => {
     const m = devMockName();
-    return m === "open" || m === "notification" || m === "batteries" || m === "today" || m === "note" || m === "clipboard" || m === "approval" || m === "transfer";
+    return m === "open" || m === "batteries" || m === "today" || m === "note" || m === "clipboard" || m === "approval" || m === "transfer";
   });
   const [revealed, setRevealed] = useState(() => {
     const m = devMockName();
@@ -237,7 +242,7 @@ export function DriftIsland() {
       });
     };
     poll();
-    const id = window.setInterval(poll, 1000);
+    const id = window.setInterval(() => { if (!document.hidden) poll(); }, 2000);
     let unlisten: (() => void) | undefined;
     void subscribeTransferProgress((event) => {
       if (active) setTransfer(event);
@@ -265,7 +270,8 @@ export function DriftIsland() {
   }, [storeNotice]);
   const [, setNowTick] = useState(0);
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick((n) => n + 1), 1000);
+    // Idle-light: 5s tick is plenty for live-activity countdowns.
+    const id = window.setInterval(() => { if (!document.hidden) setNowTick((n) => n + 1); }, 5000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -277,10 +283,14 @@ export function DriftIsland() {
   // Hidden by default: a thin top-edge strip, hover reveals the
   // pill. Approval/transfer auto-reveal expanded (request shows
   // in the notch even when the app is minimised).
-  const urgent = state.kind === "approval" || state.kind === "transfer" || activeNotice !== null || devMockName() === "notification";
+  // A notification only widens the pill (Apple-style) — it never
+  // opens the full panel. Approval/transfer still auto-expand.
+  const urgent = state.kind === "approval" || state.kind === "transfer";
+  const live = !urgent && !activeNotice ? liveActivity(officeState, Date.now()) : null;
+  const noticePill = (activeNotice !== null || devMockName() === "notification") && !urgent;
   const open = urgent || (revealed && expanded);
-  const visible = urgent || revealed;
-  const mode = open ? "open" : visible ? "pill" : "hidden";
+  const visible = urgent || revealed || noticePill || live !== null;
+  const mode = open ? "open" : noticePill || live ? "notice" : visible ? "pill" : "hidden";
   useEffect(() => {
     void import("@tauri-apps/api/core")
       .then(({ invoke }) => invoke("island_set_mode", { mode }))
@@ -311,7 +321,6 @@ export function DriftIsland() {
     return o;
   });
   const [newTask, setNewTask] = useState("");
-  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [clipQuery, setClipQuery] = useState("");
   const [copied, setCopied] = useState<string | null>(null);
   const office = devMockName() ? mockOffice : officeState;
@@ -352,7 +361,7 @@ export function DriftIsland() {
     );
   }
 
-  const connectedPeers = metrics.filter((m) => m.connected);
+  const connectedPeers = controlConnected(metrics);
   const dateLabel = now.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   const timeLabel = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   const battPill = (pct?: number | null) => pct == null ? null : (
@@ -383,18 +392,25 @@ export function DriftIsland() {
     { id: "alerts", label: "Alerts", icon: <BellIcon size={16} />, act: () => setTab("alerts") },
     { id: "calendar", label: "Today", icon: <CalendarIcon size={16} />, act: () => setTab("calendar") },
     { id: "batteries", label: "Batteries", icon: <BatteryIcon size={16} />, act: () => setTab("batteries") },
-    { id: "note", label: "Note", icon: <NoteIcon size={16} />, act: () => setTab("note") },
+    { id: "note", label: "Note", icon: <NoteIcon size={16} />, act: () => openQuickNote() },
   ] as const;
 
   if (!open) {
     return (
       <div className="dp-island-wrap" onMouseLeave={() => { setExpanded(false); if (!urgent) setRevealed(false); }}>
-        <div className={`dp-island dp-island--${state.kind}`} role="status" aria-label={`Drift Island: ${state.title}`}>
+        <div className={`dp-island dp-island--${state.kind}${noticePill ? " dp-island--notice" : ""}`} role="status" aria-label={`Drift Island: ${state.title}`}>
           <button type="button" className="dp-island-main" aria-expanded={false}
-            onClick={() => { setNotice(null); setExpanded(true); }}
-            onMouseEnter={() => setExpanded(true)}>
+            onClick={() => {
+              if (noticePill) {
+                setNotice(null);
+                updateOffice((st) => ({ ...st, notice: null }));
+                openMain("chat");
+              } else setExpanded(true);
+            }}
+            onMouseEnter={() => { if (!noticePill) setExpanded(true); }}>
             <span className="dp-island-mascot"><Mascot pose={state.pose} size={36} /></span>
-            <span className="dp-island-text"><span className="dp-island-title">{state.title}</span></span>
+            <span className="dp-island-text"><span className="dp-island-title">{live ? `${live.title} · ${live.detail}` : state.title}</span>
+              {live && <span className="dp-island-livebar"><i style={{ width: `${Math.round(live.progress * 100)}%` }} /></span>}</span>
             {state.progress !== undefined && <span className="dp-island-pct">{state.progress}%</span>}
             {state.kind === "connected" && <span className="dp-island-dot" aria-hidden="true" />}
           </button>
@@ -478,8 +494,8 @@ export function DriftIsland() {
             {connectedPeers.length === 0 && state.kind !== "approval" && (
               <div className="dp-isl-row">
                 <span className="dp-isl-thumb"><SparklesIcon size={20} /></span>
-                <span className="dp-isl-rowtext"><strong>No systems connected</strong><small>Discover systems on your network</small></span>
-                <button type="button" className="dp-isl-pill" onClick={() => openMain("home")}>Connect</button>
+                <span className="dp-isl-rowtext"><strong>No system connected</strong><small>Systems on your network appear in Discover</small></span>
+                <button type="button" className="dp-isl-pill" onClick={() => openMain("home")}>Discover</button>
               </div>
             )}
           </div>
@@ -512,7 +528,7 @@ export function DriftIsland() {
             <div className="dp-isl-row">
               <span className="dp-isl-thumb"><BellIcon size={20} /></span>
               <span className="dp-isl-rowtext">
-                <strong>{notice ?? "No new notifications"}</strong>
+                <strong>{activeNotice ?? "No new notifications"}</strong>
                 <small>Chat, tasks and health reminders appear here</small>
               </span>
               <button type="button" className="dp-isl-pill" onClick={() => openMain("workdesk")}>Open</button>
@@ -588,43 +604,6 @@ export function DriftIsland() {
             </div>
           </div>
         )}
-
-        {tab === "note" && (() => {
-          const notes = office.noteItems;
-          const active = notes.find((n) => n.id === activeNoteId) ?? notes[0];
-          const saveNote = (body: string) => {
-            if (!active) return;
-            const title = body.split("\n")[0]?.trim().slice(0, 48) || "Untitled note";
-            setOffice({ ...office, noteItems: notes.map((n) => n.id === active.id ? { ...n, body, title, updatedAt: Date.now() } : n) });
-          };
-          return (
-            <div>
-              <div className="dp-isl-notechips">
-                {notes.slice(0, 4).map((n) => (
-                  <button key={n.id} type="button" className={`dp-isl-notechip${active?.id === n.id ? " on" : ""}`}
-                    onClick={() => setActiveNoteId(n.id)}>{n.title}</button>
-                ))}
-                <button type="button" className="dp-isl-notechip add" aria-label="New note" onClick={() => {
-                  const n = { id: uid(), title: "Untitled note", body: "", updatedAt: Date.now() };
-                  setOffice({ ...office, noteItems: [n, ...notes] }); setActiveNoteId(n.id);
-                }}>+</button>
-                <span className="dp-isl-spacer" />
-                <button type="button" className="dp-isl-iconbtn" aria-label="Open quick note window" onClick={openQuickNote}><NoteIcon size={17} /></button>
-                {active && (
-                  <button type="button" className="dp-isl-iconbtn" aria-label="Delete note" onClick={() => {
-                    setOffice({ ...office, noteItems: notes.filter((n) => n.id !== active.id) }); setActiveNoteId(null);
-                  }}><TrashIcon size={17} /></button>
-                )}
-              </div>
-              {active ? (
-                <textarea className="dp-isl-noteeditor" value={active.body} aria-label="Note editor"
-                  placeholder="Write a note…" onChange={(e) => saveNote(e.target.value)} />
-              ) : (
-                <div className="dp-isl-row"><span className="dp-isl-rowtext"><strong>No notes yet</strong><small>Tap + to start one</small></span></div>
-              )}
-            </div>
-          );
-        })()}
 
         {tab === "clipboard" && (
           <div className="dp-isl-rows">

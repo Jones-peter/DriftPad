@@ -5363,3 +5363,195 @@ button.dp-ofc-cal-day.today.selected{box-shadow:0 0 0 3px var(--dp-accent-soft)}
 .dp-profile-save{border:1px solid var(--dp-accent);background:var(--dp-accent);color:#fff}
 .dp-profile-save:hover{background:var(--dp-accent-hover);border-color:var(--dp-accent-hover)}
 @media(prefers-reduced-motion:reduce){.dp-profile-popup--card{animation:none}}
+
+/* ---------- Real-test fixes: fit, chat, island, Work Desk ---------- */
+/* Chat fits the window exactly: no page scrollbar, scroll only
+   inside the conversation list / thread / info panes. */
+.dp-main-scroll{scrollbar-width:thin}
+.dp-ofc-chat{height:100%;min-height:0;padding:.8rem 1rem 1rem;gap:.8rem}
+.dp-ofc-chats,.dp-ofc-thread,.dp-ofc-info{min-height:0;min-width:0}
+.dp-ofc-convlist,.dp-ofc-log,.dp-ofc-info{overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
+.dp-ofc-conv{padding:.55rem .6rem;border:1px solid transparent;box-sizing:border-box}
+.dp-ofc-conv:hover{background:var(--dp-hover)}
+.dp-ofc-conv.on{background:var(--dp-bg-soft);border-color:var(--dp-hairline);box-shadow:none}
+.dp-ofc-conv:focus-visible{outline:none;border-color:var(--dp-hairline);background:var(--dp-bg-soft)}
+.dp-ofc-msg{max-width:min(78%,640px);min-width:0}
+.dp-wa-bubblewrap{max-width:100%}
+.dp-ofc-bubble{overflow-wrap:anywhere;word-break:break-word}
+/* Reaction / actions panel stays inside the thread and clickable. */
+.dp-wa-actions{top:-16px;right:6px;z-index:20;pointer-events:auto}
+.dp-ofc-msg--mine .dp-wa-actions{right:6px;left:auto}
+.dp-wa-bubblewrap:hover .dp-wa-actions,.dp-wa-actions:focus-within{display:inline-flex}
+.dp-wa-menu{top:34px;right:0;z-index:30;max-width:min(240px,80vw)}
+.dp-ofc-msg--mine .dp-wa-menu{right:0;left:auto}
+/* Notification pill: wider, never the full panel. */
+.dp-island--notice{width:392px}
+.dp-island--notice .dp-island-title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+/* Work Desk: calmer, premium spacing; extras tucked away. */
+.dp-wd-bento{gap:1rem}
+.dp-wd-bento .dp-wd-grid3{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dp-wd-bento .dp-wd-meetings{grid-column:span 12;max-height:none}
+.dp-wd-more{grid-column:span 12;border:1px solid var(--dp-hairline);border-radius:14px;background:var(--dp-surface);padding:.8rem 1rem}
+.dp-wd-more>summary{cursor:pointer;font-size:.86rem;font-weight:700;color:var(--dp-secondary);padding:.2rem 0}
+.dp-wd-more .dp-office-grid{margin-top:.8rem;max-height:none;overflow:visible}
+.dp-wd-now{box-shadow:none}
+@media (max-width:900px){.dp-wd-bento .dp-wd-grid3{grid-template-columns:1fr}}
+
+/* Delivery proof, live activity, smart day, meeting mode, privacy */
+.dp-proof-modal{max-width:380px}.dp-proof-text{opacity:.75}.dp-proof-steps{list-style:none;padding:0;display:grid;gap:.5rem}
+.dp-proof-steps li{display:flex;gap:.5rem;align-items:center;opacity:.55}.dp-proof-steps li.done{opacity:1}
+.dp-proof-steps small{margin-left:auto}.dp-proof-note{font-size:.78rem;opacity:.7}
+.dp-island-livebar{display:block;height:3px;border-radius:2px;background:rgba(255,255,255,.25);overflow:hidden;margin-top:2px}
+.dp-island-livebar i{display:block;height:100%;background:#4da3ff;border-radius:2px;transition:width .6s ease}
+.dp-smartday{opacity:.8}.dp-meeting-mode{grid-column:1/-1;display:flex;gap:.8rem;align-items:center;padding:.7rem .9rem;border:1px solid var(--dp-border,#e5e7eb);border-radius:12px;background:var(--dp-surface,#fff)}
+.dp-meeting-mode-text{display:grid;gap:.15rem;min-width:180px}.dp-meeting-mode textarea{flex:1;min-height:44px;resize:vertical}
+.dp-meeting-mode-actions{display:flex;gap:.4rem;flex-wrap:wrap}
+.dp-privacy-lock{position:fixed;inset:0;z-index:200;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.6rem;background:rgba(248,250,252,.92);backdrop-filter:blur(14px);text-align:center;padding:1rem}
+.dp-privacy-lock form{display:flex;gap:.5rem}.dp-privacy-error{color:#dc2626}
+.dp-privacy-panel{display:grid;gap:.6rem;padding:.4rem 0}.dp-privacy-row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+.dp-audit-trail ul{list-style:none;padding:0;display:grid;gap:.25rem;font-size:.8rem}
+.dp-audit-trail li span{opacity:.6;margin-right:.5rem}
+
+/* ---------- Compact input system (one size everywhere) ----------
+   Inputs were oversized/loose with uneven padding across pages.
+   One rule set: 34px tall, 8px radius, .84rem text, neutral focus
+   border + soft ring (no blue border), readable placeholder. */
+.dp-ofc input[type="text"],.dp-ofc input[type="date"],.dp-ofc input[type="time"],
+.dp-ofc input[type="datetime-local"],.dp-ofc input[type="number"],.dp-ofc input[type="password"],
+.dp-ofc input:not([type]),.dp-ofc select,
+.dp-office input[type="text"],.dp-office input:not([type]),.dp-office select,
+.dp-profile-popup--card input,.dp-profile-popup--card select,
+.dp-privacy-row input,.dp-privacy-lock input{
+  box-sizing:border-box;min-height:34px;padding:6px 10px;border:1px solid var(--dp-hairline);
+  border-radius:8px;background:var(--dp-surface);color:var(--dp-ink);
+  font:inherit;font-size:.84rem;line-height:1.35;min-width:0}
+.dp-ofc textarea,.dp-office textarea,.dp-meeting-mode textarea{
+  box-sizing:border-box;padding:7px 10px;border:1px solid var(--dp-hairline);border-radius:8px;
+  background:var(--dp-surface);color:var(--dp-ink);font:inherit;font-size:.84rem;line-height:1.45;min-width:0}
+.dp-ofc input:focus,.dp-ofc select:focus,.dp-ofc textarea:focus,
+.dp-office input:focus,.dp-office select:focus,.dp-office textarea:focus,
+.dp-profile-popup--card input:focus,.dp-profile-popup--card select:focus,
+.dp-privacy-row input:focus,.dp-privacy-lock input:focus{
+  outline:none;border-color:#c3d2e8;box-shadow:0 0 0 3px var(--dp-accent-soft)}
+.dp-ofc input::placeholder,.dp-ofc textarea::placeholder,.dp-office input::placeholder,
+.dp-wd-quick input::placeholder{color:#8494ab;opacity:1}
+.dp-ofc input:disabled,.dp-ofc select:disabled,.dp-ofc textarea:disabled{opacity:.55;cursor:not-allowed}
+.dp-ofc label{font-size:.78rem}
+/* Search bars: same compact height, icon optically centred */
+.dp-ofc-search{padding:0 10px;border-radius:8px;min-height:34px;box-sizing:border-box}
+.dp-ofc-search input{padding:6px 0;font-size:.84rem;min-height:0;border:0;box-shadow:none}
+.dp-ofc-search:focus-within{box-shadow:0 0 0 3px var(--dp-accent-soft);border-color:#c3d2e8}
+.dp-wa-searchbar,.dp-wa-pinnedbar,.dp-wa-composebar{margin:.5rem .8rem 0;padding:.35rem .6rem;border-radius:8px;gap:.45rem}
+.dp-wa-searchbar input{font-size:.84rem;padding:2px 0}
+/* Chat composer: tight bar, 32px actions, no loose margins */
+.dp-ofc-compose{margin:.55rem .8rem .8rem;padding:3px 3px 3px 6px;gap:.25rem;border-radius:10px;min-height:40px;box-sizing:border-box}
+.dp-ofc-compose input{font-size:.87rem;padding:4px 2px;min-height:0;border:0;box-shadow:none}
+.dp-ofc-compose:focus-within{border-color:#c3d2e8;box-shadow:0 0 0 3px var(--dp-accent-soft)}
+.dp-ofc-plus,.dp-ofc-emoji{width:30px;height:30px}
+.dp-ofc-send{width:32px;height:32px;border-radius:8px;box-shadow:none}
+/* Work Desk quick add + forms + modals */
+.dp-wd-quick{padding:4px 4px 4px 10px;gap:.45rem;border-radius:10px;min-height:40px;box-sizing:border-box}
+.dp-wd-quick input{font-size:.85rem;padding:4px 0;min-height:0;border:0;box-shadow:none}
+.dp-wd-quick .dp-ofc-primary{padding:.38rem .85rem;border-radius:8px;box-shadow:none}
+.dp-ofc-primary,.dp-ofc-ghost{padding:.42rem .9rem;border-radius:8px;font-size:.84rem;box-shadow:none}
+.dp-ofc-meeting-form{gap:.55rem}
+.dp-ofc-meeting-form label{gap:.3rem}
+.dp-ofc-addtask{gap:.45rem}
+.dp-ofc-modal{gap:.55rem}
+.dp-ofc-invite-box{padding:3px 6px;border-radius:8px;min-height:34px;box-sizing:border-box}
+.dp-ofc-invite-box>input{min-height:0;padding:.25rem .2rem!important;font-size:.84rem}
+.dp-ofc-chips button,.dp-ofc-tabs button{padding:.3rem .65rem;font-size:.8rem}
+.dp-ofc-newgroup{padding:.45rem;border-radius:8px;font-size:.84rem}
+.dp-profile-popup--card{gap:10px;padding:14px}
+.dp-profile-fields{gap:8px}
+.dp-quicknote input{font-size:1rem}
+.dp-quicknote textarea{padding:9px 10px;border-radius:9px;font-size:.88rem}
+@media (max-width:760px){.dp-ofc-compose{margin:.5rem .55rem .6rem}.dp-ofc-chat{padding:.6rem}}
+/* Borderless inner inputs (search/compose/quick/invite) must not
+   inherit the boxed-input border — that made a double box. */
+.dp-ofc .dp-ofc-search input,.dp-ofc .dp-ofc-compose input,.dp-ofc .dp-wd-quick input,
+.dp-ofc .dp-ofc-invite-box>input,.dp-ofc .dp-wa-searchbar input{
+  border:0;box-shadow:none;background:transparent;min-height:0}
+.dp-ofc .dp-ofc-search input:focus,.dp-ofc .dp-ofc-compose input:focus,
+.dp-ofc .dp-wd-quick input:focus,.dp-ofc .dp-wa-searchbar input:focus{
+  border:0;box-shadow:none;outline:none}
+.dp-wd-bento .dp-wd-quick{grid-column:span 12}
+.dp-wd-bento .dp-wd-now{grid-column:span 12}
+.dp-privacy-panel{padding:.2rem .15rem}
+.dp-privacy-row input{width:170px}
+
+/* ---------- Settings: proper compact (one density) ----------
+   Cards were loose: privacy text flush to the card edge, profile
+   double-card with the Edit button stranded below, tall rows and
+   wide section gaps. One compact density for the whole page:
+   44px rows, .7rem card padding, .85rem section rhythm, flat old
+   look, no blue borders. */
+.dp-ios-settings{grid-template-columns:212px minmax(0,1fr);gap:.9rem;max-width:1080px;padding:.85rem 1rem 1.2rem 1.25rem;box-sizing:border-box}
+.dp-ios-sidebar{top:.85rem;gap:.55rem;padding:.6rem;border-radius:9px}
+.dp-ios-search{min-height:32px;padding:.35rem .65rem .35rem 1.85rem;border-radius:7px;font-size:.83rem;box-sizing:border-box}
+.dp-ios-search-icon{left:.6rem}
+.dp-ios-profile{gap:.55rem;padding:.45rem .55rem;border-radius:8px}
+.dp-ios-avatar{width:34px;height:34px;border-radius:7px}
+.dp-ios-profile-name{font-size:.85rem}
+.dp-ios-profile-sub{font-size:.73rem}
+.dp-ios-nav{gap:.08rem;padding:0}
+.dp-ios-nav-btn{gap:.5rem;padding:.34rem .5rem;border-radius:7px;font-size:.83rem}
+.dp-ios-nav-btn .dp-icon-tile{width:24px;height:24px;border-radius:6px}
+.dp-settings-head{top:-.85rem;margin:-.85rem 0 .75rem;padding:.85rem 0 .55rem;gap:.75rem}
+.dp-settings-head .dp-page-heading{font-size:1.18rem;line-height:1.2}
+.dp-settings-head .dp-settings-subtitle{margin:.1rem 0 0;font-size:.8rem}
+.dp-ios-detail .dp-group{margin-bottom:.9rem}
+.dp-ios-detail .dp-group-header{padding:0 .15rem .32rem}
+.dp-ios-detail .dp-group-title{font-size:.68rem;letter-spacing:.06em}
+.dp-ios-detail .dp-group-surface{border-radius:9px;overflow:hidden}
+.dp-ios-detail .dp-row{gap:.65rem;padding:.48rem .75rem;min-height:44px;box-sizing:border-box}
+.dp-ios-detail .dp-row-left{gap:.55rem;min-width:0}
+.dp-ios-detail .dp-row-text{min-width:0}
+.dp-ios-detail .dp-icon-tile{width:26px;height:26px;border-radius:6px;flex:none}
+.dp-ios-detail .dp-row-title{font-size:.86rem;line-height:1.3}
+.dp-ios-detail .dp-row-desc{font-size:.76rem;line-height:1.35;margin-top:1px}
+.dp-ios-detail .dp-row + .dp-row::before{left:2.95rem}
+.dp-ios-detail .dp-row-right{gap:.45rem;flex:none;font-size:.82rem}
+.dp-ios-select{font-size:.84rem;padding:.2rem 0}
+.dp-ios-slider{width:128px}
+.dp-ios-slider::-webkit-slider-thumb{width:18px;height:18px}
+.dp-ios-slider::-moz-range-thumb{width:18px;height:18px}
+.dp-ios-value{min-width:44px;font-size:.82rem}
+.dp-ios-action{font-size:.84rem;padding:.2rem 0}
+.dp-settings-subhead{padding:.5rem .75rem .3rem;font-size:.7rem}
+/* Privacy panel: real padding, text never touches the card edge */
+.dp-privacy-panel{gap:.55rem;padding:.65rem .75rem;box-sizing:border-box}
+.dp-privacy-panel>p{margin:0;font-size:.84rem;line-height:1.45;color:var(--dp-secondary)}
+.dp-privacy-row{gap:.45rem}
+.dp-privacy-row input{width:180px}
+.dp-privacy-row .dp-ofc-primary,.dp-privacy-row>button{min-height:34px;padding:.4rem .8rem;border-radius:8px;font-size:.83rem;box-sizing:border-box}
+.dp-privacy-row>button:not(.dp-ofc-primary){appearance:none;border:1px solid var(--dp-hairline);background:var(--dp-surface);color:var(--dp-ink);font:inherit;font-weight:620;cursor:pointer}
+.dp-privacy-row>button:not(.dp-ofc-primary):hover{background:var(--dp-hover)}
+.dp-privacy-row select{min-height:34px;padding:6px 8px;border:1px solid var(--dp-hairline);border-radius:8px;background:var(--dp-surface);color:var(--dp-ink);font:inherit;font-size:.84rem}
+.dp-privacy-panel>small{font-size:.76rem;color:var(--dp-muted)}
+.dp-audit-trail{display:grid;gap:.3rem;padding-top:.55rem;border-top:1px solid var(--dp-hairline)}
+.dp-audit-trail strong{font-size:.8rem}
+.dp-audit-trail ul{gap:.18rem;font-size:.76rem;margin:0}
+.dp-audit-trail small{font-size:.72rem;color:var(--dp-muted)}
+/* Profile: one flat card, Edit inline — no double card, no stranded button */
+.dp-settings-pcard{flex-direction:row;align-items:center;gap:.65rem;padding:.55rem .65rem;box-sizing:border-box}
+.dp-settings-pcard .dp-pcard{flex:1;min-width:0;width:auto;border:0;border-radius:0;box-shadow:none;background:transparent}
+.dp-settings-pcard .dp-pcard-body{padding:.15rem .1rem;gap:.65rem}
+.dp-settings-pcard .dp-pcard-avatar{width:44px;height:44px}
+.dp-settings-pcard>button{flex:none;align-self:center}
+.dp-diag-pre{margin-top:.6rem;padding:.65rem .75rem}
+@media (max-width:900px){
+  .dp-ios-settings{grid-template-columns:minmax(0,1fr);padding:.75rem .8rem 1.1rem}
+  .dp-settings-head{top:-.75rem;margin-top:-.75rem;padding-top:.75rem}
+  .dp-settings-pcard{flex-wrap:wrap}
+}
+/* Privacy panel one-row on wide cards: text left, controls right */
+@media (min-width:761px){
+  .dp-privacy-panel{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:1rem}
+  .dp-privacy-panel>p{max-width:46ch}
+  .dp-privacy-panel>small,.dp-audit-trail{grid-column:1/-1}
+  .dp-privacy-row{flex-wrap:nowrap}
+  .dp-privacy-row input{width:160px}
+}
+.dp-backup-restore{display:inline-flex;align-items:center;gap:.5rem;font-size:.84rem;cursor:pointer}
+.dp-backup-restore input{max-width:220px;font-size:.8rem}

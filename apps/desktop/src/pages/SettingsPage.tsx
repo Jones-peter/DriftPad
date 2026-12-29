@@ -22,6 +22,7 @@ import {
 import { DriftpadLogo } from "../components/DriftpadLogo";
 import { Mascot, MASCOT_SIZE } from "../components/ui/Mascot";
 import { ProfileCard, ProfileEditor } from "../components/shell/ProfileEditor";
+import { PrivacyPanel } from "../components/shell/PrivacyLock";
 import { NoticeBanner } from "../components/ui/NoticeBanner";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
@@ -1010,6 +1011,11 @@ export function SettingsPage({
           </div>
         )}
 
+        {showNetworkSummary && (
+          <GroupedSection title="Privacy lock & audit">
+            <PrivacyPanel />
+          </GroupedSection>
+        )}
         {showNetworkSummary && (
           <GroupedSection title="Profile & Work Desk">
             <div className="dp-settings-pcard">
