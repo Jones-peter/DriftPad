@@ -182,6 +182,7 @@ pub struct MonitorSummary {
 /// Structured response returned by the daemon over local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     /// Request rejected due to invalid bearer token.
     Unauthorized,
@@ -240,6 +241,9 @@ pub enum IpcResponse {
         /// `"get-connected"`); `"connect"` until the UI pushes one.
         #[serde(default = "default_discover_mode")]
         discover_mode: String,
+        /// This system's stable peer id (hex) — Work Desk identity.
+        #[serde(default)]
+        local_peer_id_hex: String,
     },
     /// Local monitor list.
     Monitors {
@@ -858,6 +862,7 @@ impl DaemonIpcState {
                     quic_error,
                     health: self.health(),
                     discover_mode: self.discover_mode(),
+                    local_peer_id_hex: self.local_peer_id_hex.clone(),
                 }
             }
             DaemonCommand::SetDiscoverMode { mode } => {

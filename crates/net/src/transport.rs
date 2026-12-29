@@ -54,6 +54,12 @@ pub const PREVIEW_STREAM_PREFACE: &[u8; 2] = b"P1";
 /// Old peers drop the unknown preface harmlessly, so status
 /// sharing never disturbs an older peer's session.
 pub const STATUS_STREAM_PREFACE: &[u8; 2] = b"B1";
+/// Local-office stream preface (`O1`): one bounded UTF-8 JSON
+/// office event (chat/status/shared task/poll) per stream, only
+/// between already-approved connected peers. Old peers drop it.
+pub const OFFICE_STREAM_PREFACE: &[u8; 2] = b"O1";
+/// Hard cap for one office event JSON payload.
+pub const MAX_OFFICE_EVENT_BYTES: usize = 64 * 1024;
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
 const PAIRING_STREAM_PREFACE: &[u8; 2] = &driftpad_protocol::PAIRING_STREAM_PREFACE;
 const CONTROL_STREAM_PRIORITY: i32 = 100;
@@ -827,6 +833,8 @@ pub enum PeerDataEvent {
     Preview(PreviewFrame),
     /// Incoming battery/volume status (`b"B1"`, already decoded).
     SystemStatus(SystemStatus),
+    /// Incoming local-office JSON event (`b"O1"`, bounded).
+    Office(String),
 }
 
 /// Cloneable handle to the QUIC connection's background data lanes (clipboard + file streams),
@@ -957,6 +965,31 @@ impl PeerDataChannel {
         Ok(())
     }
 
+    /// Sends one bounded local-office JSON event (`O1`).
+    ///
+    /// # Errors
+    /// Returns [`NetError`] if oversized or transmission fails.
+    pub async fn send_office(&self, json: &str) -> Result<(), NetError> {
+        if json.len() > MAX_OFFICE_EVENT_BYTES {
+            return Err(NetError::Quic("office event too large".to_owned()));
+        }
+        let mut send = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open office stream failed: {e}")))?
+            .0;
+        let _ = send.set_priority(CLIPBOARD_STREAM_PRIORITY);
+        send.write_all(OFFICE_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("office preface write failed: {e}")))?;
+        send.write_all(json.as_bytes())
+            .await
+            .map_err(|e| NetError::Quic(format!("office write failed: {e}")))?;
+        let _ = send.finish();
+        Ok(())
+    }
+
     /// Accepts the next inbound clipboard uni-stream or file transfer bi-stream concurrently.
     ///
     /// # Errors
@@ -996,6 +1029,14 @@ impl PeerDataChannel {
                                 && let Ok(status) = SystemStatus::decode(&raw)
                             {
                                 return Ok(PeerDataEvent::SystemStatus(status));
+                            }
+                            continue;
+                        }
+                        if &preface == OFFICE_STREAM_PREFACE {
+                            if let Ok(raw) = recv.read_to_end(MAX_OFFICE_EVENT_BYTES).await
+                                && let Ok(json) = String::from_utf8(raw)
+                            {
+                                return Ok(PeerDataEvent::Office(json));
                             }
                             continue;
                         }

@@ -27,7 +27,7 @@ pub use clipboard::{
     ClipboardBackend, ClipboardChange, FakeClipboardBackend, NativeClipboardBackend,
     hash_clipboard_files, hash_clipboard_payload,
 };
-pub use drag_source::{drag_source_supported, foreground_drag_files};
+pub use drag_source::{drag_source_supported, foreground_drag_files, foreground_is_file_manager};
 pub use fake::{FakePlatform, InjectedRecord};
 pub use ipc::{
     IpcEndpointConfig, LocalIpcListener, LocalIpcStream, MAX_IPC_LINE_BYTES, connect_local_ipc,
@@ -52,7 +52,7 @@ pub use preview::{
     capture_preview_thumbnail,
 };
 pub use support_matrix::{DisplaySessionKind, PlatformSupportReport, probe_current_session};
-pub use system_status::local_system_status;
+pub use system_status::{local_system_status, media_control};
 pub use windows_service::{ServicePrivilegeReport, probe_service_privilege};
 
 /// Fixed-size, zero-heap local input event emitted by OS capture hooks.

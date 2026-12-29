@@ -1,0 +1,495 @@
+import { useSyncExternalStore } from "react";
+import { sendOfficeEvent } from "../daemonClient";
+
+/**
+ * Central Work Desk store — the single owner of chat / groups /
+ * tasks / reminders / notes / presence state.
+ *
+ * Identity is the stable peer id (hex), never the display name:
+ * private channels are `private:<peerId>`, groups carry member
+ * peer ids, and inbound events are attributed to the peer id the
+ * backend reports for the session — a peer cannot impersonate
+ * another by claiming a name. Private/group events are sent only
+ * to their member peers (targeted send), never broadcast.
+ *
+ * The main window drains the backend inbox once (App-level engine)
+ * and applies every event here, so nothing is lost when a page is
+ * not open. Other windows (island, quick note) sync through the
+ * `storage` event and re-read before writing, so a stale window
+ * cannot overwrite newer state.
+ */
+
+export interface ChatAttachment { name: string; size: number; mime: string; dataUrl?: string }
+export interface ChatMsg {
+  id: string; from: string; fromId?: string; text: string; at: number; mine?: boolean; channel?: string;
+  replyTo?: { id: string; from: string; text: string };
+  /** emoji -> peer ids (legacy entries may hold display names). */
+  reactions?: Record<string, string[]>;
+  pinned?: boolean; starred?: boolean;
+  edited?: boolean; deleted?: boolean; forwarded?: boolean;
+  attachment?: ChatAttachment; voice?: { dataUrl: string; duration: number };
+  /** Peer ids (legacy entries may hold display names). */
+  readBy?: string[]; deliveredBy?: string[];
+  /** True while queued in the outbox (peer offline). */
+  queued?: boolean;
+}
+export interface Group { id: string; name: string; members: string[]; memberIds?: string[] }
+export interface Task {
+  id: string; title: string; done: boolean; shared?: boolean; owner?: string; ownerId?: string;
+  priority?: "low" | "medium" | "high"; due?: string; assignee?: string; assigneeId?: string;
+  completedAt?: number;
+}
+export type ReminderKind = "water" | "stand" | "eye" | "stretch" | "medicine" | "meeting" | "task" | "custom";
+export type ReminderRepeat = "none" | "interval" | "daily" | "weekdays" | "weekly";
+export interface Reminder {
+  id: string; title: string; at: string;
+  kind?: ReminderKind; repeat?: ReminderRepeat;
+  everyMinutes?: number; enabled?: boolean; snoozeUntil?: string;
+}
+export const REMINDER_PRESETS: Array<{ kind: ReminderKind; label: string; title: string; repeat: ReminderRepeat; everyMinutes?: number }> = [
+  { kind: "water", label: "Water", title: "Drink water", repeat: "interval", everyMinutes: 60 },
+  { kind: "stand", label: "Stand", title: "Stand up & walk", repeat: "interval", everyMinutes: 45 },
+  { kind: "eye", label: "Eye break", title: "Eye break — look 20 ft away, 20 sec", repeat: "interval", everyMinutes: 20 },
+  { kind: "stretch", label: "Stretch", title: "Stretch neck, shoulders & back", repeat: "interval", everyMinutes: 90 },
+  { kind: "medicine", label: "Medicine", title: "Take medicine", repeat: "daily" },
+  { kind: "meeting", label: "Meeting", title: "Meeting starts soon", repeat: "none" },
+  { kind: "task", label: "Task", title: "Task due", repeat: "none" },
+  { kind: "custom", label: "Custom", title: "", repeat: "none" },
+];
+export interface NoteItem { id: string; title: string; body: string; pinned?: boolean; updatedAt: number }
+export interface CalEvent { id: string; title: string; date: string }
+export interface PresenceInfo { name: string; status: "online" | "away" | "busy"; picture?: string; at: number }
+export interface FriendList { id: string; name: string; memberIds: string[] }
+export interface OutboxItem { id: string; peerId: string; json: string; at: number; msgId?: string }
+export interface AlertItem { id: string; title: string; body?: string; at: number }
+export interface OfficeState {
+  chat: ChatMsg[]; groups: Group[]; notes: string; noteItems: NoteItem[]; tasks: Task[];
+  reminders: Reminder[]; events: CalEvent[]; board: string; boardAt?: number; boardFrom?: string;
+  poll: { id?: string; question: string; options: string[]; votes: Record<string, number>; votesBy?: Record<string, string>; myVote?: string } | null;
+  clipboardHistory: string[]; chatRead?: Record<string, number>;
+  presence: Record<string, PresenceInfo>;
+  friendLists: FriendList[];
+  outbox: OutboxItem[];
+  alerts: AlertItem[];
+  focusEndsAt?: number | null;
+  /** Latest island notice (chat/health/reminder), auto-expires. */
+  notice?: { title: string; body?: string; at: number } | null;
+  typing?: Record<string, { peerId: string; name: string; until: number }>;
+}
+export const OFFICE_KEY = "driftpad.office.v1";
+export const emptyOffice: OfficeState = {
+  chat: [], groups: [], notes: "", noteItems: [], tasks: [], reminders: [], events: [],
+  board: "", poll: null, clipboardHistory: [], presence: {}, friendLists: [], outbox: [], alerts: [],
+};
+export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+/** Dev-only populated preview (?officeMock=1) for reference screenshots. */
+function devOfficeSeed(): OfficeState | null {
+  if (!import.meta.env.DEV || typeof window === "undefined") return null;
+  if (new URLSearchParams(window.location.search).get("officeMock") !== "1") return null;
+  const now = Date.now(); const today = new Date().toISOString().slice(0, 10);
+  const seed: OfficeState = {
+    ...emptyOffice,
+    chat: [
+      { id: "m1", from: "Priya Nair", fromId: "peer-priya", text: "Hi team. The updated Q2 roadmap is ready for review. Can everyone check the deck before 3 PM?", at: now - 11 * 60000, channel: "group:product", pinned: true },
+      { id: "m2", from: "Jones Peter", fromId: "peer-me", text: "On it! Reviewed the slides — great progress on the metrics section.", at: now - 8 * 60000, mine: true, channel: "group:product", starred: true, reactions: { "❤️": ["peer-priya"], "👍": ["peer-alex", "peer-sarah"] }, readBy: ["peer-priya", "peer-alex"], deliveredBy: ["peer-priya", "peer-alex", "peer-sarah"] },
+      { id: "m3", from: "Alex Morgan", fromId: "peer-alex", text: "I've added the new enterprise dashboard screens — file attached.", at: now - 6 * 60000, channel: "group:product", attachment: { name: "dashboard-screens.pdf", size: 18432, mime: "application/pdf" } },
+      { id: "m4", from: "Priya Nair", fromId: "peer-priya", text: "Perfect, thank you! Let's finalize in today's standup.", at: now - 4 * 60000, channel: "group:product", replyTo: { id: "m1", from: "Priya Nair", text: "Hi team. The updated Q2 roadmap is ready for review." } },
+      { id: "m5", from: "Priya Nair", fromId: "peer-priya", text: "That works! Let's sync at 3 PM", at: now - 21 * 60000, channel: "private:peer-priya" },
+      { id: "m6", from: "Alex Morgan", fromId: "peer-alex", text: "Sent the design files", at: now - 55 * 60000, channel: "private:peer-alex" },
+    ],
+    groups: [
+      { id: "product", name: "Product Team", members: ["Jones Peter", "Priya Nair", "Alex Morgan", "Sarah Chen", "Raj Patel"], memberIds: ["peer-me", "peer-priya", "peer-alex", "peer-sarah", "peer-raj"] },
+      { id: "design", name: "Design Guild", members: ["Jones Peter", "Priya Nair", "Emma Wilson"], memberIds: ["peer-me", "peer-priya", "peer-emma"] },
+    ],
+    noteItems: [
+      { id: "n1", title: "Standup notes", body: "Roadmap review at 3 PM.\nFinalize the Q2 deck and share updates with the team.", pinned: true, updatedAt: now - 3600000 },
+      { id: "n2", title: "Ideas for DriftPad", body: "Quick note from the island.\nClipboard history polish.", updatedAt: now - 7200000 },
+    ],
+    tasks: [
+      { id: "t1", title: "Finalize Q2 deck", done: true, shared: true, owner: "Priya Nair", priority: "high", due: today, assignee: "Jones Peter", completedAt: now - 3600000 },
+      { id: "t2", title: "Review client feedback", done: true, shared: true, owner: "Alex Morgan", priority: "medium", due: today, completedAt: now - 7200000 },
+      { id: "t3", title: "Team standup notes", done: false, shared: true, owner: "Jones Peter", priority: "medium", due: today },
+      { id: "t4", title: "Submit expense report", done: false, priority: "low", due: today },
+      { id: "t5", title: "Prepare demo for client", done: false, shared: true, owner: "Sarah Chen", priority: "high" },
+      { id: "t6", title: "Water the plants", done: false, priority: "low" },
+      { id: "t7", title: "Update DriftPad docs", done: true, priority: "medium", completedAt: now - 86400000 },
+    ],
+    reminders: [
+      { id: "r1", kind: "meeting", title: "Q2 Review in 15 min", at: new Date(now + 15 * 60000).toISOString(), repeat: "none", enabled: true },
+      { id: "r2", kind: "eye", title: "Eye break — look 20 ft away, 20 sec", at: new Date(now + 20 * 60000).toISOString(), repeat: "interval", everyMinutes: 20, enabled: true },
+      { id: "r3", kind: "medicine", title: "Take medicine", at: new Date(now + 180 * 60000).toISOString(), repeat: "daily", enabled: true },
+      { id: "r4", kind: "task", title: "Call with Alex at 3:00 PM", at: new Date(now + 120 * 60000).toISOString(), repeat: "weekdays", enabled: true },
+    ],
+    events: [{ id: "e1", title: "Product standup", date: today }],
+    presence: {
+      "peer-priya": { name: "Priya Nair", status: "online", at: now },
+      "peer-alex": { name: "Alex Morgan", status: "away", at: now },
+      "peer-sarah": { name: "Sarah Chen", status: "busy", at: now },
+    },
+    chatRead: { "group:product": now },
+    typing: { "group:product": { peerId: "peer-sarah", name: "Sarah Chen", until: now + 600_000 } },
+  };
+  return seed;
+}
+
+function parseOffice(raw: string | null): OfficeState {
+  if (!raw) return emptyOffice;
+  try {
+    const parsed = { ...emptyOffice, ...(JSON.parse(raw) as OfficeState) };
+    if ((!parsed.noteItems || parsed.noteItems.length === 0) && parsed.notes?.trim()) {
+      parsed.noteItems = [{ id: "legacy-note", title: "My note", body: parsed.notes, updatedAt: Date.now() }];
+    }
+    return parsed;
+  } catch { return emptyOffice; }
+}
+
+export function loadOffice(): OfficeState {
+  const seed = devOfficeSeed(); if (seed) return seed;
+  try { return parseOffice(localStorage.getItem(OFFICE_KEY)); } catch { return emptyOffice; }
+}
+
+/** Persist, pruning inline media oldest-first if storage is full. */
+export function saveOffice(s: OfficeState): boolean {
+  try { localStorage.setItem(OFFICE_KEY, JSON.stringify(s)); return true; } catch { /* prune below */ }
+  const pruned: OfficeState = {
+    ...s,
+    chat: s.chat.map((m) => ({
+      ...m,
+      attachment: m.attachment ? { ...m.attachment, dataUrl: undefined } : undefined,
+      voice: undefined,
+    })),
+    presence: Object.fromEntries(Object.entries(s.presence).map(([k, v]) => [k, { ...v, picture: undefined }])),
+  };
+  try { localStorage.setItem(OFFICE_KEY, JSON.stringify(pruned)); return true; } catch { return false; }
+}
+
+// ---- central store -------------------------------------------------------
+
+let current: OfficeState = loadOffice();
+let lastRaw: string | null = null;
+try { lastRaw = localStorage.getItem(OFFICE_KEY); } catch { /* ignore */ }
+const listeners = new Set<() => void>();
+const isMock = () => devOfficeSeed() !== null;
+
+function emit() { listeners.forEach((fn) => fn()); }
+
+/** Adopt newer state written by another window, if any. */
+function syncFromStorage() {
+  if (isMock()) return;
+  try {
+    const raw = localStorage.getItem(OFFICE_KEY);
+    if (raw && raw !== lastRaw) {
+      lastRaw = raw;
+      current = parseOffice(raw);
+      emit();
+    }
+  } catch { /* ignore */ }
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => { if (e.key === OFFICE_KEY) syncFromStorage(); });
+}
+
+export function getOffice(): OfficeState { return current; }
+
+export function updateOffice(fn: (s: OfficeState) => OfficeState): OfficeState {
+  syncFromStorage(); // never overwrite a newer window's state
+  const next = fn(current);
+  if (next === current) return current;
+  current = next;
+  if (!isMock()) {
+    saveOffice(next);
+    try { lastRaw = localStorage.getItem(OFFICE_KEY); } catch { /* ignore */ }
+  }
+  emit();
+  return current;
+}
+
+export function useOfficeState(): OfficeState {
+  return useSyncExternalStore(
+    (cb) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
+    () => current,
+    () => current,
+  );
+}
+
+// ---- identity / addressing ----------------------------------------------
+
+export interface OfficeIdentity { myId: string; myName: string }
+
+/** Peer ids an event for `channel` must go to (null = desk broadcast). */
+export function channelTargets(channel: string, state: OfficeState, myId: string): string[] | null {
+  if (channel === "desk") return null;
+  if (channel.startsWith("private:")) {
+    const peer = channel.slice("private:".length);
+    // Legacy name-based channel: cannot target safely; caller maps it.
+    return peer && !peer.includes("|") ? [peer] : [];
+  }
+  if (channel.startsWith("group:")) {
+    const g = state.groups.find((x) => `group:${x.id}` === channel);
+    return (g?.memberIds ?? []).filter((id) => id !== myId);
+  }
+  return [];
+}
+
+const EPHEMERAL = new Set(["typing", "chat-read", "chat-delivered", "presence"]);
+
+/**
+ * Send an office event. `targets` null = broadcast to the desk;
+ * otherwise only those peers receive it. Offline peers get the
+ * event queued in the outbox (except ephemeral events) and it is
+ * flushed when they reconnect — nothing is silently lost.
+ * Returns how many peers it reached immediately.
+ */
+export async function sendOffice(
+  identity: OfficeIdentity,
+  event: Record<string, unknown>,
+  targets: string[] | null,
+  msgId?: string,
+): Promise<number> {
+  const json = JSON.stringify({ ...event, fromName: identity.myName, fromId: identity.myId, at: Date.now() });
+  if (targets === null) {
+    const n = await sendOfficeEvent(json);
+    if (n === 0 && !EPHEMERAL.has(String(event.type))) {
+      // Nobody connected: queue per known friendly peer is unknown
+      // here; queue as desk item flushed to whoever connects next.
+      updateOffice((s) => ({ ...s, outbox: [...s.outbox.slice(-99), { id: uid(), peerId: "*", json, at: Date.now(), msgId }] }));
+    }
+    return n;
+  }
+  let reached = 0;
+  for (const peerId of targets) {
+    const n = await sendOfficeEvent(json, peerId);
+    if (n > 0) reached += 1;
+    else if (!EPHEMERAL.has(String(event.type))) {
+      updateOffice((s) => s.outbox.some((o) => o.peerId === peerId && o.json === json)
+        ? s
+        : { ...s, outbox: [...s.outbox.slice(-99), { id: uid(), peerId, json, at: Date.now(), msgId }] });
+    }
+  }
+  return reached;
+}
+
+/** Flush queued events to peers that are connected now. */
+export async function flushOutbox(connectedPeerIds: string[]): Promise<void> {
+  const state = getOffice();
+  if (state.outbox.length === 0 || connectedPeerIds.length === 0) return;
+  const remaining: OutboxItem[] = [];
+  const sentMsgIds = new Set<string>();
+  for (const item of state.outbox) {
+    if (item.peerId === "*") {
+      const n = await sendOfficeEvent(item.json);
+      if (n > 0) { if (item.msgId) sentMsgIds.add(item.msgId); continue; }
+      remaining.push(item);
+    } else if (connectedPeerIds.includes(item.peerId)) {
+      const n = await sendOfficeEvent(item.json, item.peerId);
+      if (n > 0) { if (item.msgId) sentMsgIds.add(item.msgId); continue; }
+      remaining.push(item);
+    } else remaining.push(item);
+  }
+  if (remaining.length !== state.outbox.length) {
+    updateOffice((s) => ({
+      ...s,
+      outbox: remaining,
+      chat: s.chat.map((m) => sentMsgIds.has(m.id) ? { ...m, queued: false } : m),
+    }));
+  }
+}
+
+// ---- inbound event application -------------------------------------------
+
+export interface OfficeNotice { title: string; body?: string; kind: "chat" | "task" | "poll" | "board" | "group" }
+
+function displayName(state: OfficeState, peerId: string, claimed?: unknown): string {
+  return state.presence[peerId]?.name
+    || (typeof claimed === "string" && claimed.trim() ? claimed.trim().slice(0, 64) : "System");
+}
+
+/**
+ * Apply one inbound event from `peerId` (backend-attributed).
+ * Returns a notice for toast/island, or null. Events for channels
+ * we are not a member of are dropped — and with targeted sending
+ * they are never delivered to non-members in the first place.
+ */
+export function applyOfficeEvent(
+  peerId: string,
+  ev: Record<string, unknown>,
+  identity: OfficeIdentity,
+): OfficeNotice | null {
+  if (!peerId || peerId === identity.myId) return null;
+  const type = String(ev.type ?? "");
+  let notice: OfficeNotice | null = null;
+
+  updateOffice((s) => {
+    const from = displayName(s, peerId, ev.fromName);
+    switch (type) {
+      case "presence": {
+        const status = ev.status === "away" || ev.status === "busy" ? ev.status : "online";
+        return {
+          ...s,
+          presence: {
+            ...s.presence,
+            [peerId]: {
+              name: typeof ev.name === "string" && ev.name.trim() ? ev.name.trim().slice(0, 64) : from,
+              status,
+              picture: typeof ev.picture === "string" && ev.picture.startsWith("data:image/") && ev.picture.length < 60_000 ? ev.picture : undefined,
+              at: Date.now(),
+            },
+          },
+        };
+      }
+      case "group-create": {
+        const g = ev.group as Group | undefined;
+        if (!g || !Array.isArray(g.memberIds) || !g.memberIds.includes(identity.myId)) return s;
+        if (!g.memberIds.includes(peerId)) return s; // creator must be a member
+        notice = { title: "Added to group", body: g.name, kind: "group" };
+        const clean: Group = {
+          id: String(g.id), name: String(g.name ?? "Group").slice(0, 64),
+          members: Array.isArray(g.members) ? g.members.map(String) : [],
+          memberIds: g.memberIds.map(String),
+        };
+        return s.groups.some((x) => x.id === clean.id)
+          ? { ...s, groups: s.groups.map((x) => x.id === clean.id ? clean : x) }
+          : { ...s, groups: [...s.groups, clean] };
+      }
+      case "chat": {
+        const ch = String(ev.channel ?? "desk");
+        if (ch.startsWith("group:")) {
+          const g = s.groups.find((x) => `group:${x.id}` === ch);
+          if (!g || !(g.memberIds ?? []).includes(peerId)) return s;
+        } else if (ch.startsWith("private:")) {
+          if (ch !== `private:${peerId}`) return s; // sender is the other side
+        } else if (ch !== "desk") return s;
+        const msg: ChatMsg = {
+          id: String(ev.msgId ?? uid()), from, fromId: peerId,
+          text: String(ev.text ?? "").slice(0, 4000), at: Number(ev.at ?? Date.now()), channel: ch,
+          replyTo: ev.replyTo as ChatMsg["replyTo"],
+          attachment: ev.attachment as ChatMsg["attachment"],
+          voice: ev.voice as ChatMsg["voice"],
+          forwarded: Boolean(ev.forwarded),
+        };
+        if (s.chat.some((m) => m.id === msg.id)) return s;
+        notice = { title: from, body: msg.deleted ? "" : msg.voice ? "Voice message" : msg.attachment ? `Attachment: ${msg.attachment.name}` : msg.text, kind: "chat" };
+        return { ...s, chat: [...s.chat.slice(-399), msg] };
+      }
+      case "typing": {
+        const ch = String(ev.channel ?? "desk");
+        return { ...s, typing: { ...(s.typing ?? {}), [ch]: { peerId, name: from, until: Date.now() + 3500 } } };
+      }
+      case "chat-react": case "chat-edit": case "chat-delete": case "chat-pin":
+      case "chat-read": case "chat-delivered": {
+        const ids = new Set(((ev.msgIds as string[] | undefined) ?? [String(ev.msgId ?? "")]).map(String));
+        return {
+          ...s,
+          chat: s.chat.map((m) => {
+            if (!ids.has(m.id)) return m;
+            if (type === "chat-react") {
+              const reactions = { ...(m.reactions ?? {}) };
+              const emoji = String(ev.emoji ?? "");
+              const who = new Set(reactions[emoji] ?? []);
+              if (ev.on) who.add(peerId); else who.delete(peerId);
+              if (who.size) reactions[emoji] = [...who]; else delete reactions[emoji];
+              return { ...m, reactions };
+            }
+            // Only the original sender (by peer id) may edit/delete.
+            if (type === "chat-edit") return m.fromId === peerId && !m.deleted ? { ...m, text: String(ev.text ?? m.text).slice(0, 4000), edited: true } : m;
+            if (type === "chat-delete") return m.fromId === peerId ? { ...m, deleted: true, text: "", attachment: undefined, voice: undefined } : m;
+            if (type === "chat-pin") return { ...m, pinned: Boolean(ev.on) };
+            if (type === "chat-read") return { ...m, readBy: [...new Set([...(m.readBy ?? []), peerId])], deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
+            return { ...m, deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
+          }),
+        };
+      }
+      case "shared-task": {
+        const task = ev.task as Task | undefined;
+        if (!task?.id) return s;
+        const clean: Task = { ...task, shared: true, owner: from, ownerId: peerId };
+        notice = { title: "Shared task updated", body: clean.title, kind: "task" };
+        return s.tasks.some((t) => t.id === clean.id)
+          ? { ...s, tasks: s.tasks.map((t) => t.id === clean.id ? { ...clean, assignee: t.assignee, assigneeId: t.assigneeId } : t) }
+          : { ...s, tasks: [...s.tasks, clean] };
+      }
+      case "shared-task-delete": {
+        const id = String(ev.taskId ?? "");
+        const existing = s.tasks.find((t) => t.id === id);
+        if (!existing || (existing.ownerId && existing.ownerId !== peerId)) return s;
+        return { ...s, tasks: s.tasks.filter((t) => t.id !== id) };
+      }
+      case "board": {
+        const at = Number(ev.at ?? 0);
+        if (at && (s.boardAt ?? 0) > at) return s; // last-writer-wins
+        notice = { title: "Team board updated", body: from, kind: "board" };
+        return { ...s, board: String(ev.text ?? "").slice(0, 4000), boardAt: at || Date.now(), boardFrom: from };
+      }
+      case "poll": {
+        const options = Array.isArray(ev.options) ? ev.options.map(String).slice(0, 6) : [];
+        if (!options.length) return s;
+        notice = { title: "New poll", body: String(ev.question ?? ""), kind: "poll" };
+        return { ...s, poll: { id: String(ev.pollId ?? uid()), question: String(ev.question ?? "").slice(0, 200), options, votes: {}, votesBy: {} } };
+      }
+      case "poll-vote": {
+        if (!s.poll || (ev.pollId && s.poll.id && String(ev.pollId) !== s.poll.id)) return s;
+        const option = String(ev.option ?? "");
+        if (!s.poll.options.includes(option)) return s;
+        const votesBy = { ...(s.poll.votesBy ?? {}), [peerId]: option };
+        const votes: Record<string, number> = {};
+        for (const o of Object.values(votesBy)) votes[o] = (votes[o] ?? 0) + 1;
+        if (s.poll.myVote) votes[s.poll.myVote] = (votes[s.poll.myVote] ?? 0) + 1;
+        return { ...s, poll: { ...s.poll, votesBy, votes } };
+      }
+      case "music": return s; // handled by engine (media keys)
+      default: return s;
+    }
+  });
+  return notice;
+}
+
+// ---- reminders -----------------------------------------------------------
+
+/** Next state of a reminder after it fires at `now`. */
+export function advanceReminder(r: Reminder, now: number): Reminder {
+  const base = new Date(r.at).getTime();
+  const next = (ms: number) => new Date(Math.max(base, now) + ms).toISOString();
+  switch (r.repeat ?? "none") {
+    case "interval": return { ...r, at: next((r.everyMinutes ?? 60) * 60000), snoozeUntil: undefined };
+    case "daily": return { ...r, at: next(86400000), snoozeUntil: undefined };
+    case "weekly": return { ...r, at: next(7 * 86400000), snoozeUntil: undefined };
+    case "weekdays": {
+      let t = Math.max(base, now) + 86400000;
+      while ([0, 6].includes(new Date(t).getDay())) t += 86400000;
+      return { ...r, at: new Date(t).toISOString(), snoozeUntil: undefined };
+    }
+    default: return { ...r, enabled: false, snoozeUntil: undefined };
+  }
+}
+
+export function dueReminder(state: OfficeState, now: number): Reminder | undefined {
+  return state.reminders.find((r) =>
+    r.enabled !== false && r.at && new Date(r.snoozeUntil ?? r.at).getTime() <= now);
+}
+
+/** Snooze never pulls a future reminder earlier. */
+export function snoozeReminderAt(r: Reminder, minutes: number, now: number): string {
+  const due = new Date(r.snoozeUntil ?? r.at).getTime();
+  return new Date(Math.max(due, now) + minutes * 60000).toISOString();
+}
+
+export function pushAlert(title: string, body?: string) {
+  updateOffice((s) => ({
+    ...s,
+    alerts: [{ id: uid(), title, body, at: Date.now() }, ...s.alerts].slice(0, 30),
+    notice: { title, body, at: Date.now() },
+  }));
+}
+
+/** Identity for this system from the UI snapshot. */
+export function identityFor(snapshot: {
+  local_peer_id_hex?: string; connection_number: string;
+  config: { machine_name: string; settings: { profile_name?: string } };
+}): OfficeIdentity {
+  return {
+    myId: snapshot.local_peer_id_hex?.trim() || `local-${snapshot.connection_number.replace(/\s/g, "")}`,
+    myName: snapshot.config.settings.profile_name?.trim() || snapshot.config.machine_name,
+  };
+}

@@ -83,6 +83,13 @@ export interface AppSettings {
   disabled_plugins?: string[];
   /** Remote wake/lock/shutdown base; not active yet. */
   remote_power_enabled?: boolean;
+  profile_name?: string;
+  profile_picture?: string;
+  presence_status?: "online" | "away" | "busy";
+  dnd_enabled?: boolean;
+  health_water_minutes?: number;
+  health_stand_minutes?: number;
+  health_stretch_minutes?: number;
 }
 
 /** Factory defaults, mirrors AppSettings::default() in the daemon. */
@@ -118,7 +125,34 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   drift_island_enabled: true,
   disabled_plugins: [],
   remote_power_enabled: false,
+  profile_name: "",
+  profile_picture: "",
+  presence_status: "online",
+  dnd_enabled: false,
+  health_water_minutes: 60,
+  health_stand_minutes: 45,
+  health_stretch_minutes: 90,
 };
+
+/** Work Desk event send/drain (chat, presence, shared tasks, poll). */
+export async function sendOfficeEvent(json: string, peerIdHex?: string): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>("send_office_event", { json, peerIdHex: peerIdHex ?? null });
+  } catch { return 0; }
+}
+export async function peekOfficeEvents(): Promise<Array<[string, string]>> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<Array<[string, string]>>("peek_office_events");
+  } catch { return []; }
+}
+export async function drainOfficeEvents(): Promise<Array<[string, string]>> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<Array<[string, string]>>("drain_office_events");
+  } catch { return []; }
+}
 
 const FILE_ACCESS_BY_DEFAULT_STORAGE_KEY = "driftpad.fileAccessByDefault";
 
@@ -301,6 +335,8 @@ export interface UiSnapshotData {
    * stays authoritative for the toggle.
    */
   discover_mode?: string;
+  /** This system's stable peer id (hex); absent on old backends. */
+  local_peer_id_hex?: string;
 }
 
 export function createFallbackSnapshot(): UiSnapshotData {

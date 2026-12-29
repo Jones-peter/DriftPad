@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 interface IconProps {
   size?: number;
 }
@@ -251,3 +252,46 @@ export function QrIcon({ size = 15 }: IconProps) {
 export function CloseIcon({ size = 15 }: IconProps) {
   return (<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>);
 }
+
+const I = ({ size = 15, children }: IconProps & { children: ReactNode }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{children}</svg>
+);
+export const NoteIcon = (p: IconProps) => <I {...p}><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h6M9 16h6"/></I>;
+export const BellIcon = (p: IconProps) => <I {...p}><path d="M18 16v-5a6 6 0 1 0-12 0v5l-2 3h16z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/></I>;
+export const DropletIcon = (p: IconProps) => <I {...p}><path d="M12 3c3.5 4.2 6 7.6 6 11a6 6 0 1 1-12 0c0-3.4 2.5-6.8 6-11z"/></I>;
+export const WalkIcon = (p: IconProps) => <I {...p}><circle cx="13" cy="4.5" r="1.8"/><path d="M12 8l-2.5 4 2 3v6M12 8l3 2.5L17.5 12M9.5 12L6 15M11.5 15l-3 3.5L7 21"/></I>;
+export const PillIcon = (p: IconProps) => <I {...p}><rect x="3" y="8.5" width="18" height="7" rx="3.5" transform="rotate(-35 12 12)"/><path d="m9.5 8.5 5 7"/></I>;
+export const CalendarIcon = (p: IconProps) => <I {...p}><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></I>;
+export const CheckSquareIcon = (p: IconProps) => <I {...p}><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8 12.5 2.5 2.5L16 9.5"/></I>;
+export const PlusIcon = (p: IconProps) => <I {...p}><path d="M12 5v14M5 12h14"/></I>;
+export const PinIcon = (p: IconProps) => <I {...p}><path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v8"/></I>;
+export const TrashIcon = (p: IconProps) => <I {...p}><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/></I>;
+export const ClockIcon = (p: IconProps) => <I {...p}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></I>;
+export const TargetIcon = (p: IconProps) => <I {...p}><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></I>;
+export const MusicIcon = (p: IconProps) => <I {...p}><path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/></I>;
+export const PlayPauseIcon = (p: IconProps) => <I {...p}><path d="M7 5v14l7-7z"/><path d="M17 5v14M21 5v14"/></I>;
+export const PrevIcon = (p: IconProps) => <I {...p}><path d="M6 5v14M19 6l-9 6 9 6z"/></I>;
+export const NextIcon = (p: IconProps) => <I {...p}><path d="M18 5v14M5 6l9 6-9 6z"/></I>;
+export const VolumeIcon = (p: IconProps) => <I {...p}><path d="M4 10v4h3l5 4V6l-5 4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/></I>;
+export const BoardIcon = (p: IconProps) => <I {...p}><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3M8 21h8M7 9h6M7 13h10"/></I>;
+export const BatteryIcon = (p: IconProps) => <I {...p}><rect x="2.5" y="8" width="16" height="9" rx="2.5"/><path d="M21.5 11v3M6 11.5v2M9.5 11.5v2"/></I>;
+export const ChatIcon = (p: IconProps) => <I {...p}><path d="M4 5h16v11H9l-5 4z"/></I>;
+export const SparklesIcon = (p: IconProps) => <I {...p}><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></I>;
+export const BoltIcon = (p: IconProps) => <I {...p}><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5z"/></I>;
+
+export const ReplyIcon = (p: IconProps) => <I {...p}><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v5"/></I>;
+export const ForwardIcon = (p: IconProps) => <I {...p}><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0-6 6v5"/></I>;
+export const StarIcon = (p: IconProps) => <I {...p}><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></I>;
+export const PencilIcon = (p: IconProps) => <I {...p}><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5z"/></I>;
+export const PaperclipIcon = (p: IconProps) => <I {...p}><path d="m21 12.5-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8L13 5a3.7 3.7 0 0 1 5.2 5.2l-8.2 8.2a1.8 1.8 0 0 1-2.6-2.6L15 8.2"/></I>;
+export const SmileIcon = (p: IconProps) => <I {...p}><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></I>;
+export const MicIcon = (p: IconProps) => <I {...p}><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></I>;
+export const SendIcon = (p: IconProps) => <I {...p}><path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8z"/></I>;
+export const PhoneIcon = (p: IconProps) => <I {...p}><path d="M5 4h4l2 5-2.5 1.5a12 12 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></I>;
+export const VideoIcon = (p: IconProps) => <I {...p}><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></I>;
+export const InfoIcon = (p: IconProps) => <I {...p}><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></I>;
+export const DotsIcon = (p: IconProps) => <I {...p}><circle cx="12" cy="5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="19" r="1" fill="currentColor"/></I>;
+export const PlayIcon = (p: IconProps) => <I {...p}><path d="M7 4.5v15l13-7.5z"/></I>;
+export const FileIcon = (p: IconProps) => <I {...p}><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></I>;
+export const ChevronUpIcon = (p: IconProps) => <I {...p}><path d="m5 15 7-7 7 7"/></I>;
+export const ChevronDownIcon = (p: IconProps) => <I {...p}><path d="m5 9 7 7 7-7"/></I>;

@@ -1489,9 +1489,60 @@ fn close_approval_window(app: &AppHandle) {
     });
 }
 
-/// Drift Island overlay window size (logical px): room for the
-/// compact pill plus its expanded state, top-centre.
-const ISLAND_WINDOW_SIZE: (f64, f64) = (380.0, 210.0);
+/// Drift Island window sizes (logical px) per mode. Hidden is a
+/// thin top-edge strip (hover reveals the pill): the old fixed
+/// 380x210 transparent window blocked clicks on browser tabs and
+/// anything under the top-centre even where nothing painted, so
+/// the window now shrinks to what is actually visible.
+const ISLAND_HIDDEN_SIZE: (f64, f64) = (240.0, 10.0);
+const ISLAND_PILL_SIZE: (f64, f64) = (290.0, 72.0);
+const ISLAND_OPEN_SIZE: (f64, f64) = (640.0, 480.0);
+
+fn island_size(mode: &str) -> (f64, f64) {
+    match mode {
+        "pill" => ISLAND_PILL_SIZE,
+        "open" => ISLAND_OPEN_SIZE,
+        _ => ISLAND_HIDDEN_SIZE,
+    }
+}
+
+/// Resizes/repositions the island flush to the top-centre edge.
+fn place_island(window: &tauri::WebviewWindow, mode: &str) {
+    let (w, h) = island_size(mode);
+    let _ = window.set_size(tauri::LogicalSize::new(w, h));
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let pos = monitor.position();
+        let x = f64::from(pos.x) / scale + (f64::from(size.width) / scale - w) / 2.0;
+        let y = f64::from(pos.y) / scale;
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    }
+}
+
+/// Island frontend reports hidden/pill/open so the native window
+/// only ever covers visible pixels (clicks pass everywhere else).
+#[tauri::command]
+fn island_set_mode(app: AppHandle, mode: String) {
+    if let Some(window) = app.get_webview_window("island") {
+        place_island(&window, &mode);
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
+    }
+}
+
+/// True when Drift Island should surface requests (setting +
+/// plugin gate); otherwise the standalone approval window shows.
+fn island_active(app: &AppHandle) -> bool {
+    let bridge = app.state::<DesktopBridgeState>();
+    let settings = bridge.embedded_state.effective_settings();
+    settings.drift_island_enabled
+        && driftpad_daemon::plugin_enabled(
+            bridge.embedded_state.data_dir(),
+            &settings.disabled_plugins,
+            "drift-island",
+        )
+}
 
 /// Creates/removes the Drift Island pill to match the setting
 /// (and the built-in plugin gate, checked by the caller).
@@ -1517,7 +1568,7 @@ fn sync_drift_island(app: &AppHandle, enabled: bool) {
             WebviewUrl::App("index.html?island=1".into()),
         )
         .title("DriftPad Island")
-        .inner_size(ISLAND_WINDOW_SIZE.0, ISLAND_WINDOW_SIZE.1)
+        .inner_size(ISLAND_HIDDEN_SIZE.0, ISLAND_HIDDEN_SIZE.1)
         .resizable(false)
         .decorations(false)
         .always_on_top(true)
@@ -1529,16 +1580,7 @@ fn sync_drift_island(app: &AppHandle, enabled: bool) {
         let builder = builder.transparent(true);
         match builder.build() {
             Ok(window) => {
-                // Top-centre of the primary monitor.
-                if let Ok(Some(monitor)) = window.primary_monitor() {
-                    let scale = monitor.scale_factor();
-                    let size = monitor.size();
-                    let pos = monitor.position();
-                    let x = f64::from(pos.x) / scale
-                        + (f64::from(size.width) / scale - ISLAND_WINDOW_SIZE.0) / 2.0;
-                    let y = f64::from(pos.y) / scale + 6.0;
-                    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
-                }
+                place_island(&window, "hidden");
                 let _ = window.set_always_on_top(true);
                 let _ = window.show();
             }
@@ -1620,6 +1662,45 @@ fn run_plugin_action(
     }
 }
 
+/// Sends one local-office JSON event to one peer, or broadcasts
+/// to every connected peer when no peer is named. Returns how
+/// many live sessions it was queued to (0 = nobody connected).
+#[tauri::command]
+fn send_office_event(
+    bridge: State<'_, DesktopBridgeState>,
+    json: String,
+    peer_id_hex: Option<String>,
+) -> usize {
+    if json.len() > 64 * 1024 {
+        return 0;
+    }
+    match peer_id_hex {
+        Some(peer) => usize::from(bridge.hub.send_office(&peer, json)),
+        None => bridge.hub.broadcast_office(&json),
+    }
+}
+
+/// Drains inbound local-office events [(peer_id_hex, json)].
+#[tauri::command]
+fn drain_office_events(bridge: State<'_, DesktopBridgeState>) -> Vec<(String, String)> {
+    bridge.hub.drain_office()
+}
+
+/// Peeks inbound office events without draining (island
+/// notifications; the Office page owns draining).
+#[tauri::command]
+fn peek_office_events(bridge: State<'_, DesktopBridgeState>) -> Vec<(String, String)> {
+    bridge.hub.peek_office()
+}
+
+/// Local media-key control (play/pause/next/prev/volume/mute).
+/// Windows sends the real media VK; other platforms report
+/// unsupported instead of pretending.
+#[tauri::command]
+fn media_control(action: String) -> Result<(), String> {
+    driftpad_platform::media_control(&action)
+}
+
 /// Island shortcut: open the real approval window (the island
 /// itself never approves anything).
 #[tauri::command]
@@ -1627,9 +1708,111 @@ fn island_open_approval(app: AppHandle) {
     show_approval_window(&app);
 }
 
+/// Island shortcut: spot quick-note window (separate, focused,
+/// top-centre under the island). Saves into Office Notes, then
+/// closes itself via `quick_note_close`.
+#[tauri::command]
+fn island_open_quick_note(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let builder = WebviewWindowBuilder::new(
+        &app,
+        "quick-note",
+        WebviewUrl::App("index.html?quicknote=1".into()),
+    )
+    .title("DriftPad Quick Note")
+    .inner_size(400.0, 430.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(true);
+    if let Ok(window) = builder.build() {
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = f64::from(pos.x) / scale + (f64::from(size.width) / scale - 400.0) / 2.0;
+            let y = f64::from(pos.y) / scale + 64.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn quick_note_close(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.close();
+    }
+}
+
+/// Notch-off wellbeing reminder: mascot walks in from the side
+/// (bottom-right transparent overlay), shows the reminder, then
+/// walks away and closes itself. Never focusable.
+#[tauri::command]
+fn show_mascot_reminder(app: AppHandle, kind: String) {
+    let kind = match kind.as_str() {
+        "stand" => "stand",
+        "stretch" => "stretch",
+        _ => "water",
+    };
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
+        let _ = window.close();
+    }
+    let builder = WebviewWindowBuilder::new(
+        &app,
+        "mascot-reminder",
+        WebviewUrl::App(format!("index.html?mascotReminder={kind}").into()),
+    )
+    .title("DriftPad Reminder")
+    .inner_size(380.0, 190.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focused(false)
+    .focusable(false);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(true);
+    if let Ok(window) = builder.build() {
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = f64::from(pos.x) / scale + f64::from(size.width) / scale - 380.0;
+            let y = f64::from(pos.y) / scale + f64::from(size.height) / scale - 230.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
+    }
+}
+
+#[tauri::command]
+fn mascot_reminder_close(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
+        let _ = window.close();
+    }
+}
+
 /// Island shortcut: bring the main window forward.
 #[tauri::command]
-fn island_open_main(app: AppHandle) {
+fn island_open_main(app: AppHandle, tab: Option<String>) {
+    if let Some(tab) = tab.as_deref()
+        && matches!(
+            tab,
+            "home" | "chat" | "people" | "workdesk" | "transfers" | "settings"
+        )
+    {
+        let _ = app.emit_to("main", "driftpad://open-tab", tab.to_owned());
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -1646,6 +1829,12 @@ fn shutdown_app(app: &AppHandle) {
     bridge.hub.disconnect_all_peers(GoodbyeReason::AppShutdown);
     bridge.qr_share.stop();
     if let Some(window) = app.get_webview_window("island") {
+        let _ = window.close();
+    }
+    if let Some(window) = app.get_webview_window("quick-note") {
+        let _ = window.close();
+    }
+    if let Some(window) = app.get_webview_window("mascot-reminder") {
         let _ = window.close();
     }
     session_bridge::close_all_identify_overlays(app);
@@ -1814,7 +2003,15 @@ pub fn run() -> Result<(), tauri::Error> {
                                     ),
                                 );
                                 let _ = watcher_app.emit("driftpad://pairing-request", req);
-                                show_approval_window(&watcher_app);
+                                // Request surfaces in the notch when
+                                // the island is on (it auto-expands,
+                                // even minimised); island off keeps
+                                // the standalone approval window.
+                                if island_active(&watcher_app) {
+                                    sync_drift_island(&watcher_app, true);
+                                } else {
+                                    show_approval_window(&watcher_app);
+                                }
                             }
                             None => {
                                 if let Some(id) = last_id.take() {
@@ -2073,6 +2270,15 @@ pub fn run() -> Result<(), tauri::Error> {
             revoke_qr_session,
             island_open_approval,
             island_open_main,
+            island_open_quick_note,
+            quick_note_close,
+            show_mascot_reminder,
+            mascot_reminder_close,
+            island_set_mode,
+            send_office_event,
+            drain_office_events,
+            peek_office_events,
+            media_control,
             get_local_system_status,
             list_plugins,
             run_plugin_action,

@@ -31,11 +31,11 @@ use driftpad_platform::{
     ClipboardBackend, ClipboardChange, EnterDecision, EnterTracker, InputCaptureBackend,
     InputInjectionBackend, MAX_MOTION_DRAIN_PER_RECV, MOTION_SMOOTHING_TICK_MS, MotionCoalescer,
     MotionSmoother, NativeClipboardBackend, PointerGain, PreviewSource, RawInputEvent,
-    capture_preview_thumbnail, classify_enter, foreground_drag_files, hash_clipboard_files,
-    hash_clipboard_payload, is_log_worthy_count, local_system_status, native_cursor_position,
-    native_injection_failure_counts, native_input_capture, native_input_injection,
-    native_keyboard_diagnostics, native_monitor_backend, newer_motion_datagram,
-    physical_modifier_mask, register_input_wake,
+    capture_preview_thumbnail, classify_enter, foreground_drag_files, foreground_is_file_manager,
+    hash_clipboard_files, hash_clipboard_payload, is_log_worthy_count, local_system_status,
+    native_cursor_position, native_injection_failure_counts, native_input_capture,
+    native_input_injection, native_keyboard_diagnostics, native_monitor_backend,
+    newer_motion_datagram, physical_modifier_mask, register_input_wake,
 };
 use driftpad_protocol::{
     ClipboardPayload, ControlFrame, FastControlMsg, GoodbyeReason, MonitorId, MonitorSpec,
@@ -183,6 +183,8 @@ enum PeerOutbound {
     Preview(PreviewFrame),
     /// Battery/volume status for this peer.
     SystemStatus(SystemStatus),
+    /// Local-office JSON event for this peer.
+    Office(String),
     SendFiles(Vec<PathBuf>),
     /// Stop this peer's supervisor. `Some(reason)` = intentional
     /// end: send `ReleaseAll` + `Goodbye{reason}` and close with the
@@ -391,17 +393,55 @@ fn queue_held_button(hub: &ServerHub, peer_id: &str, monitor_id: MonitorId) {
 /// file), and one 30 ms query returning empty used to lose the
 /// whole drag silently.
 fn spawn_drag_snapshot(slot: Arc<Mutex<Option<Vec<PathBuf>>>>) {
+    // Only Explorer/desktop drags can carry files. Gating here
+    // (cheap class check, no thread) keeps every ordinary local
+    // click free of snapshot threads and COM retries.
+    if !foreground_is_file_manager() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(Vec::new());
+        }
+        return;
+    }
+    // Clear any stale snapshot first: a previous drag's files must
+    // never be sent for this click. If a snapshot is already
+    // running, ask it to rerun for the newest click instead of
+    // dropping this one (which left the old slot in place).
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static RERUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        RERUN.store(true, Ordering::Release);
+        return;
+    }
     std::thread::spawn(move || {
-        let mut files = Vec::new();
-        for attempt in 0..6 {
-            std::thread::sleep(Duration::from_millis(if attempt == 0 { 30 } else { 60 }));
-            files = foreground_drag_files();
-            if !files.is_empty() {
-                break;
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, Ordering::Release);
             }
         }
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(files);
+        let _guard = Guard;
+        loop {
+            RERUN.store(false, Ordering::Release);
+            let mut files = Vec::new();
+            for attempt in 0..6 {
+                std::thread::sleep(Duration::from_millis(if attempt == 0 { 30 } else { 60 }));
+                files = foreground_drag_files();
+                if !files.is_empty() {
+                    break;
+                }
+            }
+            if RERUN.load(Ordering::Acquire) {
+                continue; // a newer click superseded this snapshot
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(files);
+            }
+            if !RERUN.load(Ordering::Acquire) {
+                break;
+            }
         }
     });
 }
@@ -483,6 +523,8 @@ struct InboundClientEntry {
     /// Desk arrangement updates to send to the controlling peer, so
     /// rearranging the desk on the controlled machine syncs live too.
     desk_tx: mpsc::UnboundedSender<ControlFrame>,
+    /// Local-office events to send to the controlling peer.
+    office_tx: mpsc::UnboundedSender<String>,
     /// Registration generation: a superseded session ending late
     /// must not unregister (or free the slot of) its replacement.
     generation: u64,
@@ -1344,6 +1386,8 @@ pub(crate) struct ServerHub {
     /// Bumped per crossing-animation show; the auto-close thread
     /// only closes the window if its generation is still current.
     crossing_generation: Arc<AtomicU64>,
+    /// Inbound local-office events (peer id, JSON), drained by UI.
+    office_inbox: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
 }
 
 impl ServerHub {
@@ -1374,6 +1418,7 @@ impl ServerHub {
             app_handle: Arc::new(RwLock::new(None)),
             crossing_next_allowed_ms: Arc::new(AtomicU64::new(0)),
             crossing_generation: Arc::new(AtomicU64::new(0)),
+            office_inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -1758,9 +1803,11 @@ impl ServerHub {
         mpsc::UnboundedReceiver<Option<GoodbyeReason>>,
         u64,
         mpsc::UnboundedReceiver<ControlFrame>,
+        mpsc::UnboundedReceiver<String>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (desk_tx, desk_rx) = mpsc::unbounded_channel();
+        let (office_tx, office_rx) = mpsc::unbounded_channel();
         let generation = self.inbound_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.inbound_clients.write() {
             // Exactly one inbound controller may exist. The pairing
@@ -1780,12 +1827,13 @@ impl ServerHub {
                 InboundClientEntry {
                     stop_tx: tx,
                     desk_tx,
+                    office_tx,
                     generation,
                     display_name: String::new(),
                 },
             );
         }
-        (rx, generation, desk_rx)
+        (rx, generation, desk_rx, office_rx)
     }
 
     /// Queues one desk-layout frame for a connected peer in either
@@ -2061,6 +2109,67 @@ impl ServerHub {
                 }
             }
         }
+    }
+
+    /// Queues one office event to a connected peer either
+    /// direction. Friendly pairing is one-time: office traffic
+    /// only rides an already-approved live session, never prompts.
+    pub(crate) fn send_office(&self, peer_id_hex: &str, json: String) -> bool {
+        if let Ok(guard) = self.peers.read()
+            && let Some(peer) = guard.get(peer_id_hex)
+        {
+            return peer.tx.send(PeerOutbound::Office(json)).is_ok();
+        }
+        if let Ok(guard) = self.inbound_clients.read()
+            && let Some(entry) = guard.get(peer_id_hex)
+        {
+            return entry.office_tx.send(json).is_ok();
+        }
+        false
+    }
+
+    pub(crate) fn broadcast_office(&self, json: &str) -> usize {
+        let mut sent = 0;
+        if let Ok(guard) = self.peers.read() {
+            for peer in guard.values() {
+                if peer.connected.load(Ordering::Acquire)
+                    && peer.tx.send(PeerOutbound::Office(json.to_owned())).is_ok()
+                {
+                    sent += 1;
+                }
+            }
+        }
+        if let Ok(guard) = self.inbound_clients.read() {
+            for entry in guard.values() {
+                if entry.office_tx.send(json.to_owned()).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+        sent
+    }
+
+    pub(crate) fn record_office(&self, peer_id_hex: &str, json: String) {
+        if let Ok(mut guard) = self.office_inbox.lock() {
+            if guard.len() >= 500 {
+                guard.pop_front();
+            }
+            guard.push_back((peer_id_hex.to_owned(), json));
+        }
+    }
+
+    pub(crate) fn peek_office(&self) -> Vec<(String, String)> {
+        self.office_inbox
+            .lock()
+            .map(|guard| guard.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn drain_office(&self) -> Vec<(String, String)> {
+        self.office_inbox
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Low-rate battery/volume sender (controller side): reports
@@ -3779,6 +3888,9 @@ impl ServerHub {
                                 PeerDataEvent::SystemStatus(status) => {
                                     hub_data.record_system_status(&pid_data, status);
                                 }
+                                PeerDataEvent::Office(json) => {
+                                    hub_data.record_office(&pid_data, json);
+                                }
                                 PeerDataEvent::Preview(frame) => {
                                     // Only record previews from the
                                     // connected peer itself (relayed
@@ -3952,6 +4064,12 @@ impl ServerHub {
                                     let dc = data_chan.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let _ = dc.send_system_status(&status).await;
+                                    });
+                                }
+                                PeerOutbound::Office(json) => {
+                                    let dc = data_chan.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = dc.send_office(&json).await;
                                     });
                                 }
                                 PeerOutbound::SendFiles(paths) => {
@@ -4662,7 +4780,8 @@ pub(crate) async fn run_client_session(
         conn.close();
         return;
     }
-    let (mut stop_rx, inbound_generation, mut desk_rx) = hub.register_inbound_client(&peer_id_hex);
+    let (mut stop_rx, inbound_generation, mut desk_rx, mut office_rx) =
+        hub.register_inbound_client(&peer_id_hex);
     let local_monitors = local_monitors_or_fallback();
     let local_name = identity.display_name().to_owned();
     let hello = ControlFrame::Hello {
@@ -4826,6 +4945,9 @@ pub(crate) async fn run_client_session(
                     }
                     PeerDataEvent::SystemStatus(status) => {
                         hub_rx.record_system_status(&server_peer_id, status);
+                    }
+                    PeerDataEvent::Office(json) => {
+                        hub_rx.record_office(&server_peer_id, json);
                     }
                     PeerDataEvent::Preview(frame) => {
                         // From the controller: its own preview, or a
@@ -5106,6 +5228,12 @@ pub(crate) async fn run_client_session(
                 if conn.send_control(&frame).await.is_err() {
                     break;
                 }
+            }
+            Some(json) = office_rx.recv() => {
+                let dc = conn.data_channel();
+                tauri::async_runtime::spawn(async move {
+                    let _ = dc.send_office(&json).await;
+                });
             }
             () = tokio::time::sleep_until(
                 smoothing_deadline.unwrap_or_else(tokio::time::Instant::now),

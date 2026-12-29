@@ -67,6 +67,18 @@ fn default_drift_island_enabled() -> bool {
     true
 }
 
+fn default_presence_status() -> String {
+    "online".to_owned()
+}
+fn default_water_minutes() -> u32 {
+    60
+}
+fn default_stand_minutes() -> u32 {
+    45
+}
+fn default_stretch_minutes() -> u32 {
+    90
+}
 fn default_true() -> bool {
     true
 }
@@ -210,6 +222,31 @@ pub struct AppSettings {
     /// this to power a machine today.
     #[serde(default)]
     pub remote_power_enabled: bool,
+    /// Local-office profile display name (empty = machine name).
+    #[serde(default)]
+    pub profile_name: String,
+    /// Local-office profile picture as a small data URL (empty =
+    /// mascot/initials). Capped by the UI picker; never sent to
+    /// unpaired systems, only in office presence to connected peers.
+    #[serde(default)]
+    pub profile_picture: String,
+    /// Presence shown to connected friendly systems:
+    /// "online" (default), "away" or "busy".
+    #[serde(default = "default_presence_status")]
+    pub presence_status: String,
+    /// Do-not-disturb: office notifications stay quiet in the
+    /// notch (chat/tasks still arrive in the Office page).
+    #[serde(default)]
+    pub dnd_enabled: bool,
+    /// Water reminder interval minutes (0 = off, default 60).
+    #[serde(default = "default_water_minutes")]
+    pub health_water_minutes: u32,
+    /// Stand/stretch reminder interval minutes (0 = off, default 45).
+    #[serde(default = "default_stand_minutes")]
+    pub health_stand_minutes: u32,
+    /// Stretch reminder interval minutes (0 = off, default 90).
+    #[serde(default = "default_stretch_minutes")]
+    pub health_stretch_minutes: u32,
 }
 
 impl AppSettings {
@@ -255,6 +292,13 @@ impl Default for AppSettings {
             drift_island_enabled: default_drift_island_enabled(),
             disabled_plugins: Vec::new(),
             remote_power_enabled: false,
+            profile_name: String::new(),
+            profile_picture: String::new(),
+            presence_status: default_presence_status(),
+            dnd_enabled: false,
+            health_water_minutes: default_water_minutes(),
+            health_stand_minutes: default_stand_minutes(),
+            health_stretch_minutes: default_stretch_minutes(),
         }
     }
 }
