@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LivePeerMetric, type UiSnapshotData } from "../daemonClient";
 import {
-  channelTargets, identityFor, sendOffice, uid, updateOffice, useOfficeState,
+  channelTargets, identityFor, markChannelRead, sendOffice, uid, updateOffice, useOfficeState,
   type ChatMsg, type Group,
 } from "./officeStore";
 import { Mascot } from "../components/ui/Mascot";
@@ -114,8 +114,8 @@ export function ChatPage(props: {
         send({ type: "chat-read", channel, msgIds: unreadIds }, channel);
         updateOffice((st) => ({ ...st, chat: st.chat.map((m) => unreadIds.includes(m.id) ? { ...m, readBy: [...new Set([...(m.readBy ?? []), myId])] } : m) }));
       }
-      updateOffice((st) => (st.chatRead?.[channel] ?? 0) >= Date.now() - 1000 ? st
-        : { ...st, chatRead: { ...(st.chatRead ?? {}), [channel]: Date.now() } });
+      // Reading the channel also reads its notifications.
+      updateOffice((st) => markChannelRead(st, channel, Date.now()));
     };
     markRead();
     window.addEventListener("focus", markRead);

@@ -1496,7 +1496,7 @@ fn close_approval_window(app: &AppHandle) {
 /// the window now shrinks to what is actually visible.
 const ISLAND_HIDDEN_SIZE: (f64, f64) = (240.0, 10.0);
 const ISLAND_PILL_SIZE: (f64, f64) = (290.0, 72.0);
-const ISLAND_OPEN_SIZE: (f64, f64) = (640.0, 480.0);
+const ISLAND_OPEN_SIZE: (f64, f64) = (520.0, 360.0);
 
 fn island_size(mode: &str) -> (f64, f64) {
     match mode {
@@ -1678,6 +1678,16 @@ fn send_office_event(
         Some(peer) => usize::from(bridge.hub.send_office(&peer, json)),
         None => bridge.hub.broadcast_office(&json),
     }
+}
+
+/// Manual Work Desk connect: chat/presence channel to a paired
+/// friendly system, independent of control approval.
+#[tauri::command]
+async fn connect_workdesk_peer(
+    bridge: State<'_, DesktopBridgeState>,
+    peer_id_hex: String,
+) -> Result<String, String> {
+    bridge.hub.dial_office(&peer_id_hex).await
 }
 
 /// Drains inbound local-office events [(peer_id_hex, json)].
@@ -2049,6 +2059,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 };
                 let trust = listener_state.trust_store().clone();
                 let gate = listener_state.pairing_gate().clone();
+                let local_peer_id_hex = identity.fingerprint().to_hex()[..32].to_owned();
                 let ep = match QuicEndpoint::bind(bind_addr, identity, trust.clone(), gate) {
                     Ok(ep) => ep,
                     Err(err) => {
@@ -2107,6 +2118,15 @@ pub fn run() -> Result<(), tauri::Error> {
                         }
                     });
                 }
+                // Separate Work Desk channel: auto-connect chat/
+                // presence to paired friendly systems, independent
+                // of mouse/keyboard control sessions.
+                inbound_hub.ensure_office_supervisor(
+                    ep.clone(),
+                    trust.clone(),
+                    Arc::clone(&discovered_handle),
+                    local_peer_id_hex,
+                );
                 listener_state.set_quic_status(true, None);
 
                 loop {
@@ -2150,6 +2170,24 @@ pub fn run() -> Result<(), tauri::Error> {
                                         display_name: peer.display_name,
                                     },
                                 );
+                            }
+                            Ok(IncomingQuicEvent::OfficeConnected(conn)) => {
+                                let peer_hex =
+                                    conn.peer_fingerprint().to_hex()[..32].to_owned();
+                                let name = trust
+                                    .list_peers()
+                                    .into_iter()
+                                    .find(|peer| peer.peer_id_hex == peer_hex)
+                                    .map(|peer| peer.display_name)
+                                    .unwrap_or_else(|| "Friendly system".to_owned());
+                                driftpad_daemon::log_line(
+                                    driftpad_daemon::LogLevel::Info,
+                                    "desktop.workdesk",
+                                    &format!(
+                                        "work desk channel accepted from {peer_hex}; chat only, no control"
+                                    ),
+                                );
+                                inbound_hub.run_office_connection(*conn, name).await;
                             }
                             Ok(IncomingQuicEvent::PinnedConnected(conn)) => {
                                 let peer_hex =
@@ -2276,6 +2314,7 @@ pub fn run() -> Result<(), tauri::Error> {
             mascot_reminder_close,
             island_set_mode,
             send_office_event,
+            connect_workdesk_peer,
             drain_office_events,
             peek_office_events,
             media_control,

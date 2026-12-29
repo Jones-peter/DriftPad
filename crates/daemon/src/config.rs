@@ -230,6 +230,18 @@ pub struct AppSettings {
     /// unpaired systems, only in office presence to connected peers.
     #[serde(default)]
     pub profile_picture: String,
+    /// Optional company shown on the profile card.
+    #[serde(default)]
+    pub profile_company: String,
+    /// Optional employee code shown on the profile card.
+    #[serde(default)]
+    pub profile_employee_code: String,
+    /// Optional date of birth (YYYY-MM-DD); empty when unset.
+    #[serde(default)]
+    pub profile_dob: String,
+    /// Short Teams-style status message.
+    #[serde(default)]
+    pub profile_status_message: String,
     /// Presence shown to connected friendly systems:
     /// "online" (default), "away" or "busy".
     #[serde(default = "default_presence_status")]
@@ -294,6 +306,10 @@ impl Default for AppSettings {
             remote_power_enabled: false,
             profile_name: String::new(),
             profile_picture: String::new(),
+            profile_company: String::new(),
+            profile_employee_code: String::new(),
+            profile_dob: String::new(),
+            profile_status_message: String::new(),
             presence_status: default_presence_status(),
             dnd_enabled: false,
             health_water_minutes: default_water_minutes(),

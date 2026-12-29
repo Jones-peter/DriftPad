@@ -58,6 +58,8 @@ export function deriveSessionRole(input: {
   const seen = new Map<string, SessionPeer>();
 
   for (const metric of input.metrics) {
+    // Work Desk chat channel is not a control session.
+    if ((metric.direction ?? "").trim().toLowerCase() === "office") continue;
     const inbound = metricIsInbound(metric, input.configRole);
     const trusted = input.peers.find((p) => p.peer_id_hex === metric.peer_id_hex);
     const digits = peerIdHexToConnectionNumber(metric.peer_id_hex).replace(/\D/g, "");

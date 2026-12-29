@@ -157,6 +157,8 @@ export function buildRadarPeers(input: {
   }
 
   for (const metric of input.metrics) {
+    // Chat-only channel: peer stays "online-paired", not control-connected.
+    if ((metric.direction ?? "").trim().toLowerCase() === "office") continue;
     let entry = byPeerId.get(metric.peer_id_hex);
     if (!entry) {
       // A live session whose trusted record has not reached the snapshot yet

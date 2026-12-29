@@ -56,8 +56,15 @@ pub const PREVIEW_STREAM_PREFACE: &[u8; 2] = b"P1";
 pub const STATUS_STREAM_PREFACE: &[u8; 2] = b"B1";
 /// Local-office stream preface (`O1`): one bounded UTF-8 JSON
 /// office event (chat/status/shared task/poll) per stream, only
-/// between already-approved connected peers. Old peers drop it.
+/// between already-paired friendly peers. Old peers drop it.
 pub const OFFICE_STREAM_PREFACE: &[u8; 2] = b"O1";
+/// Work Desk channel preface (`W1`): initial stream of a
+/// chat/presence-only connection between already-paired friendly
+/// systems. Independent of mouse/keyboard control: no consent
+/// prompt (pairing was the one-time approval), no busy claim, and
+/// the receiver must never inject input from it — only `O1`
+/// office events and `B1` status ride this connection.
+pub const WORKDESK_STREAM_PREFACE: &[u8; 2] = b"W1";
 /// Hard cap for one office event JSON payload.
 pub const MAX_OFFICE_EVENT_BYTES: usize = 64 * 1024;
 /// Consent-pairing stream preface (see `driftpad_protocol::pairing`).
@@ -460,6 +467,47 @@ impl QuicEndpoint {
         Ok(PeerConnection::new(conn, peer_fp, send, recv))
     }
 
+    /// Connects to an already-paired friendly peer for the Work
+    /// Desk channel only (chat / presence / tasks), independent of
+    /// any mouse/keyboard control session. Pinned mTLS identity is
+    /// required and `expected_peer_id_hex` must match when given;
+    /// the host accepts without a prompt because pairing was the
+    /// one-time approval, and no input ever rides this link.
+    ///
+    /// # Errors
+    /// Returns [`NetError::UntrustedPeer`] if unpinned/revoked or
+    /// not the expected peer, [`NetError::Quic`] on link failure.
+    pub async fn connect_office(
+        &self,
+        remote_addr: SocketAddr,
+        expected_peer_id_hex: Option<&str>,
+    ) -> Result<PeerConnection, NetError> {
+        let connecting = self
+            .endpoint
+            .connect(remote_addr, "driftpad.local")
+            .map_err(|e| NetError::Quic(format!("connect failed: {e}")))?;
+        let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
+            .await
+            .map_err(|_| NetError::Quic("work desk handshake timed out".to_owned()))?
+            .map_err(|e| NetError::Quic(format!("work desk handshake failed: {e}")))?;
+        let peer_fp = peer_cert_fingerprint(&conn)?;
+        if !self.trust_store.is_trusted(&peer_fp)
+            || expected_peer_id_hex
+                .is_some_and(|expected| !expected.eq_ignore_ascii_case(&peer_fp.to_hex()[..32]))
+        {
+            conn.close(2u32.into(), b"untrusted");
+            return Err(NetError::UntrustedPeer);
+        }
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Quic(format!("open work desk stream failed: {e}")))?;
+        send.write_all(WORKDESK_STREAM_PREFACE)
+            .await
+            .map_err(|e| NetError::Quic(format!("work desk preface write failed: {e}")))?;
+        Ok(PeerConnection::new(conn, peer_fp, send, recv))
+    }
+
     /// Authorises one inbound pinned session: multi-client busy check
     /// (controlled machines refuse other controllers; controllers
     /// refuse inbound control) plus host consent. Pinning verifies identity only — it never
@@ -701,6 +749,21 @@ impl PendingIncoming {
             .await
             .map_err(|_| NetError::Quic("initial stream preface timed out".to_owned()))?
             .map_err(|e| NetError::Quic(format!("initial stream preface read failed: {e}")))?;
+
+        if &first_two == WORKDESK_STREAM_PREFACE {
+            // Chat/presence-only channel between paired friendly
+            // systems: identity pinning is the authorization (pairing
+            // was the one-time approval). No consent prompt, no busy
+            // claim — a control session may run beside it, and this
+            // link must never carry input injection.
+            if !self.trust_store.is_trusted(&peer_fp) {
+                conn.close(2u32.into(), b"untrusted");
+                return Err(NetError::UntrustedPeer);
+            }
+            return Ok(IncomingQuicEvent::OfficeConnected(Box::new(
+                PeerConnection::new(conn, peer_fp, send, recv),
+            )));
+        }
 
         if &first_two == CONTROL_STREAM_PREFACE {
             if !self.trust_store.is_trusted(&peer_fp) {
@@ -1067,6 +1130,9 @@ pub enum IncomingQuicEvent {
     Paired(TrustedPeer),
     /// An already-pinned peer established an encrypted mTLS session.
     PinnedConnected(Box<PeerConnection>),
+    /// An already-paired friendly peer opened the Work Desk
+    /// (chat/presence) channel; never a control session.
+    OfficeConnected(Box<PeerConnection>),
 }
 
 /// Active pinned mTLS QUIC session carrying datagrams and ordered Reliable Stream A control frames.
@@ -1599,6 +1665,58 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn workdesk_channel_connects_paired_peers_without_control_consent() -> Result<(), NetError>
+    {
+        let server_id = DeviceIdentity::generate("chat-server")?;
+        let client_id = DeviceIdentity::generate("chat-client")?;
+        let server_trust = TrustStore::new();
+        let client_trust = TrustStore::new();
+        server_trust.pin_peer(TrustedPeer::new(
+            client_id.fingerprint(),
+            "chat-client".to_owned(),
+        ));
+        client_trust.pin_peer(TrustedPeer::new(
+            server_id.fingerprint(),
+            "chat-server".to_owned(),
+        ));
+        let bind_addr: SocketAddr = "127.0.0.1:0"
+            .parse()
+            .map_err(|_| NetError::Quic("invalid loopback addr".to_owned()))?;
+        let server_ep = QuicEndpoint::bind(bind_addr, server_id, server_trust, PairingGate::new())?;
+        let server_addr = server_ep.local_addr()?;
+        let client_ep = QuicEndpoint::bind(bind_addr, client_id, client_trust, PairingGate::new())?;
+        let (accepted, dialled) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                server_ep.accept_incoming_event(),
+                client_ep.connect_office(server_addr, None)
+            )
+        })
+        .await
+        .map_err(|_| NetError::Quic("timed out establishing work desk channel".to_owned()))?;
+        let server_conn = match accepted? {
+            IncomingQuicEvent::OfficeConnected(conn) => conn,
+            other => panic!("expected office channel, got {other:?}"),
+        };
+        let client_conn = dialled?;
+        client_conn
+            .data_channel()
+            .send_office("{\"type\":\"chat\",\"text\":\"hi\"}")
+            .await?;
+        let event = tokio::time::timeout(
+            Duration::from_secs(5),
+            server_conn.data_channel().accept_next_data(),
+        )
+        .await
+        .map_err(|_| NetError::Quic("timed out waiting for chat event".to_owned()))??;
+        match event {
+            PeerDataEvent::Office(json) => assert!(json.contains("\"hi\"")),
+            other => panic!("expected office event, got {other:?}"),
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn try_recv_motion_datagram_drains_only_buffered() -> Result<(), NetError> {
         let server_id = DeviceIdentity::generate("drain-server")?;

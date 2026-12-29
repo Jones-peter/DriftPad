@@ -17,7 +17,10 @@ export type MascotPose =
   | "transfer" // carrying a folder — file shelf / transfers
   | "empty" // shrug — nothing here yet
   | "error" // offline / failed — drooped antenna, alert badge
-  | "success"; // both hands up, check badge
+  | "success" // both hands up, check badge
+  | "water" // holding a water bottle — drink reminder
+  | "stand" // standing tall, up arrow — stand & walk reminder
+  | "stretch"; // arms stretched wide — stretch reminder
 
 /** Consistent sizing tiers — use these, not ad-hoc pixel sizes. */
 export const MASCOT_SIZE = {
@@ -94,7 +97,7 @@ function OpenEye({ cx, dx = 0, dy = 0 }: { cx: number; dx?: number; dy?: number 
 }
 
 function Face({ pose, faceId }: { pose: MascotPose; faceId: string }) {
-  const happy = pose === "connected" || pose === "success" || pose === "transfer";
+  const happy = pose === "connected" || pose === "success" || pose === "transfer" || pose === "water" || pose === "stand" || pose === "stretch";
   const smile = (
     <path
       d="M58.5 46.5 Q63.5 51.5 68.5 46.5"
@@ -235,6 +238,35 @@ function PoseExtras({ pose }: { pose: MascotPose }) {
           <circle cx="103" cy="22" r="1.9" fill="#e11d48" />
         </g>
       );
+    case "water":
+      return (
+        <g className="dp-mascot-sway">
+          {/* water bottle in the right glove */}
+          <rect x="95" y="52" width="7" height="7" rx="2" fill={NAVY} />
+          <path d="M92.5 59 q0 -3 3 -3 h6 q3 0 3 3 v24 q0 6 -6 6 q-6 0 -6 -6 Z" fill="#e0f2fe" stroke={NAVY} strokeWidth="2.6" strokeLinejoin="round" />
+          <path d="M92.5 68 q3 -2.4 6 0 q3 2.4 6 0 v15 q0 6 -6 6 q-6 0 -6 -6 Z" fill="#38bdf8" opacity="0.85" />
+          <path d="M95.5 63 v18" stroke="#ffffff" strokeWidth="2.2" strokeLinecap="round" opacity="0.8" />
+          <path d="M86 44 q2.6 3.4 0 5.4 q-2.6 -2 0 -5.4" fill="#38bdf8" />
+          <path d="M110 40 q2.6 3.4 0 5.4 q-2.6 -2 0 -5.4" fill="#38bdf8" opacity="0.7" />
+        </g>
+      );
+    case "stand":
+      return (
+        <g>
+          <circle cx="103" cy="17" r="9.5" fill={BLUE} stroke={NAVY} strokeWidth="2.6" />
+          <path d="M103 22.5 v-10 M98.8 16.6 L103 12.4 L107.2 16.6" fill="none" stroke="#ffffff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M14 96 h18 M18 102 h14" stroke={SKY} strokeWidth="2.6" strokeLinecap="round" opacity="0.7" />
+        </g>
+      );
+    case "stretch":
+      return (
+        <g fill="none" stroke={SKY} strokeWidth="2.6" strokeLinecap="round" className="dp-mascot-pulse">
+          <path d="M8 30 q6 -6 13 -5" />
+          <path d="M99 25 q7 -1 13 5" />
+          <path d="M12 44 q5 -3 10 -2" opacity="0.6" />
+          <path d="M98 42 q5 -1 10 2" opacity="0.6" />
+        </g>
+      );
     case "connected":
       return (
         <g fill="none" stroke={SKY} strokeWidth="2.8" strokeLinecap="round" className="dp-mascot-pulse">
@@ -260,6 +292,9 @@ const ARMS: Record<
   empty: { left: "M37 57 Q27 56 20 51", leftHand: [18.5, 50], right: "M87 56 Q97 55 103 50", rightHand: [104.5, 49] },
   error: { left: "M37 58 Q29 67 27 75", leftHand: [26.5, 77], right: "M87 57 Q94 66 95.5 74", rightHand: [96, 76] },
   success: { left: "M37 56 Q27 47 22 38", leftHand: [21, 35], right: "M87 55 Q97 47 101 38", rightHand: [102, 35], wave: "right" },
+  water: { left: "M37 56 Q27 48 23 39", leftHand: [22, 36], right: "M87 57 Q94 64 96 71", rightHand: [97, 74], wave: "left" },
+  stand: { left: "M37 56 Q27 46 21 34", leftHand: [20, 31], right: "M87 55 Q97 45 103 33", rightHand: [104, 30] },
+  stretch: { left: "M37 54 Q24 48 14 40", leftHand: [12, 37], right: "M87 53 Q100 47 110 39", rightHand: [112, 36] },
 };
 
 export function Mascot({ pose = "idle", size = MASCOT_SIZE.empty, className, title }: MascotProps) {
@@ -369,7 +404,7 @@ export function Mascot({ pose = "idle", size = MASCOT_SIZE.empty, className, tit
         <Face pose={pose} faceId={faceId} />
 
         {/* transfer folder rides in front of the body, under the gloves */}
-        {pose === "transfer" && (
+        {(pose === "transfer" || pose === "water") && (
           <>
             <PoseExtras pose={pose} />
             <Glove x={arms.leftHand[0]} y={arms.leftHand[1]} />
@@ -378,7 +413,7 @@ export function Mascot({ pose = "idle", size = MASCOT_SIZE.empty, className, tit
         )}
       </g>
 
-      {pose !== "transfer" && <PoseExtras pose={pose} />}
+      {pose !== "transfer" && pose !== "water" && <PoseExtras pose={pose} />}
     </svg>
   );
 }

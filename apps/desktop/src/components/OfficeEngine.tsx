@@ -1,4 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Mascot } from "./ui/Mascot";
+import { playReminderChime } from "./reminderSound";
 import {
   drainOfficeEvents, type LivePeerMetric, type UiSnapshotData,
 } from "../daemonClient";
@@ -30,6 +32,24 @@ export function OfficeEngine(props: {
   dndRef.current = settings.dnd_enabled ?? false;
   const tabRef = useRef(activeTab);
   tabRef.current = activeTab;
+  // Persistent reminder alerts: stay on screen (animated mascot
+  // card) with a repeating chime until Dismiss or Snooze.
+  const [alerts, setAlerts] = useState<Array<{ id: string; title: string; body: string; pose?: "water" | "stand" | "stretch" | "approval"; link?: string }>>([]);
+  const showAlert = useCallback((title: string, body: string, pose?: "water" | "stand" | "stretch" | "approval", link?: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setAlerts((prev) => [...prev.filter((a) => a.title !== title || a.body !== body), { id, title, body, pose, link }]);
+    if (!dndRef.current) playReminderChime();
+  }, []);
+  const showAlertRef = useRef(showAlert);
+  showAlertRef.current = showAlert;
+  // Repeat the chime while any alert is undismissed (DND = silent).
+  useEffect(() => {
+    if (!alerts.length) return;
+    const id = window.setInterval(() => {
+      if (!dndRef.current) playReminderChime();
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [alerts.length]);
   const connectedIds = liveMetrics.filter((m) => m.connected).map((m) => m.peer_id_hex);
   const connectedKey = connectedIds.join(",");
 
@@ -57,10 +77,17 @@ export function OfficeEngine(props: {
             if (!dndRef.current && tabRef.current !== "chat") {
               onToast("info", notice.title, notice.body);
             }
-            pushAlert(notice.title, notice.body);
-          } else if (notice && !dndRef.current) {
-            onToast("info", notice.title, notice.body);
-            pushAlert(notice.title, notice.body);
+            // Chat lands in the notification center like everything
+            // else; the bell dedupes by message id, and reading the
+            // channel marks this alert read automatically.
+            pushAlert(notice.title, notice.body,
+              { kind: notice.kind, channel: notice.channel, refId: notice.refId });
+          } else if (notice) {
+            // DND silences the toast only — the notification still
+            // lands in the bell count and the overlay.
+            if (!dndRef.current) onToast("info", notice.title, notice.body);
+            pushAlert(notice.title, notice.body,
+              { kind: notice.kind, channel: notice.channel, refId: notice.refId, link: notice.link });
           }
         } catch { /* malformed peer event ignored */ }
       }
@@ -102,8 +129,9 @@ export function OfficeEngine(props: {
         ...s,
         reminders: s.reminders.map((r) => r.id === due.id ? advanceReminder(r, Date.now()) : r),
       }));
-      pushAlert("Reminder", due.title);
-      if (!dndRef.current) onToast("info", "Reminder", due.title);
+      pushAlert("Reminder", due.title, { kind: "reminder", refId: `reminder:${due.id}:${due.snoozeUntil ?? due.at}`, link: due.link });
+      const pose = due.kind === "water" || due.kind === "stand" || due.kind === "stretch" ? due.kind : undefined;
+      showAlertRef.current(due.title, due.description || "Reminder", pose, due.link);
     };
     const id = window.setInterval(tick, 15_000);
     tick();
@@ -122,12 +150,13 @@ export function OfficeEngine(props: {
       timers.push(window.setInterval(() => {
         if (dndRef.current) return;
         if (islandOn) {
-          pushAlert("DriftPad mascot", msg);
+          pushAlert("DriftPad mascot", msg, { kind: "health", refId: `health:${kind}:${Math.floor(Date.now() / 60000)}` });
+          showAlertRef.current(msg, "From your DriftPad mascot", kind as "water" | "stand" | "stretch");
         } else {
           void import("@tauri-apps/api/core")
             .then(({ invoke }) => invoke("show_mascot_reminder", { kind }))
             .catch(() => {});
-          pushAlert("DriftPad mascot", msg);
+          pushAlert("DriftPad mascot", msg, { kind: "health", refId: `health:${kind}:${Math.floor(Date.now() / 60000)}` });
         }
       }, minutes * 60_000));
     };
@@ -138,14 +167,41 @@ export function OfficeEngine(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [healthKey]);
 
+  // Tasks due today / overdue land in the notification center
+  // once per task per day (deduped by refId), on any tab.
+  useEffect(() => {
+    const tick = () => {
+      const now = new Date();
+      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      for (const t of getOffice().tasks) {
+        if (t.done || !t.due || t.due > today) continue;
+        pushAlert(t.due < today ? "Task overdue" : "Task due today", t.title,
+          { kind: "task", refId: `task-due:${t.id}:${today}` });
+      }
+      // Meetings starting within 10 min (incl. invites we accepted
+      // without a local reminder) notify once, with Join link.
+      for (const m of getOffice().meetings ?? []) {
+        if (m.status === "cancelled" || m.status === "declined") continue;
+        const start = new Date(m.startAt).getTime();
+        if (start > Date.now() && start - Date.now() <= 10 * 60000) {
+          pushAlert("Meeting starting soon", m.title,
+            { kind: "meeting", refId: `meeting-soon:${m.id}:${m.startAt}`, link: m.link });
+        }
+      }
+    };
+    const id = window.setInterval(tick, 60_000);
+    tick();
+    return () => window.clearInterval(id);
+  }, []);
+
   // Focus timer completion (endsAt persisted in the store).
   useEffect(() => {
     const tick = () => {
       const ends = getOffice().focusEndsAt;
       if (ends && ends <= Date.now()) {
         updateOffice((s) => ({ ...s, focusEndsAt: null }));
-        pushAlert("Focus done", "Take a break");
-        if (!dndRef.current) onToast("info", "Focus done", "Take a break");
+        pushAlert("Focus done", "Take a break", { kind: "focus", refId: `focus:${ends}` });
+        showAlertRef.current("Focus done", "Take a break");
       }
     };
     const id = window.setInterval(tick, 1000);
@@ -178,5 +234,27 @@ export function OfficeEngine(props: {
     };
   }, []);
 
-  return null;
+  if (!alerts.length) return null;
+  return (
+    <div className="dp-reminder-stack" role="alertdialog" aria-label="Reminder">
+      {alerts.map((a) => (
+        <div key={a.id} className="dp-reminder-card">
+          <span className="dp-reminder-mascot"><Mascot pose={a.pose ?? "approval"} size={54} /></span>
+          <span className="dp-reminder-text">
+            <strong>{a.title}</strong>
+            <small>{a.body}</small>
+          </span>
+          <span className="dp-reminder-actions">
+            <button type="button" onClick={() => {
+              setAlerts((prev) => prev.filter((x) => x.id !== a.id));
+              window.setTimeout(() => showAlertRef.current(a.title, a.body, a.pose, a.link), 10 * 60_000);
+            }}>Snooze 10m</button>
+            {a.link && <a className="dp-ofc-primary dp-reminder-join" href={a.link} target="_blank" rel="noreferrer">Join</a>}
+            <button type="button" className="dp-ofc-primary" onClick={() =>
+              setAlerts((prev) => prev.filter((x) => x.id !== a.id))}>Dismiss</button>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
 }
