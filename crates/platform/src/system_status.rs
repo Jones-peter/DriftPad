@@ -113,3 +113,59 @@ fn linux_status() -> SystemStatus {
     }
     status
 }
+
+/// Sends a local media key (play_pause/next/prev/volume_up/
+/// volume_down/mute). Windows only; other platforms error
+/// honestly instead of pretending playback changed.
+///
+/// # Errors
+/// Unknown action, unsupported platform, or injection failure.
+pub fn media_control(action: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        };
+        let vk: u16 = match action {
+            "play_pause" => 0xB3,
+            "next" => 0xB0,
+            "prev" => 0xB1,
+            "volume_up" => 0xAF,
+            "volume_down" => 0xAE,
+            "mute" => 0xAD,
+            _ => return Err(format!("unknown media action {action}")),
+        };
+        for flags in [0u32, KEYEVENTF_KEYUP] {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            #[allow(unsafe_code)]
+            // SAFETY: one fully-initialised INPUT; SendInput reads it.
+            let sent = unsafe {
+                SendInput(
+                    1,
+                    &raw const input,
+                    i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(40),
+                )
+            };
+            if sent != 1 {
+                return Err("media key injection failed".to_owned());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = action;
+        Err("media control is Windows-only in this version".to_owned())
+    }
+}

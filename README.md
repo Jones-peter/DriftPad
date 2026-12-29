@@ -70,6 +70,8 @@ warn on first install.
 
 ## Features
 
+- **Local Office** — friendly systems pair once: chat, presence, shared tasks, team board, polls, notes, reminders, calendar, health reminders, focus and music, with a hidden top-edge Drift Island notch (hover to reveal).
+
 | | |
 | --- | --- |
 | **Mouse & keyboard** | One controller drives multiple systems; edge crossing between all of them, multi-monitor desk arrangement that syncs live to every connected system |

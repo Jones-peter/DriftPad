@@ -20,6 +20,23 @@ pub const fn drag_source_supported() -> bool {
 /// one. Blocking (COM); call from a dedicated thread at drag start.
 /// Empty when the foreground window is not a file manager, nothing
 /// is selected, or the platform has no drag-source backend.
+/// Cheap foreground check (window class only, no COM): true when
+/// Explorer/desktop is foreground. Callers gate the blocking
+/// selection snapshot on this so ordinary clicks in other apps
+/// never spawn snapshot threads — that per-click thread+retry
+/// churn was felt as improper/laggy clicks on the own system.
+#[must_use]
+pub fn foreground_is_file_manager() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::foreground_is_explorer().is_some()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[must_use]
 pub fn foreground_drag_files() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -286,7 +303,7 @@ mod windows {
         }
     }
 
-    fn foreground_is_explorer() -> Option<isize> {
+    pub(super) fn foreground_is_explorer() -> Option<isize> {
         #[allow(unsafe_code)]
         // SAFETY: plain window queries; class-name buffer is sized
         // and null-terminated by GetClassNameW within its length.

@@ -339,6 +339,9 @@ export function SettingsPage({
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginMessage, setPluginMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profilePicture, setProfilePicture] = useState("");
   const [resetDone, setResetDone] = useState(false);
 
   const resetToDefaults = () => {
@@ -1005,6 +1008,82 @@ export function SettingsPage({
               <span className="dp-mono">({snapshot.policy_source})</span> —{" "}
               {snapshot.locked_settings.length} setting(s) locked.
             </NoticeBanner>
+          </div>
+        )}
+
+        {showNetworkSummary && (
+          <GroupedSection title="Profile & office">
+            <GroupedRow
+              icon={<GroupedIconBadge tone="teal"><ComputerIcon size={15} /></GroupedIconBadge>}
+              title={snapshot.config.settings.profile_name?.trim() || snapshot.config.machine_name}
+              description={`Presence ${snapshot.config.settings.presence_status ?? "online"}${snapshot.config.settings.dnd_enabled ? " · Do not disturb" : ""} · water ${snapshot.config.settings.health_water_minutes ?? 60}m · stand ${snapshot.config.settings.health_stand_minutes ?? 45}m`}
+              trailing={
+                <>
+                  {snapshot.config.settings.profile_picture ? (
+                    <img className="dp-avatar" src={snapshot.config.settings.profile_picture} alt="" />
+                  ) : null}
+                  <ActionButton size="sm" onClick={() => {
+                    setProfileName(snapshot.config.settings.profile_name ?? "");
+                    setProfilePicture(snapshot.config.settings.profile_picture ?? "");
+                    setProfileOpen(true);
+                  }}>Edit profile</ActionButton>
+                </>
+              }
+            />
+          </GroupedSection>
+        )}
+
+        {profileOpen && (
+          <div className="dp-profile-overlay" role="dialog" aria-modal="true" aria-label="Edit profile">
+            <div className="dp-profile-popup">
+              <h3>Edit profile</h3>
+              {profilePicture
+                ? <img className="dp-avatar dp-avatar--large" src={profilePicture} alt="" />
+                : <Mascot pose="idle" size={64} />}
+              <label>Display name
+                <input value={profileName} maxLength={48} placeholder={snapshot.config.machine_name}
+                  onChange={(e) => setProfileName(e.target.value)} />
+              </label>
+              <label>Profile picture
+                <input type="file" accept="image/*" onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const img = new Image();
+                    img.onload = () => {
+                      const canvas = document.createElement("canvas");
+                      canvas.width = 96; canvas.height = 96;
+                      canvas.getContext("2d")?.drawImage(img, 0, 0, 96, 96);
+                      setProfilePicture(canvas.toDataURL("image/jpeg", 0.82));
+                    };
+                    img.src = String(reader.result ?? "");
+                  };
+                  reader.readAsDataURL(file);
+                }} />
+              </label>
+              <label>Presence
+                <select value={snapshot.config.settings.presence_status ?? "online"}
+                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, presence_status: e.target.value as "online" | "away" | "busy" } }))}>
+                  <option value="online">Online</option><option value="away">Away</option><option value="busy">Busy</option>
+                </select>
+              </label>
+              <label>Water reminder (minutes, 0 off)
+                <input type="number" min={0} max={480} value={snapshot.config.settings.health_water_minutes ?? 60}
+                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, health_water_minutes: Math.max(0, Number(e.target.value) || 0) } }))} />
+              </label>
+              <label>Stand reminder (minutes, 0 off)
+                <input type="number" min={0} max={480} value={snapshot.config.settings.health_stand_minutes ?? 45}
+                  onChange={(e) => onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, health_stand_minutes: Math.max(0, Number(e.target.value) || 0) } }))} />
+              </label>
+              <div className="dp-office-row">
+                <button type="button" onClick={() => setProfileOpen(false)}>Cancel</button>
+                <button type="button" onClick={() => {
+                  onUpdateConfig((cfg) => ({ ...cfg, settings: { ...cfg.settings, profile_name: profileName.trim(), profile_picture: profilePicture } }));
+                  setProfileOpen(false);
+                }}>Save profile</button>
+              </div>
+            </div>
           </div>
         )}
 

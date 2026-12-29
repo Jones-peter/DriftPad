@@ -3,6 +3,9 @@ import {
   fetchLivePeerMetrics,
   fetchLocalSystemStatus,
   fetchPendingPairingRequest,
+  fetchUiSnapshot,
+  peekOfficeEvents,
+  respondToPairingRequest,
   subscribeTransferProgress,
   type LivePeerMetric,
   type SystemStatus,
@@ -54,7 +57,7 @@ export function deriveIslandState(input: {
       kind: "approval",
       pose: "approval",
       title: `${input.pending.peer_name} wants to connect`,
-      detail: "Tap Open to review the request",
+      detail: "Accept or reject right here",
       chips,
     };
   }
@@ -160,6 +163,9 @@ export function DriftIsland() {
   const [metrics, setMetrics] = useState<LivePeerMetric[]>([]);
   const [localStatus, setLocalStatus] = useState<SystemStatus | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const [responding, setResponding] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // The island window must be transparent; only the pill paints.
   useEffect(() => {
@@ -196,11 +202,84 @@ export function DriftIsland() {
     };
   }, [mock]);
 
-  const state = mock ?? deriveIslandState({ pending, transfer, metrics, localStatus });
-  // Approval and transfer expand on their own; the rest is a pill
-  // until clicked.
-  const open =
-    expanded || state.kind === "approval" || state.kind === "transfer";
+  // Office chat + health notifications in the notch (DND quiet).
+  useEffect(() => {
+    if (mock) return;
+    let active = true;
+    let seen = new Set<string>();
+    let first = true;
+    let dnd = false;
+    let water = 60;
+    let stand = 45;
+    const loadSettings = () => void fetchUiSnapshot().then((snap) => {
+      dnd = snap.config.settings.dnd_enabled ?? false;
+      water = snap.config.settings.health_water_minutes ?? 60;
+      stand = snap.config.settings.health_stand_minutes ?? 45;
+    }).catch(() => {});
+    loadSettings();
+    const settingsId = window.setInterval(loadSettings, 60_000);
+    const poll = async () => {
+      const events = await peekOfficeEvents();
+      if (!active) return;
+      const keys = events.map(([peer, json]) => `${peer}:${json}`);
+      if (!first && !dnd) {
+        for (const [peer, json] of events) {
+          if (seen.has(`${peer}:${json}`)) continue;
+          try {
+            const ev = JSON.parse(json) as Record<string, unknown>;
+            if (ev.type === "chat") setNotice(`${String(ev.fromName ?? "System")}: ${String(ev.text ?? "")}`);
+            else if (ev.type === "shared-task") setNotice("Shared task updated");
+            else if (ev.type === "poll") setNotice(`Poll: ${String(ev.question ?? "")}`);
+            else if (ev.type === "board") setNotice("Team board updated");
+          } catch { /* ignore */ }
+        }
+      }
+      seen = new Set(keys);
+      first = false;
+    };
+    const id = window.setInterval(() => void poll(), 2000);
+    void poll();
+    const healthTimers: number[] = [];
+    const arm = (getMinutes: () => number, msg: string) => {
+      const tick = () => {
+        const m = getMinutes();
+        if (m > 0 && !dnd) setNotice(msg);
+        healthTimers.push(window.setTimeout(tick, Math.max(1, m) * 60_000));
+      };
+      healthTimers.push(window.setTimeout(tick, Math.max(1, getMinutes()) * 60_000));
+    };
+    arm(() => water, "💧 Water time — mascot says drink up");
+    arm(() => stand, "🚶 Stand and stretch a little");
+    return () => {
+      active = false;
+      window.clearInterval(id);
+      window.clearInterval(settingsId);
+      healthTimers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [mock]);
+
+  const baseState = mock ?? deriveIslandState({ pending, transfer, metrics, localStatus });
+  const state: IslandState = notice && baseState.kind !== "approval"
+    ? { ...baseState, kind: "connected", pose: "idle", title: notice, detail: "DriftPad Office" }
+    : baseState;
+  // Hidden by default: a thin top-edge strip, hover reveals the
+  // pill. Approval/transfer auto-reveal expanded (request shows
+  // in the notch even when the app is minimised).
+  const urgent = state.kind === "approval" || state.kind === "transfer" || notice !== null;
+  const open = urgent || (revealed && expanded);
+  const visible = urgent || revealed;
+  const mode = open ? "open" : visible ? "pill" : "hidden";
+  useEffect(() => {
+    void import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke("island_set_mode", { mode }))
+      .catch(() => {});
+  }, [mode]);
+  const respond = (accept: boolean) => {
+    if (!pending || responding) return;
+    setResponding(true);
+    void respondToPairingRequest(pending.id, accept, pending.file_access_default ?? true)
+      .finally(() => setResponding(false));
+  };
 
   const openApproval = () => {
     void import("@tauri-apps/api/core")
@@ -213,8 +292,24 @@ export function DriftIsland() {
       .catch(() => {});
   };
 
+  if (!visible) {
+    return (
+      <button
+        type="button"
+        className="dp-island-strip"
+        aria-label="Show Drift Island"
+        onMouseEnter={() => setRevealed(true)}
+        onFocus={() => setRevealed(true)}
+      >
+        <span />
+      </button>
+    );
+  }
   return (
-    <div className="dp-island-wrap">
+    <div
+      className="dp-island-wrap"
+      onMouseLeave={() => { setExpanded(false); if (!urgent) setRevealed(false); }}
+    >
       <div
         className={`dp-island dp-island--${state.kind}${open ? " dp-island--open" : ""}`}
         role="status"
@@ -224,7 +319,7 @@ export function DriftIsland() {
           type="button"
           className="dp-island-main"
           aria-expanded={open}
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => { setNotice(null); setExpanded((v) => !v); }}
           onMouseEnter={() => setExpanded(true)}
           onMouseLeave={() => setExpanded(false)}
         >
@@ -258,9 +353,17 @@ export function DriftIsland() {
           </div>
         )}
         {open && state.kind === "approval" && (
-          <button type="button" className="dp-island-action" onClick={openApproval}>
-            Open request
-          </button>
+          <div className="dp-island-actions">
+            <button type="button" className="dp-island-action ghost" disabled={responding} onClick={() => respond(false)}>
+              Reject
+            </button>
+            <button type="button" className="dp-island-action" disabled={responding} onClick={() => respond(true)}>
+              Accept
+            </button>
+            <button type="button" className="dp-island-action ghost" onClick={openApproval}>
+              Details
+            </button>
+          </div>
         )}
         {open && state.kind !== "approval" && (
           <button type="button" className="dp-island-action ghost" onClick={openMain}>

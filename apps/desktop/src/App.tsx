@@ -58,6 +58,7 @@ import {
 import { DeskPage } from "./pages/DeskPage";
 import { HomePage } from "./pages/HomePage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { OfficePage } from "./pages/OfficePage";
 import { TransfersPage, type QueuedTransfer } from "./pages/TransfersPage";
 import { mergeDeskMonitors } from "./deskLayout";
 import { buildRadarPeers } from "./components/home/radarLayout";
@@ -306,7 +307,7 @@ function MainApp() {
     const tab = import.meta.env.DEV
       ? new URLSearchParams(window.location.search).get("tab")
       : null;
-    return tab === "arrange" || tab === "transfers" || tab === "settings" ? tab : "home";
+    return tab === "arrange" || tab === "transfers" || tab === "settings" || tab === "office" ? tab : "home";
   });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<QueuedTransfer[]>(() => devTransfersMock());
@@ -1182,6 +1183,15 @@ function MainApp() {
             onShareQrRemote={openQrShareRemote}
             qrShareEnabled={snapshot.config.settings.qr_share_enabled ?? true}
             onGoHome={() => setActiveTab("home")}
+            onToast={pushToast}
+          />
+        )}
+
+        {activeTab === "office" && (
+          <OfficePage
+            snapshot={snapshot}
+            liveMetrics={liveMetrics}
+            onUpdateConfig={updateConfig}
             onToast={pushToast}
           />
         )}
