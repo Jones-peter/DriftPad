@@ -25,13 +25,13 @@ import { SplashScreen } from "./components/shell/SplashScreen";
 import { StatusBar } from "./components/shell/StatusBar";
 import { ProfileMenu } from "./components/shell/ProfileMenu";
 import { NotificationsSidebar } from "./components/shell/NotificationsSidebar";
+import { PrivacyLock } from "./components/shell/PrivacyLock";
 import { pushAlert } from "./pages/officeStore";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ui/ToastStack";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ApprovalWindow } from "./components/ApprovalWindow";
 import {
   connectByConnectionNumber,
-  connectWorkdeskPeer,
   createFallbackSnapshot,
   deletePeer,
   disconnectPeer,
@@ -1262,13 +1262,7 @@ function MainApp() {
         {activeTab === "people" && (
           <PeoplePage snapshot={snapshot} liveMetrics={liveMetrics} onUpdateConfig={updateConfig} onToast={pushToast}
             onOpenChat={openChat} onAddFriend={() => setActiveTab("home")}
-            pendingPairing={pendingPairing}
-            onConnectPeer={(peerIdHex) => {
-              // Chat channel only — never a control approval prompt.
-              void connectWorkdeskPeer(peerIdHex)
-                .then((msg) => pushToast("info", "Work Desk", msg))
-                .catch((err) => pushToast("warn", "Connect for chat", String(err)));
-            }} />
+            pendingPairing={pendingPairing} />
         )}
         {activeTab === "workdesk" && (
           <WorkDeskPage
@@ -1289,6 +1283,7 @@ function MainApp() {
         )}
       </div>
 
+      <PrivacyLock />
       <OfficeEngine snapshot={snapshot} liveMetrics={liveMetrics} activeTab={activeTab} onToast={pushToast} />
       <StatusBar
         quicListening={snapshot.quic_listening}

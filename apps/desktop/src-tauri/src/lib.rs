@@ -956,6 +956,21 @@ fn open_downloads_folder() -> Result<(), String> {
     driftpad_platform::open_folder_in_file_manager(&dir).map_err(|e| e.to_string())
 }
 
+/// Opens a meeting/reminder Join link in the system browser.
+/// https only, no whitespace/control characters, length-capped —
+/// a peer-supplied invite link can never become a local file,
+/// custom-protocol or script launch.
+#[tauri::command]
+fn open_join_url(url: String) -> Result<(), String> {
+    let ok = url.starts_with("https://")
+        && url.len() <= 500
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if !ok {
+        return Err("Only https meeting links can be opened.".to_owned());
+    }
+    driftpad_platform::open_url_in_browser(&url).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let allowed = url.starts_with("https://github.com/Jones-peter/DriftPad")
@@ -1496,11 +1511,13 @@ fn close_approval_window(app: &AppHandle) {
 /// the window now shrinks to what is actually visible.
 const ISLAND_HIDDEN_SIZE: (f64, f64) = (240.0, 10.0);
 const ISLAND_PILL_SIZE: (f64, f64) = (290.0, 72.0);
+const ISLAND_NOTICE_SIZE: (f64, f64) = (430.0, 72.0);
 const ISLAND_OPEN_SIZE: (f64, f64) = (520.0, 360.0);
 
 fn island_size(mode: &str) -> (f64, f64) {
     match mode {
         "pill" => ISLAND_PILL_SIZE,
+        "notice" => ISLAND_NOTICE_SIZE,
         "open" => ISLAND_OPEN_SIZE,
         _ => ISLAND_HIDDEN_SIZE,
     }
@@ -2289,6 +2306,7 @@ pub fn run() -> Result<(), tauri::Error> {
             pick_files_for_transfer,
             open_downloads_folder,
             open_external_url,
+            open_join_url,
             check_for_update,
             download_and_install_update,
             list_live_peer_metrics,

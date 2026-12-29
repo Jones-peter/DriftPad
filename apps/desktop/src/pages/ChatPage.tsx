@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LivePeerMetric, type UiSnapshotData } from "../daemonClient";
 import {
-  channelTargets, identityFor, markChannelRead, sendOffice, uid, updateOffice, useOfficeState,
+  channelTargets, deliveryProof, flushOutbox, identityFor, markChannelRead, retryQueued, sendOffice, uid, updateOffice, useOfficeState,
   type ChatMsg, type Group,
 } from "./officeStore";
 import { Mascot } from "../components/ui/Mascot";
@@ -56,6 +56,7 @@ export function ChatPage(props: {
   const [chatSearch, setChatSearch] = useState<string | null>(null);
   const [matchIdx, setMatchIdx] = useState(0);
   const [flash, setFlash] = useState<string | null>(null);
+  const [proofFor, setProofFor] = useState<string | null>(null);
   const typing = state.typing ?? {};
   const [, setNowTick] = useState(0);
   useEffect(() => {
@@ -145,7 +146,7 @@ export function ChatPage(props: {
     const anyoneOnline = targets === null
       ? connected.length > 0
       : targets.some((id) => connected.some((m) => m.peer_id_hex === id));
-    if (!anyoneOnline) msg.queued = true;
+    if (!anyoneOnline) msg.queued = true; else msg.sentAt = Date.now();
     setState((s) => ({ ...s, chat: [...s.chat.slice(-399), msg] }));
     send({ type: "chat", channel: ch, msgId: msg.id, text: msg.text,
       replyTo: msg.replyTo, attachment: msg.attachment, voice: msg.voice, forwarded: msg.forwarded }, ch, msg.id);
@@ -267,21 +268,39 @@ export function ChatPage(props: {
     onToast("info", "Group created", name);
   };
 
-  const lastFor = (id: string) => [...state.chat].reverse().find((m) => (m.channel ?? "desk") === id);
+  // One pass over chat builds every conversation's last message,
+  // unread count, mention flag and search hit — O(messages +
+  // conversations), replacing a full chat rescan per conversation
+  // per filter. Recent activity sorts first (unread breaks ties).
+  const convIndex = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const mention = `@${myName}`;
+    const map = new Map<string, { last?: ChatMsg; unread: number; mention: boolean; hit: boolean }>();
+    for (const m of state.chat) {
+      const id = m.channel ?? "desk";
+      let e = map.get(id);
+      if (!e) { e = { unread: 0, mention: false, hit: false }; map.set(id, e); }
+      if (!e.last || m.at >= e.last.at) e.last = m;
+      if (!m.mine && m.at > (state.chatRead?.[id] ?? 0)) e.unread++;
+      if (!e.mention && m.text.includes(mention)) e.mention = true;
+      if (q && !e.hit && m.text.toLowerCase().includes(q)) e.hit = true;
+    }
+    return map;
+  }, [state.chat, state.chatRead, search, myName]);
   const convAll = [
-    { id: "desk", label: "Whole desk", sub: `${connected.length} connected`, kind: "team" as const },
-    ...state.groups.map((g) => ({ id: `group:${g.id}`, label: g.name, sub: `${(g.memberIds ?? g.members).length} members`, kind: "team" as const })),
-    ...people.map((person) => ({ id: `private:${person.id}`, label: person.name, sub: person.online ? "Private chat" : "Private chat · offline, messages queue", kind: "private" as const })),
+    { id: "desk", label: "Whole desk", sub: `${connected.length} on your network`, kind: "team" as const, online: connected.length > 0 },
+    ...state.groups.map((g) => ({ id: `group:${g.id}`, label: g.name, sub: `${(g.memberIds ?? g.members).length} members`, kind: "team" as const, online: (g.memberIds ?? []).some((id) => connected.some((m) => m.peer_id_hex === id)) })),
+    ...people.map((person) => ({ id: `private:${person.id}`, label: person.name, sub: person.online ? "Private chat" : "Offline · messages queue", kind: "private" as const, online: person.online })),
   ].map((c) => {
-    const last = lastFor(c.id);
-    const seenAt = state.chatRead?.[c.id] ?? 0;
+    const e = convIndex.get(c.id);
+    const last = e?.last;
     return { ...c, preview: last ? `${last.mine ? "You: " : c.kind === "team" ? `${last.from}: ` : ""}${previewOf(last)}` : c.sub, at: last?.at,
-      unread: c.id === channel ? 0 : state.chat.filter((m) => (m.channel ?? "desk") === c.id && !m.mine && m.at > seenAt).length };
-  });
-  const conv = convAll.filter((c) => c.label.toLowerCase().includes(search.toLowerCase())
-      || state.chat.some((m) => (m.channel ?? "desk") === c.id && m.text.toLowerCase().includes(search.toLowerCase())))
+      unread: c.id === channel ? 0 : (e?.unread ?? 0), mention: e?.mention ?? false, hit: e?.hit ?? false };
+  }).sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || b.unread - a.unread || a.label.localeCompare(b.label));
+  const q = search.trim().toLowerCase();
+  const conv = convAll.filter((c) => !q || c.label.toLowerCase().includes(q) || c.hit)
     .filter((c) => chip === "all" || (chip === "teams" && c.kind === "team") || (chip === "unread" && c.unread > 0)
-      || (chip === "mentions" && state.chat.some((m) => (m.channel ?? "desk") === c.id && m.text.includes(`@${myName}`))));
+      || (chip === "mentions" && c.mention));
 
   const matches = chatSearch?.trim()
     ? messages.filter((m) => !m.deleted && m.text.toLowerCase().includes(chatSearch.trim().toLowerCase()))
@@ -369,6 +388,7 @@ export function ChatPage(props: {
                   <button type="button" onClick={() => { setForwarding(m); setMenuFor(null); }}><ForwardIcon size={14} /> Forward</button>
                   <button type="button" onClick={() => { void navigator.clipboard?.writeText(m.text); setMenuFor(null); }}><CopyIcon size={14} /> Copy</button>
                   {m.mine && m.text && <button type="button" onClick={() => { setEditing(m); setText(m.text); setReplyTo(null); setMenuFor(null); }}><PencilIcon size={14} /> Edit</button>}
+                  {m.mine && <button type="button" onClick={() => { setProofFor(m.id); setMenuFor(null); }}><InfoIcon size={14} /> Delivery proof</button>}
                   <button type="button" className="danger" onClick={() => deleteMsg(m)}>
                     <TrashIcon size={14} /> {m.mine ? "Delete for everyone" : "Delete for me"}</button>
                 </div>
@@ -400,7 +420,7 @@ export function ChatPage(props: {
             <button key={c.id} type="button" className={`dp-ofc-conv${channel === c.id ? " on" : ""}`} onClick={() => setChannel(c.id)}>
               <span className="dp-ofc-avatarwrap">
                 <span className={`dp-ofc-avatar dp-ofc-avatar--${c.label.length % 4}`}>{c.kind === "team" ? c.label.split(" ").map((w) => w[0]).slice(0, 2).join("") : c.label.slice(0, 1)}</span>
-                <i className="dp-ofc-dot" />
+                {c.online && <i className="dp-ofc-dot" />}
               </span>
               <span className="dp-ofc-convtext">
                 <span className="dp-ofc-convtop"><strong>{c.label}</strong><small>{c.at ? fmtTime(c.at) : ""}</small></span>
@@ -412,24 +432,32 @@ export function ChatPage(props: {
             </button>
           ))}
           {conv.length === 0 && <p className="dp-ofc-empty">No conversations here yet.</p>}
-          {connected.length === 0 && <p className="dp-ofc-empty">Connect a system from Discover to chat. Friendly systems pair once.</p>}
+          {people.length === 0 && <p className="dp-ofc-empty">Systems paired once from Discover appear here automatically — no connect step for chat.</p>}
         </div>
         <button type="button" className="dp-ofc-newgroup" onClick={() => setCreating(true)}><PlusIcon size={14} /> New group</button>
       </aside>
 
       <section className="dp-ofc-thread">
         <div className="dp-ofc-thread-head">
-          <span className="dp-ofc-avatarwrap"><span className={`dp-ofc-avatar dp-ofc-avatar--${channelLabel.length % 4}`}>{channelLabel.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span><i className="dp-ofc-dot" /></span>
+          <span className="dp-ofc-avatarwrap"><span className={`dp-ofc-avatar dp-ofc-avatar--${channelLabel.length % 4}`}>{channelLabel.split(" ").map((w) => w[0]).slice(0, 2).join("")}</span>{connected.length > 0 && <i className="dp-ofc-dot" />}</span>
           <div className="dp-ofc-thread-title">
             <strong>{channelLabel}</strong>
             <small>{typingHere ? <span className="dp-wa-typing-label">{typingHere} is typing…</span>
               : channel.startsWith("group:") ? `${state.groups.find((g) => `group:${g.id}` === channel)?.members.length ?? 0} members, ${connected.length} online`
-              : channel === "desk" ? `${connected.length} connected on your desk` : "Private · local network only"}</small>
+              : channel === "desk" ? `${connected.length} on your network` : "Private · encrypted on your network"}</small>
           </div>
           <div className="dp-ofc-thread-actions">
             <button type="button" aria-label="Search in chat" title="Search in chat" className={chatSearch !== null ? "on" : ""}
               onClick={() => { setChatSearch(chatSearch === null ? "" : null); setMatchIdx(0); }}><SearchIcon size={16} /></button>
             <button type="button" aria-label="Team info" className={showInfo ? "on" : ""} onClick={() => setShowInfo((v) => !v)}><InfoIcon size={16} /></button>
+            {messages.length > 0 && (
+              <button type="button" aria-label="Clear this chat on this system" title="Clear this chat on this system"
+                onClick={() => {
+                  if (!window.confirm(`Clear ${channelLabel} messages on this system? Other systems keep their copy.`)) return;
+                  setState((st) => ({ ...st, chat: st.chat.filter((m) => (m.channel ?? "desk") !== channel) }));
+                  onToast("info", "Chat cleared", "Messages removed on this system.");
+                }}><TrashIcon size={16} /></button>
+            )}
           </div>
         </div>
         {chatSearch !== null && (
@@ -495,7 +523,7 @@ export function ChatPage(props: {
           <div className="dp-ofc-info-hero"><Mascot pose="connected" size={104} /></div>
           <strong className="dp-ofc-info-name">{channelLabel}</strong>
           <small>{channel === "desk" ? "Everyone connected" : channel.startsWith("group:") ? "Group chat" : "Private chat"} · local network</small>
-          <div className="dp-ofc-info-row"><span>Connected systems</span><b>{connected.length}</b></div>
+          <div className="dp-ofc-info-row"><span>On your network</span><b>{connected.length}</b></div>
           <div className="dp-ofc-info-row"><span>Messages</span><b>{messages.length}</b></div>
           <div className="dp-ofc-info-row"><span>Groups</span><b>{state.groups.length}</b></div>
           {starred.length > 0 && <>
@@ -522,7 +550,7 @@ export function ChatPage(props: {
               </span>
             ))}
           </div>
-          <p className="dp-ofc-info-note">Friendly systems pair once and are remembered. Control still asks approval every time.</p>
+          <p className="dp-ofc-info-note">Encrypted in transit (TLS 1.3) between paired systems only — sniffing the network shows no message text. Friendly systems pair once; mouse/keyboard control still asks approval every time.</p>
         </aside>
       )}
 
@@ -564,6 +592,26 @@ export function ChatPage(props: {
           </div>
         </div>
       )}
+      {proofFor && (() => { const m = state.chat.find((x) => x.id === proofFor); if (!m) return null; return (
+        <div className="dp-modal-backdrop" onClick={() => setProofFor(null)}>
+          <div className="dp-modal dp-proof-modal" role="dialog" aria-label="Delivery proof" onClick={(e) => e.stopPropagation()}>
+            <h3>Delivery proof</h3>
+            <p className="dp-proof-text">{previewOf(m).slice(0, 140)}</p>
+            <ol className="dp-proof-steps">
+              {deliveryProof(m, state).map((step) => (
+                <li key={step.label} className={step.done ? "done" : ""}>
+                  <span>{step.done ? "✓" : "◷"}</span><strong>{step.label}</strong>
+                  <small>{step.at ? new Date(step.at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "waiting"}</small>
+                </li>))}
+            </ol>
+            <p className="dp-proof-note">Encrypted peer-to-peer. Queued messages retry automatically with backoff and sync when the system reconnects.</p>
+            <div className="dp-modal-actions">
+              {m.queued && <button type="button" className="dp-ofc-primary" onClick={() => { retryQueued(m.id); void flushOutbox(connected.map((x) => x.peer_id_hex)); }}>Retry now</button>}
+              <button type="button" onClick={() => setProofFor(null)}>Close</button>
+            </div>
+          </div>
+        </div>); })()}
+
     </div>
   );
 }

@@ -677,6 +677,19 @@ export function compareSemver(a: string, b: string): number {
   return pa.beta > pb.beta ? 1 : -1;
 }
 
+/** Meeting/reminder Join links: https only, opened in the system
+ *  browser via a dedicated command. Plain <a target="_blank"> does
+ *  not reliably leave the Tauri webview, so Join must go through
+ *  here. Anything non-https is refused. */
+export async function openJoinUrl(url: string): Promise<void> {
+  if (!/^https:\/\/[^\s]+$/.test(url) || url.length > 500) return;
+  if (isTauriRuntime()) {
+    await invoke("open_join_url", { url });
+  } else if (typeof window !== "undefined") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("open_external_url", { url });

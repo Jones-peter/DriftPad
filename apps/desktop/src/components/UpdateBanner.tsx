@@ -59,7 +59,7 @@ export function UpdateBanner({ currentVersion, updateChannel }: UpdateBannerProp
         <Mascot pose="success" size={MASCOT_SIZE.inline} />
         <span>
           {label}.
-          {message ? ` ${message}` : ""}
+          {message ? ` ${message}` : ""} Signed release — signature and checksum verified before install; unsigned builds are refused.
         </span>
       {result.installerUrl ? (
         <ActionButton

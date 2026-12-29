@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  advanceReminder, buildDaySchedule, buildUpcoming, monthDayKinds, applyOfficeEvent, channelTargets, emptyOffice, getOffice,
-  markAllNotificationsRead, markChannelRead, snoozeReminderAt, unreadNotificationCount, updateOffice, parseQuickCapture, meetingConflicts, nextFreeSlot, type Reminder,
+  advanceReminder, buildDaySchedule, buildSmartDay, deliveryProof, liveActivity, buildUpcoming, monthDayKinds, applyOfficeEvent, channelTargets, emptyOffice, getOffice,
+  hashPin, verifyPin, markAllNotificationsRead, markChannelRead, dueReminder, snoozeReminderAt, unreadNotificationCount, updateOffice, parseQuickCapture, meetingConflicts, nextFreeSlot, type Reminder,
 } from "./officeStore";
 
 const me = { myId: "peer-me", myName: "Me" };
@@ -25,9 +25,12 @@ describe("applyOfficeEvent identity", () => {
     // Spoofed channel: peer-b claims private:peer-a channel.
     applyOfficeEvent("peer-b", { type: "chat", channel: "private:peer-a", msgId: "x1", text: "spoof", fromName: "A" }, me);
     expect(getOffice().chat).toHaveLength(0);
-    applyOfficeEvent("peer-a", { type: "chat", channel: "private:peer-a", msgId: "x2", text: "hi", fromName: "A" }, me);
+    // Real wire form: the sender addresses the channel by the
+    // recipient id; locally it is stored under the sender id.
+    applyOfficeEvent("peer-a", { type: "chat", channel: "private:peer-me", msgId: "x2", text: "hi", fromName: "A" }, me);
     expect(getOffice().chat).toHaveLength(1);
     expect(getOffice().chat[0]?.fromId).toBe("peer-a");
+    expect(getOffice().chat[0]?.channel).toBe("private:peer-a");
     // Another peer cannot edit/delete it by claiming the name.
     applyOfficeEvent("peer-b", { type: "chat-edit", msgId: "x2", text: "hacked", fromName: "A" }, me);
     applyOfficeEvent("peer-b", { type: "chat-delete", msgId: "x2", fromName: "A" }, me);
@@ -69,9 +72,21 @@ describe("reminders", () => {
     id: "r", title: "Water", kind: "water", repeat: "interval", everyMinutes: 15,
     at: new Date(1_000_000).toISOString(), enabled: true,
   };
-  it("interval advances from max(due, now)", () => {
+  it("interval keeps its schedule phase even when it fires late", () => {
+    // Due 1_000_000, fired at 2_000_000: next phase slot, not now+15m.
     const next = advanceReminder(base, 2_000_000);
-    expect(new Date(next.at).getTime()).toBe(2_000_000 + 15 * 60000);
+    expect(new Date(next.at).getTime()).toBe(1_000_000 + 2 * 15 * 60000);
+  });
+  it("daily keeps local time-of-day; dueReminder picks the earliest", () => {
+    const daily = { ...base, repeat: "daily" as const, at: new Date(2026, 11, 20, 9, 30).toISOString() };
+    const next = new Date(advanceReminder(daily, new Date(2026, 11, 29, 10, 0).getTime()).at);
+    expect([next.getDate(), next.getHours(), next.getMinutes()]).toEqual([30, 9, 30]);
+    const state = { ...emptyOffice, reminders: [
+      { ...base, id: "later", at: new Date(5000).toISOString() },
+      { ...base, id: "earliest", at: new Date(3000).toISOString() },
+      { ...base, id: "future", at: new Date(999999).toISOString() },
+    ] };
+    expect(dueReminder(state, 10000)?.id).toBe("earliest");
   });
   it("snooze never pulls a future reminder earlier", () => {
     const future = { ...base, at: new Date(10_000_000).toISOString() };
@@ -195,6 +210,12 @@ describe("smart capture + scheduling", () => {
     const r = parseQuickCapture("remind drink water in 15 min", now);
     expect(r?.kind).toBe("reminder");
     expect(r?.at).toBe(now + 15 * 60000);
+    // "next friday" = coming week; "in 2 days"; "noon".
+    expect(parseQuickCapture("task report next friday", now)?.due).toBe("2027-01-08");
+    expect(parseQuickCapture("task report in 2 days", now)?.due).toBe("2026-12-31");
+    const noon = parseQuickCapture("tomorrow noon meeting with Priya", now);
+    expect(new Date(noon?.at ?? 0).getHours()).toBe(12);
+    expect(noon?.title).not.toContain("noon");
   });
   it("finds conflicts and the next free slot", () => {
     const state = { ...emptyOffice, meetings: [
@@ -208,5 +229,84 @@ describe("smart capture + scheduling", () => {
     expect(nextFreeSlot(state, ten, 30)).toBe(new Date(2026, 11, 29, 11, 0).getTime());
     expect(nextFreeSlot(state, new Date(2026, 11, 29, 19, 45).getTime(), 30))
       .toBe(new Date(2026, 11, 30, 9, 0).getTime());
+    // Odd clash end (11:07) aligns to the next 5-minute boundary.
+    const odd = { ...emptyOffice, meetings: [
+      { id: "c", title: "C", startAt: new Date(2026, 11, 29, 10, 37).toISOString(), durationMin: 30,
+        organizer: "Me", organizerId: "peer-me", inviteeIds: [], inviteeNames: [], status: "accepted", history: [] },
+    ] } as unknown as typeof emptyOffice;
+    expect(nextFreeSlot(odd, new Date(2026, 11, 29, 10, 40).getTime(), 30))
+      .toBe(new Date(2026, 11, 29, 11, 10).getTime());
+  });
+});
+
+describe("delivery proof + smart day + live activity", () => {
+  const now = new Date(2026, 11, 29, 9, 0).getTime();
+  it("proof timeline reflects queued/delivered/read", () => {
+    const msg = { id: "m1", from: "Me", text: "hi", at: now, mine: true, queued: true } as never;
+    const queued = { ...emptyOffice, outbox: [{ id: "o1", peerId: "p1", json: "{}", at: now, msgId: "m1" }] };
+    expect(deliveryProof(msg, queued)[0]?.done).toBe(false);
+    const read = { ...(msg as object), queued: false, sentAt: now, deliveredAt: now + 1000, readAt: now + 2000, deliveredBy: ["p1"], readBy: ["p1"] } as never;
+    expect(deliveryProof(read, emptyOffice).every((x) => x.done)).toBe(true);
+  });
+  it("smart day finds free gap and focus size", () => {
+    const state = { ...emptyOffice, meetings: [
+      { id: "a", title: "A", startAt: new Date(2026, 11, 29, 10, 0).toISOString(), durationMin: 60,
+        organizer: "Me", organizerId: "peer-me", inviteeIds: [], inviteeNames: [], status: "accepted", history: [] },
+    ] } as unknown as typeof emptyOffice;
+    const day = buildSmartDay(state, now);
+    expect(day.freeGapMin).toBeGreaterThanOrEqual(60);
+    expect(day.focusSuggestionMin).toBe(50);
+    expect(day.overloaded).toBe(false);
+  });
+  it("live activity prefers focus, then meeting", () => {
+    expect(liveActivity({ ...emptyOffice, focusEndsAt: now + 10 * 60000 }, now)?.kind).toBe("focus");
+    const state = { ...emptyOffice, meetings: [
+      { id: "a", title: "Standup", startAt: new Date(now + 5 * 60000).toISOString(), durationMin: 15,
+        organizer: "Me", organizerId: "peer-me", inviteeIds: [], inviteeNames: [], status: "accepted", history: [] },
+    ] } as unknown as typeof emptyOffice;
+    expect(liveActivity(state, now)?.title).toBe("Standup");
+    expect(liveActivity(emptyOffice, now)).toBeNull();
+  });
+});
+
+describe("inbound hardening", () => {
+  it("peer cannot overwrite a private task or another owner's shared task", () => {
+    updateOffice(() => ({ ...emptyOffice, tasks: [
+      { id: "mine", title: "Private", done: false },
+      { id: "theirs", title: "Shared", done: false, shared: true, ownerId: "peer-a" },
+    ] }));
+    applyOfficeEvent("peer-b", { type: "shared-task", task: { id: "mine", title: "Hacked", done: true } }, me);
+    applyOfficeEvent("peer-b", { type: "shared-task", task: { id: "theirs", title: "Hacked", done: true } }, me);
+    expect(getOffice().tasks.map((t) => t.title)).toEqual(["Private", "Shared"]);
+    applyOfficeEvent("peer-a", { type: "shared-task", task: { id: "theirs", title: "Updated", done: true } }, me);
+    expect(getOffice().tasks[1]?.title).toBe("Updated");
+  });
+  it("board far-future timestamp cannot poison last-writer-wins", () => {
+    updateOffice(() => ({ ...emptyOffice }));
+    applyOfficeEvent("peer-a", { type: "board", text: "poison", at: Date.now() + 10 * 365 * 86400000 }, me);
+    applyOfficeEvent("peer-b", { type: "board", text: "legit later", at: Date.now() + 10 * 60000 }, me);
+    expect(getOffice().board).toBe("legit later");
+  });
+  it("oversized attachment data and spoofed read receipts are dropped", () => {
+    updateOffice(() => ({ ...emptyOffice, chat: [
+      { id: "m1", from: "A", fromId: "peer-a", text: "hi", at: Date.now(), channel: "private:peer-a" },
+    ] }));
+    applyOfficeEvent("peer-b", { type: "chat-read", msgId: "m1" }, me);
+    expect(getOffice().chat[0]?.readBy ?? []).toEqual([]);
+    applyOfficeEvent("peer-a", { type: "chat", channel: "private:peer-me", msgId: "m2", text: "file",
+      attachment: { name: "x.bin", size: 1, mime: "x", dataUrl: "data:x;base64," + "A".repeat(70000) } }, me);
+    expect(getOffice().chat.find((m) => m.id === "m2")?.attachment?.dataUrl).toBeUndefined();
+  });
+});
+
+describe("privacy PIN", () => {
+  it("v2 salted hash verifies, wrong PIN fails, legacy upgrades", async () => {
+    const stored = await hashPin("1234");
+    expect(stored.startsWith("v2:")).toBe(true);
+    expect((await verifyPin("1234", stored)).ok).toBe(true);
+    expect((await verifyPin("9999", stored)).ok).toBe(false);
+    const legacyBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("driftpad:1234"));
+    const legacy = [...new Uint8Array(legacyBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    expect(await verifyPin("1234", legacy)).toEqual({ ok: true, upgrade: true });
   });
 });

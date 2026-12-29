@@ -32,6 +32,8 @@ export interface ChatMsg {
   readBy?: string[]; deliveredBy?: string[];
   /** True while queued in the outbox (peer offline). */
   queued?: boolean;
+  /** Delivery proof timeline (epoch ms): sent -> delivered -> read. */
+  sentAt?: number; deliveredAt?: number; readAt?: number;
 }
 export interface Group { id: string; name: string; members: string[]; memberIds?: string[] }
 export interface Task {
@@ -73,7 +75,7 @@ export interface Meeting {
 }
 export interface PresenceInfo { name: string; status: "online" | "away" | "busy"; picture?: string; at: number }
 export interface FriendList { id: string; name: string; memberIds: string[] }
-export interface OutboxItem { id: string; peerId: string; json: string; at: number; msgId?: string }
+export interface OutboxItem { id: string; peerId: string; json: string; at: number; msgId?: string; attempts?: number; nextRetryAt?: number }
 export type AlertKind = "chat" | "mention" | "reaction" | "group" | "task" | "reminder" | "meeting" | "health" | "focus" | "board" | "poll" | "system";
 export interface AlertItem { id: string; title: string; body?: string; at: number; read?: boolean;
   kind?: AlertKind; channel?: string; refId?: string; link?: string }
@@ -90,13 +92,21 @@ export interface OfficeState {
   /** Latest island notice (chat/health/reminder), auto-expires. */
   notice?: { title: string; body?: string; at: number } | null;
   typing?: Record<string, { peerId: string; name: string; until: number }>;
+  /** Privacy lock (PIN stored only as SHA-256 hash) + local audit
+   *  trail of security-relevant actions. No message content ever. */
+  privacy?: { pinHash?: string; locked?: boolean; autoLockMinutes?: number; lastUnlockAt?: number;
+    failedAttempts?: number; lockoutUntil?: number };
+  auditTrail?: Array<{ at: number; action: string; detail?: string }>;
 }
 export const OFFICE_KEY = "driftpad.office.v1";
 export const emptyOffice: OfficeState = {
   chat: [], groups: [], notes: "", noteItems: [], tasks: [], reminders: [], events: [], meetings: [],
   board: "", poll: null, clipboardHistory: [], presence: {}, friendLists: [], outbox: [], alerts: [],
 };
-export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+export const uid = () =>
+  (typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+    : Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4));
 
 /** Dev-only populated preview (?officeMock=1) for reference screenshots. */
 function devOfficeSeed(): OfficeState | null {
@@ -107,7 +117,7 @@ function devOfficeSeed(): OfficeState | null {
     ...emptyOffice,
     chat: [
       { id: "m1", from: "Priya Nair", fromId: "peer-priya", text: "Hi team. The updated Q2 roadmap is ready for review. Can everyone check the deck before 3 PM?", at: now - 11 * 60000, channel: "group:product", pinned: true },
-      { id: "m2", from: "Jones Peter", fromId: "peer-me", text: "On it! Reviewed the slides — great progress on the metrics section.", at: now - 8 * 60000, mine: true, channel: "group:product", starred: true, reactions: { "❤️": ["peer-priya"], "👍": ["peer-alex", "peer-sarah"] }, readBy: ["peer-priya", "peer-alex"], deliveredBy: ["peer-priya", "peer-alex", "peer-sarah"] },
+      { id: "m2", from: "Jones Peter", fromId: "peer-me", text: "On it! Reviewed the slides — great progress on the metrics section.", at: now - 8 * 60000, mine: true, channel: "group:product", starred: true, reactions: { "❤️": ["peer-priya"], "👍": ["peer-alex", "peer-sarah"] }, readBy: ["peer-priya", "peer-alex"], deliveredBy: ["peer-priya", "peer-alex", "peer-sarah"], sentAt: now - 8 * 60000, deliveredAt: now - 7 * 60000, readAt: now - 5 * 60000 },
       { id: "m3", from: "Alex Morgan", fromId: "peer-alex", text: "I've added the new enterprise dashboard screens — file attached.", at: now - 6 * 60000, channel: "group:product", attachment: { name: "dashboard-screens.pdf", size: 18432, mime: "application/pdf" } },
       { id: "m4", from: "Priya Nair", fromId: "peer-priya", text: "Perfect, thank you! Let's finalize in today's standup.", at: now - 4 * 60000, channel: "group:product", replyTo: { id: "m1", from: "Priya Nair", text: "Hi team. The updated Q2 roadmap is ready for review." } },
       { id: "m5", from: "Priya Nair", fromId: "peer-priya", text: "That works! Let's sync at 3 PM", at: now - 21 * 60000, channel: "private:peer-priya" },
@@ -138,7 +148,7 @@ function devOfficeSeed(): OfficeState | null {
     ],
     events: [{ id: "e1", title: "Product standup", date: today }],
     meetings: [
-      { id: "mt1", title: "Q2 roadmap review", startAt: new Date(now + 45 * 60000).toISOString(), durationMin: 30,
+      { id: "mt1", title: "Q2 roadmap review", startAt: new Date(now + 8 * 60000).toISOString(), durationMin: 30,
         description: "Finalize the deck before the client demo.", link: "https://meet.example.com/q2-review",
         organizer: "Priya Nair", organizerId: "peer-priya", inviteeIds: ["peer-me", "peer-alex"],
         inviteeNames: ["Jones Peter", "Alex Morgan"], status: "invited",
@@ -182,19 +192,32 @@ export function loadOffice(): OfficeState {
   try { return parseOffice(localStorage.getItem(OFFICE_KEY)); } catch { return emptyOffice; }
 }
 
-/** Persist, pruning inline media oldest-first if storage is full. */
+/** Persist, pruning inline media oldest-first only as far as needed
+ *  if storage is full (newest attachments survive longest). */
 export function saveOffice(s: OfficeState): boolean {
   try { localStorage.setItem(OFFICE_KEY, JSON.stringify(s)); return true; } catch { /* prune below */ }
-  const pruned: OfficeState = {
+  // Media carriers oldest-first; strip in quarters so a slightly
+  // over-quota state keeps most of its recent media.
+  const carriers = s.chat
+    .filter((m) => m.attachment?.dataUrl || m.voice)
+    .sort((a, b) => a.at - b.at)
+    .map((m) => m.id);
+  const strip = (ids: Set<string>, pictures: boolean): OfficeState => ({
     ...s,
-    chat: s.chat.map((m) => ({
+    chat: s.chat.map((m) => (ids.has(m.id) ? {
       ...m,
       attachment: m.attachment ? { ...m.attachment, dataUrl: undefined } : undefined,
       voice: undefined,
-    })),
-    presence: Object.fromEntries(Object.entries(s.presence).map(([k, v]) => [k, { ...v, picture: undefined }])),
-  };
-  try { localStorage.setItem(OFFICE_KEY, JSON.stringify(pruned)); return true; } catch { return false; }
+    } : m)),
+    presence: pictures
+      ? Object.fromEntries(Object.entries(s.presence).map(([k, v]) => [k, { ...v, picture: undefined }]))
+      : s.presence,
+  });
+  for (const frac of [0.25, 0.5, 0.75, 1]) {
+    const ids = new Set(carriers.slice(0, Math.ceil(carriers.length * frac)));
+    try { localStorage.setItem(OFFICE_KEY, JSON.stringify(strip(ids, frac === 1))); return true; } catch { /* strip more */ }
+  }
+  return false;
 }
 
 // ---- central store -------------------------------------------------------
@@ -304,6 +327,27 @@ export async function sendOffice(
   return reached;
 }
 
+/** Exponential backoff so offline retries never spin (5s..5min). */
+function backoff(item: OutboxItem): OutboxItem {
+  const attempts = (item.attempts ?? 0) + 1;
+  return { ...item, attempts, nextRetryAt: Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(attempts, 6)) };
+}
+
+/** Manual "retry now" for one queued message: clears backoff. */
+export function retryQueued(msgId: string): void {
+  updateOffice((s) => ({ ...s, outbox: s.outbox.map((o) => o.msgId === msgId ? { ...o, nextRetryAt: 0 } : o) }));
+}
+
+/** Delivery proof for one of my messages, for the info panel. */
+export function deliveryProof(m: ChatMsg, state: OfficeState): Array<{ label: string; at: number | null; done: boolean }> {
+  const queued = state.outbox.some((o) => o.msgId === m.id);
+  return [
+    { label: queued ? "Queued — sends when they reconnect" : "Sent", at: queued ? null : (m.sentAt ?? m.at), done: !queued },
+    { label: (m.deliveredBy ?? []).length ? `Delivered to ${(m.deliveredBy ?? []).length} system(s)` : "Delivered", at: m.deliveredAt ?? null, done: Boolean(m.deliveredAt || (m.deliveredBy ?? []).length) },
+    { label: (m.readBy ?? []).length ? `Read by ${(m.readBy ?? []).length} system(s)` : "Read", at: m.readAt ?? null, done: Boolean(m.readAt || (m.readBy ?? []).length) },
+  ];
+}
+
 /** Flush queued events to peers that are connected now. */
 export async function flushOutbox(connectedPeerIds: string[]): Promise<void> {
   const state = getOffice();
@@ -311,21 +355,22 @@ export async function flushOutbox(connectedPeerIds: string[]): Promise<void> {
   const remaining: OutboxItem[] = [];
   const sentMsgIds = new Set<string>();
   for (const item of state.outbox) {
+    if (item.nextRetryAt && item.nextRetryAt > Date.now()) { remaining.push(item); continue; }
     if (item.peerId === "*") {
       const n = await sendOfficeEvent(item.json);
       if (n > 0) { if (item.msgId) sentMsgIds.add(item.msgId); continue; }
-      remaining.push(item);
+      remaining.push(backoff(item));
     } else if (connectedPeerIds.includes(item.peerId)) {
       const n = await sendOfficeEvent(item.json, item.peerId);
       if (n > 0) { if (item.msgId) sentMsgIds.add(item.msgId); continue; }
-      remaining.push(item);
+      remaining.push(backoff(item));
     } else remaining.push(item);
   }
   if (remaining.length !== state.outbox.length) {
     updateOffice((s) => ({
       ...s,
       outbox: remaining,
-      chat: s.chat.map((m) => sentMsgIds.has(m.id) ? { ...m, queued: false } : m),
+      chat: s.chat.map((m) => sentMsgIds.has(m.id) ? { ...m, queued: false, sentAt: m.sentAt ?? Date.now() } : m),
     }));
   }
 }
@@ -337,6 +382,20 @@ export interface OfficeNotice { title: string; body?: string; kind: AlertKind; c
 function displayName(state: OfficeState, peerId: string, claimed?: unknown): string {
   return state.presence[peerId]?.name
     || (typeof claimed === "string" && claimed.trim() ? claimed.trim().slice(0, 64) : "System");
+}
+
+/**
+ * Canonical local channel for an inbound event. A private message
+ * is addressed by its sender as `private:<recipient id>`; locally
+ * the conversation is keyed by the other system, so it becomes
+ * `private:<sender id>`. The legacy sender-keyed form is accepted
+ * too. A channel naming a third system is spoofed -> null.
+ */
+export function inboundChannel(raw: unknown, peerId: string, myId: string): string | null {
+  const ch = String(raw ?? "desk");
+  if (ch === "desk" || ch.startsWith("group:")) return ch;
+  if (ch === `private:${myId}` || ch === `private:${peerId}`) return `private:${peerId}`;
+  return null;
 }
 
 /**
@@ -376,30 +435,41 @@ export function applyOfficeEvent(
         const g = ev.group as Group | undefined;
         if (!g || !Array.isArray(g.memberIds) || !g.memberIds.includes(identity.myId)) return s;
         if (!g.memberIds.includes(peerId)) return s; // creator must be a member
-        notice = { title: "Added to group", body: g.name, kind: "group", channel: `group:${g.id}`, refId: String(g.id) };
+        notice = { title: "Added to group", body: String(g.name ?? "Group").slice(0, 64), kind: "group", channel: `group:${g.id}`, refId: String(g.id) };
         const clean: Group = {
           id: String(g.id), name: String(g.name ?? "Group").slice(0, 64),
-          members: Array.isArray(g.members) ? g.members.map(String) : [],
-          memberIds: g.memberIds.map(String),
+          members: Array.isArray(g.members) ? g.members.map((m) => String(m).slice(0, 64)).slice(0, 64) : [],
+          memberIds: g.memberIds.map((m) => String(m).slice(0, 128)).slice(0, 64),
         };
         return s.groups.some((x) => x.id === clean.id)
           ? { ...s, groups: s.groups.map((x) => x.id === clean.id ? clean : x) }
           : { ...s, groups: [...s.groups, clean] };
       }
       case "chat": {
-        const ch = String(ev.channel ?? "desk");
+        const ch = inboundChannel(ev.channel, peerId, identity.myId);
+        if (!ch) return s;
         if (ch.startsWith("group:")) {
           const g = s.groups.find((x) => `group:${x.id}` === ch);
           if (!g || !(g.memberIds ?? []).includes(peerId)) return s;
-        } else if (ch.startsWith("private:")) {
-          if (ch !== `private:${peerId}`) return s; // sender is the other side
-        } else if (ch !== "desk") return s;
+        }
+        const att = ev.attachment as ChatAttachment | undefined;
+        const voi = ev.voice as ChatMsg["voice"];
+        const rep = ev.replyTo as ChatMsg["replyTo"];
         const msg: ChatMsg = {
-          id: String(ev.msgId ?? uid()), from, fromId: peerId,
-          text: String(ev.text ?? "").slice(0, 4000), at: Number(ev.at ?? Date.now()), channel: ch,
-          replyTo: ev.replyTo as ChatMsg["replyTo"],
-          attachment: ev.attachment as ChatMsg["attachment"],
-          voice: ev.voice as ChatMsg["voice"],
+          id: String(ev.msgId ?? uid()).slice(0, 128), from, fromId: peerId,
+          text: String(ev.text ?? "").slice(0, 4000),
+          at: Math.min(Number(ev.at ?? Date.now()) || Date.now(), Date.now() + 5 * 60000), channel: ch,
+          replyTo: rep && typeof rep.id === "string"
+            ? { id: rep.id.slice(0, 128), from: String(rep.from ?? "").slice(0, 64), text: String(rep.text ?? "").slice(0, 300) }
+            : undefined,
+          attachment: att && typeof att.name === "string"
+            ? { name: att.name.slice(0, 160), size: Math.max(0, Number(att.size ?? 0) || 0),
+                mime: String(att.mime ?? "").slice(0, 80),
+                dataUrl: typeof att.dataUrl === "string" && att.dataUrl.startsWith("data:") && att.dataUrl.length < 60_000 ? att.dataUrl : undefined }
+            : undefined,
+          voice: voi && typeof voi.dataUrl === "string" && voi.dataUrl.startsWith("data:audio/") && voi.dataUrl.length < 60_000
+            ? { dataUrl: voi.dataUrl, duration: Math.min(120, Math.max(0, Number(voi.duration ?? 0) || 0)) }
+            : undefined,
           forwarded: Boolean(ev.forwarded),
         };
         if (s.chat.some((m) => m.id === msg.id)) return s;
@@ -410,7 +480,12 @@ export function applyOfficeEvent(
         return { ...s, chat: [...s.chat.slice(-399), msg] };
       }
       case "typing": {
-        const ch = String(ev.channel ?? "desk");
+        const ch = inboundChannel(ev.channel, peerId, identity.myId);
+        if (!ch) return s;
+        if (ch.startsWith("group:")) {
+          const g = s.groups.find((x) => `group:${x.id}` === ch);
+          if (!g || !(g.memberIds ?? []).includes(peerId)) return s;
+        }
         return { ...s, typing: { ...(s.typing ?? {}), [ch]: { peerId, name: from, until: Date.now() + 3500 } } };
       }
       case "chat-react": case "chat-edit": case "chat-delete": case "chat-pin":
@@ -429,9 +504,20 @@ export function applyOfficeEvent(
           ...s,
           chat: s.chat.map((m) => {
             if (!ids.has(m.id)) return m;
+            // A peer may only touch messages in channels they belong
+            // to: private = the two participants, group = members.
+            const mch = m.channel ?? "desk";
+            if (mch.startsWith("private:") && mch !== `private:${peerId}` && m.fromId !== peerId) return m;
+            if (mch.startsWith("group:")) {
+              const g = s.groups.find((x) => `group:${x.id}` === mch);
+              if (!g || !(g.memberIds ?? []).includes(peerId)) return m;
+            }
+            // Read/delivered receipts only count from recipients,
+            // never from the message author themselves.
+            if ((type === "chat-read" || type === "chat-delivered") && m.fromId === peerId) return m;
             if (type === "chat-react") {
               const reactions = { ...(m.reactions ?? {}) };
-              const emoji = String(ev.emoji ?? "");
+              const emoji = String(ev.emoji ?? "").slice(0, 16); if (!emoji) return m;
               const who = new Set(reactions[emoji] ?? []);
               if (ev.on) who.add(peerId); else who.delete(peerId);
               if (who.size) reactions[emoji] = [...who]; else delete reactions[emoji];
@@ -441,15 +527,28 @@ export function applyOfficeEvent(
             if (type === "chat-edit") return m.fromId === peerId && !m.deleted ? { ...m, text: String(ev.text ?? m.text).slice(0, 4000), edited: true } : m;
             if (type === "chat-delete") return m.fromId === peerId ? { ...m, deleted: true, text: "", attachment: undefined, voice: undefined } : m;
             if (type === "chat-pin") return { ...m, pinned: Boolean(ev.on) };
-            if (type === "chat-read") return { ...m, readBy: [...new Set([...(m.readBy ?? []), peerId])], deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
-            return { ...m, deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
+            if (type === "chat-read") return { ...m, queued: false, readAt: m.readAt ?? Date.now(), deliveredAt: m.deliveredAt ?? Date.now(), readBy: [...new Set([...(m.readBy ?? []), peerId])], deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
+            return { ...m, queued: false, deliveredAt: m.deliveredAt ?? Date.now(), deliveredBy: [...new Set([...(m.deliveredBy ?? []), peerId])] };
           }),
         };
       }
       case "shared-task": {
         const task = ev.task as Task | undefined;
         if (!task?.id) return s;
-        const clean: Task = { ...task, shared: true, owner: from, ownerId: peerId };
+        const existingTask = s.tasks.find((t) => t.id === String(task.id));
+        // Never let a peer overwrite a private local task, or a
+        // shared task owned by someone else, by reusing its id.
+        if (existingTask && (!existingTask.shared || (existingTask.ownerId && existingTask.ownerId !== peerId))) return s;
+        const clean: Task = {
+          id: String(task.id).slice(0, 128),
+          title: String(task.title ?? "Task").slice(0, 200),
+          done: Boolean(task.done), shared: true, owner: from, ownerId: peerId,
+          priority: task.priority === "low" || task.priority === "high" ? task.priority : "medium",
+          due: typeof task.due === "string" ? task.due.slice(0, 40) : undefined,
+          assignee: typeof task.assignee === "string" ? task.assignee.slice(0, 64) : undefined,
+          assigneeId: typeof task.assigneeId === "string" ? task.assigneeId.slice(0, 128) : undefined,
+          completedAt: task.done ? Number(task.completedAt ?? Date.now()) : undefined,
+        };
         notice = { title: clean.done ? "Shared task completed" : "Shared task updated", body: clean.title, kind: "task", refId: `task:${clean.id}:${clean.done ? "done" : Date.now()}` };
         return s.tasks.some((t) => t.id === clean.id)
           ? { ...s, tasks: s.tasks.map((t) => t.id === clean.id ? { ...clean, assignee: t.assignee, assigneeId: t.assigneeId } : t) }
@@ -463,13 +562,15 @@ export function applyOfficeEvent(
         return { ...s, tasks: s.tasks.filter((t) => t.id !== id) };
       }
       case "board": {
-        const at = Number(ev.at ?? 0);
+        // Clamp: a far-future timestamp would poison last-writer-wins
+        // and block every later legitimate board update.
+        const at = Math.min(Number(ev.at ?? 0) || 0, Date.now() + 5 * 60000);
         if (at && (s.boardAt ?? 0) > at) return s; // last-writer-wins
         notice = { title: "Team board updated", body: from, kind: "board", refId: `board:${at || Date.now()}` };
         return { ...s, board: String(ev.text ?? "").slice(0, 4000), boardAt: at || Date.now(), boardFrom: from };
       }
       case "poll": {
-        const options = Array.isArray(ev.options) ? ev.options.map(String).slice(0, 6) : [];
+        const options = Array.isArray(ev.options) ? ev.options.map((o) => String(o).slice(0, 80)).slice(0, 6) : [];
         if (!options.length) return s;
         notice = { title: "New poll", body: String(ev.question ?? ""), kind: "poll", refId: `poll:${String(ev.pollId ?? "")}` };
         return { ...s, poll: { id: String(ev.pollId ?? uid()), question: String(ev.question ?? "").slice(0, 200), options, votes: {}, votesBy: {} } };
@@ -493,7 +594,7 @@ export function applyOfficeEvent(
           id: String(m.id), title: String(m.title ?? "Meeting").slice(0, 120),
           startAt: String(m.startAt ?? ""), durationMin: Math.min(480, Math.max(5, Number(m.durationMin ?? 30))),
           description: typeof m.description === "string" ? m.description.slice(0, 1000) : undefined,
-          link: typeof m.link === "string" && /^https?:\/\//.test(m.link) ? m.link.slice(0, 500) : undefined,
+          link: typeof m.link === "string" && /^https:\/\//.test(m.link) ? m.link.slice(0, 500) : undefined,
           organizer: from, organizerId: peerId,
           inviteeIds: m.inviteeIds.map(String), inviteeNames: Array.isArray(m.inviteeNames) ? m.inviteeNames.map(String) : [],
           status: "invited", notes: typeof m.notes === "string" ? m.notes.slice(0, 4000) : undefined,
@@ -504,7 +605,7 @@ export function applyOfficeEvent(
         return existing
           ? { ...s, meetings: s.meetings.map((x) => x.id === clean.id
               ? { ...clean, status: x.status === "cancelled" ? "cancelled" : x.status, notes: x.notes ?? clean.notes,
-                  history: [...x.history, { at: Date.now(), text: `${from} updated the meeting` }] } : x) }
+                  history: [...x.history, { at: Date.now(), text: `${from} updated the meeting` }].slice(-30) } : x) }
           : { ...s, meetings: [...s.meetings, clean] };
       }
       case "meeting-response": {
@@ -515,7 +616,7 @@ export function applyOfficeEvent(
         notice = { title: "Meeting response", body: `${from} ${response} ${existing.title}`, kind: "meeting", refId: `meeting-resp:${id}:${peerId}:${response}` };
         return { ...s, meetings: s.meetings.map((x) => x.id === id
           ? { ...x, responses: { ...(x.responses ?? {}), [peerId]: response },
-              history: [...x.history, { at: Date.now(), text: `${from} ${response}` }] } : x) };
+              history: [...x.history, { at: Date.now(), text: `${from} ${response}` }].slice(-30) } : x) };
       }
       case "meeting-cancel": {
         const id = String(ev.meetingId ?? "");
@@ -524,7 +625,7 @@ export function applyOfficeEvent(
         notice = { title: "Meeting cancelled", body: existing.title, kind: "meeting", refId: `meeting-cancel:${id}` };
         return { ...s, meetings: s.meetings.map((x) => x.id === id
           ? { ...x, status: "cancelled" as MeetingStatus,
-              history: [...x.history, { at: Date.now(), text: `${from} cancelled the meeting` }] } : x) };
+              history: [...x.history, { at: Date.now(), text: `${from} cancelled the meeting` }].slice(-30) } : x) };
       }
       case "music": return s; // handled by engine (media keys)
       default: return s;
@@ -641,18 +742,32 @@ export function buildDaySchedule(state: OfficeState, dayKey: string): DayItem[] 
   return items;
 }
 
-/** Days of a month that carry anything, for calendar dots. */
+/** Days of a month that carry anything, for calendar dots.
+ *  Single pass over items (was: full day-schedule rebuild per day). */
 export function monthDayKinds(state: OfficeState, year: number, month: number): Map<number, Set<DayItem["kind"]>> {
   const out = new Map<number, Set<DayItem["kind"]>>();
+  const add = (day: number, kind: DayItem["kind"]) => {
+    let set = out.get(day); if (!set) { set = new Set(); out.set(day, set); } set.add(kind);
+  };
+  const prefix = `${year}-${String(month + 1).padStart(2, "0")}-`;
+  const dayOfKey = (key?: string) => (key?.startsWith(prefix) ? Number(key.slice(8, 10)) : 0);
+  for (const e of state.events) { const d = dayOfKey(e.date); if (d) add(d, "event"); }
+  for (const t of state.tasks) { const d = dayOfKey(t.due); if (d) add(d, "task"); }
+  for (const m of state.meetings ?? []) {
+    if (m.status === "cancelled") continue;
+    const at = new Date(m.startAt);
+    if (Number.isFinite(at.getTime()) && at.getFullYear() === year && at.getMonth() === month) add(at.getDate(), "meeting");
+  }
   const days = new Date(year, month + 1, 0).getDate();
-  for (let d = 1; d <= days; d++) {
-    const key = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    const kinds = new Set(buildDaySchedule(state, key).map((i) => i.kind));
-    if (kinds.size) out.set(d, kinds);
+  for (const r of state.reminders) {
+    if (r.enabled === false) continue;
+    for (let d = 1; d <= days; d++) {
+      const key = `${prefix}${String(d).padStart(2, "0")}`;
+      if (reminderOnDay(r, key) !== null) add(d, "reminder");
+    }
   }
   return out;
 }
-
 
 // ---- smart capture + scheduling intelligence ---------------------------
 
@@ -680,13 +795,16 @@ export function parseQuickCapture(input: string, now: number, selectedDay?: stri
   const base = new Date(now);
   let day = selectedDay ? new Date(`${selectedDay}T00:00`) : new Date(base.getFullYear(), base.getMonth(), base.getDate());
   let explicitDay = Boolean(selectedDay);
-  if (/\btomorrow\b/.test(lower)) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1); explicitDay = true; }
+  const inDays = lower.match(/\bin\s+(\d{1,2})\s*(day|days|week|weeks)\b/);
+  if (inDays) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + Number(inDays[1]) * (/week/.test(inDays[2] ?? "") ? 7 : 1)); explicitDay = true; }
+  else if (/\btomorrow\b/.test(lower)) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1); explicitDay = true; }
   else if (/\btoday\b/.test(lower)) { day = new Date(base.getFullYear(), base.getMonth(), base.getDate()); explicitDay = true; }
   else {
     const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
     const di = days.findIndex((d) => new RegExp(`\\b${d}\\b`).test(lower));
     if (di >= 0) {
-      const add = (di - base.getDay() + 7) % 7;
+      // "next friday" always means the coming week's, never today.
+      const add = ((di - base.getDay() + 7) % 7) + (/\bnext\s+/.test(lower) ? 7 : 0);
       day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + add);
       explicitDay = true;
     }
@@ -694,7 +812,9 @@ export function parseQuickCapture(input: string, now: number, selectedDay?: stri
   let at: number | null = null;
   const rel = lower.match(/\bin\s+(\d{1,3})\s*(min|mins|minutes|hour|hours|hr|hrs)\b/);
   if (rel) at = now + Number(rel[1]) * (/hour|hr/.test(rel[2] ?? "") ? 3600000 : 60000);
-  const tm = lower.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) ?? lower.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  const tm = lower.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) ?? lower.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/)
+    ?? (/\bnoon\b/.test(lower) ? ["noon", "12", "0"] as unknown as RegExpMatchArray
+      : /\bmidnight\b/.test(lower) ? ["midnight", "0", "0"] as unknown as RegExpMatchArray : null);
   if (at === null && tm) {
     let hour = Number(tm[1]); const minute = Number(tm[2] ?? 0);
     if (tm[3] === "pm" && hour < 12) hour += 12;
@@ -716,6 +836,8 @@ export function parseQuickCapture(input: string, now: number, selectedDay?: stri
   text = text
     .replace(/\b(tomorrow|today|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, " ")
     .replace(/\bin\s+\d{1,3}\s*(min|mins|minutes|hour|hours|hr|hrs)\b/gi, " ")
+    .replace(/\bin\s+\d{1,2}\s*(day|days|week|weeks)\b/gi, " ")
+    .replace(/\b(next|noon|midnight)\b/gi, " ")
     .replace(/\bfor\s+\d{1,3}\s*(min|mins|minutes|hour|hours)\b/gi, " ")
     .replace(/\b\d{1,2}(?::\d{2})?\s*(am|pm)\b/gi, " ")
     .replace(/\b([01]?\d|2[0-3]):[0-5]\d\b/g, " ")
@@ -739,10 +861,19 @@ export function meetingConflicts(state: OfficeState, start: number, durationMin:
 }
 
 /** First free slot at/after `from` for `durationMin`, inside
- *  09:00–20:00 local days, skipping conflicting meetings. */
+ *  09:00–20:00 local days. Busy intervals are sorted once and swept
+ *  (was: full conflict rescan + sort per candidate), and the result
+ *  is aligned to a 5-minute boundary. */
 export function nextFreeSlot(state: OfficeState, from: number, durationMin: number, excludeId?: string): number {
-  let start = Math.ceil(from / 300000) * 300000;
-  for (let guard = 0; guard < 500; guard++) {
+  const busy = (state.meetings ?? [])
+    .filter((m) => m.id !== excludeId && m.status !== "cancelled" && m.status !== "declined")
+    .map((m) => { const a = new Date(m.startAt).getTime(); return [a, a + m.durationMin * 60000] as const; })
+    .filter(([a, b]) => Number.isFinite(a) && b > from)
+    .sort((x, y) => x[0] - y[0]);
+  const align = (t: number) => Math.ceil(t / 300000) * 300000;
+  let start = align(from);
+  let i = 0;
+  for (let guard = 0; guard < 10000; guard++) {
     const d = new Date(start);
     const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9, 0).getTime();
     const dayEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 20, 0).getTime();
@@ -751,35 +882,55 @@ export function nextFreeSlot(state: OfficeState, from: number, durationMin: numb
       start = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 9, 0).getTime();
       continue;
     }
-    const clash = meetingConflicts(state, start, durationMin, excludeId)[0];
-    if (!clash) return start;
-    start = new Date(clash.startAt).getTime() + clash.durationMin * 60000;
+    while (i < busy.length && (busy[i]?.[1] ?? 0) <= start) i++;
+    const clash = busy[i];
+    if (!clash || clash[0] >= start + durationMin * 60000) return start;
+    start = align(clash[1]);
   }
   return start;
 }
 
 // ---- reminders -----------------------------------------------------------
 
-/** Next state of a reminder after it fires at `now`. */
+/** Next state of a reminder after it fires at `now`.
+ *  Interval repeats keep their schedule phase (every 15 min from
+ *  09:00 stays on :00/:15/:30/:45 even if one fires late) instead
+ *  of drifting by the lateness; daily/weekly use calendar arithmetic
+ *  so the local time-of-day survives DST changes. */
 export function advanceReminder(r: Reminder, now: number): Reminder {
   const base = new Date(r.at).getTime();
-  const next = (ms: number) => new Date(Math.max(base, now) + ms).toISOString();
+  const from = Number.isFinite(base) ? base : now;
+  const stepDays = (days: number) => {
+    const d = new Date(from);
+    do { d.setDate(d.getDate() + days); } while (d.getTime() <= now);
+    return d.toISOString();
+  };
   switch (r.repeat ?? "none") {
-    case "interval": return { ...r, at: next((r.everyMinutes ?? 60) * 60000), snoozeUntil: undefined };
-    case "daily": return { ...r, at: next(86400000), snoozeUntil: undefined };
-    case "weekly": return { ...r, at: next(7 * 86400000), snoozeUntil: undefined };
+    case "interval": {
+      const step = Math.max(1, r.everyMinutes ?? 60) * 60000;
+      const k = Math.max(1, Math.floor((now - from) / step) + 1);
+      return { ...r, at: new Date(from + k * step).toISOString(), snoozeUntil: undefined };
+    }
+    case "daily": return { ...r, at: stepDays(1), snoozeUntil: undefined };
+    case "weekly": return { ...r, at: stepDays(7), snoozeUntil: undefined };
     case "weekdays": {
-      let t = Math.max(base, now) + 86400000;
-      while ([0, 6].includes(new Date(t).getDay())) t += 86400000;
-      return { ...r, at: new Date(t).toISOString(), snoozeUntil: undefined };
+      const d = new Date(from);
+      do { d.setDate(d.getDate() + 1); } while (d.getTime() <= now || [0, 6].includes(d.getDay()));
+      return { ...r, at: d.toISOString(), snoozeUntil: undefined };
     }
     default: return { ...r, enabled: false, snoozeUntil: undefined };
   }
 }
 
+/** Earliest due reminder (not merely the first in list order). */
 export function dueReminder(state: OfficeState, now: number): Reminder | undefined {
-  return state.reminders.find((r) =>
-    r.enabled !== false && r.at && new Date(r.snoozeUntil ?? r.at).getTime() <= now);
+  let best: Reminder | undefined; let bestAt = Infinity;
+  for (const r of state.reminders) {
+    if (r.enabled === false || !r.at) continue;
+    const at = new Date(r.snoozeUntil ?? r.at).getTime();
+    if (Number.isFinite(at) && at <= now && at < bestAt) { best = r; bestAt = at; }
+  }
+  return best;
 }
 
 /** Snooze never pulls a future reminder earlier. */
@@ -839,6 +990,116 @@ export function pushAlert(title: string, body?: string,
       notice: { title, body, at: Date.now() },
     };
   });
+}
+
+
+// ---- smart day + live activity + privacy --------------------------------
+
+export interface SmartDay {
+  headline: string; nextAction: string;
+  freeGapMin: number | null; overloaded: boolean; focusSuggestionMin: number;
+  top: UpcomingItem[];
+}
+
+/** One calm read of today: next action, biggest free gap before
+ *  20:00, overload warning and a right-sized focus block. */
+export function buildSmartDay(state: OfficeState, now: number): SmartDay {
+  const upcoming = buildUpcoming(state, now).filter((i) => i.at !== Number.MAX_SAFE_INTEGER);
+  const dayEnd = new Date(now); dayEnd.setHours(20, 0, 0, 0);
+  const meetings = (state.meetings ?? [])
+    .filter((m) => m.status !== "cancelled" && m.status !== "declined")
+    .map((m) => ({ start: new Date(m.startAt).getTime(), end: new Date(m.startAt).getTime() + m.durationMin * 60000 }))
+    .filter((m) => m.end > now && m.start < dayEnd.getTime())
+    .sort((a, b) => a.start - b.start);
+  let cursor = now; let freeGapMin = 0;
+  for (const m of meetings) {
+    freeGapMin = Math.max(freeGapMin, Math.floor((Math.max(cursor, m.start) - cursor) / 60000) > 0 ? Math.floor((m.start - cursor) / 60000) : 0);
+    cursor = Math.max(cursor, m.end);
+  }
+  freeGapMin = Math.max(freeGapMin, Math.floor((dayEnd.getTime() - cursor) / 60000));
+  const openTasks = state.tasks.filter((t) => !t.done).length;
+  const overdue = upcoming.filter((i) => i.overdue).length;
+  const overloaded = meetings.length >= 5 || overdue >= 3 || openTasks >= 10;
+  const next = upcoming.find((i) => !i.overdue) ?? upcoming[0];
+  const focusSuggestionMin = freeGapMin >= 50 ? 50 : freeGapMin >= 25 ? 25 : freeGapMin >= 10 ? 10 : 0;
+  return {
+    headline: overloaded ? "Heavy day — protect one focus block"
+      : next ? `Next: ${next.title}` : "All clear — plan one good block",
+    nextAction: overdue ? `Clear ${overdue} overdue item${overdue === 1 ? "" : "s"} first`
+      : next ? `${next.kind} · ${new Date(next.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+      : "Add a task or meeting with quick add",
+    freeGapMin: freeGapMin > 0 ? freeGapMin : null,
+    overloaded, focusSuggestionMin,
+    top: upcoming.slice(0, 3),
+  };
+}
+
+export interface LiveActivity {
+  kind: "focus" | "meeting" | "reminder";
+  title: string; detail: string; progress: number; endsAt: number;
+}
+
+/** The one thing the notch should show live right now (Apple-style
+ *  live activity): running focus, meeting in progress / starting,
+ *  or a reminder due within 5 minutes. Null = stay hidden. */
+export function liveActivity(state: OfficeState, now: number): LiveActivity | null {
+  if (state.focusEndsAt && state.focusEndsAt > now) {
+    const total = 25 * 60000;
+    const left = state.focusEndsAt - now;
+    return { kind: "focus", title: "Focus", detail: `${Math.ceil(left / 60000)} min left`,
+      progress: Math.min(1, Math.max(0, 1 - left / total)), endsAt: state.focusEndsAt };
+  }
+  for (const m of state.meetings ?? []) {
+    if (m.status === "cancelled" || m.status === "declined") continue;
+    const start = new Date(m.startAt).getTime(); const end = start + m.durationMin * 60000;
+    if (start - now <= 10 * 60000 && end > now) {
+      return { kind: "meeting", title: m.title,
+        detail: start > now ? `starts in ${Math.max(1, Math.ceil((start - now) / 60000))} min` : `${Math.ceil((end - now) / 60000)} min left`,
+        progress: start > now ? 0 : Math.min(1, (now - start) / (m.durationMin * 60000)), endsAt: end };
+    }
+  }
+  const due = state.reminders
+    .filter((r) => r.enabled !== false)
+    .map((r) => ({ r, at: new Date(r.snoozeUntil ?? r.at).getTime() }))
+    .filter((x) => x.at > now && x.at - now <= 5 * 60000)
+    .sort((a, b) => a.at - b.at)[0];
+  if (due) return { kind: "reminder", title: due.r.title,
+    detail: `in ${Math.max(1, Math.ceil((due.at - now) / 60000))} min`, progress: 0, endsAt: due.at };
+  return null;
+}
+
+/** Append to the local audit trail (actions only, never content). */
+export function recordAudit(action: string, detail?: string): void {
+  updateOffice((s) => ({ ...s, auditTrail: [{ at: Date.now(), action, detail }, ...(s.auditTrail ?? [])].slice(0, 100) }));
+}
+
+const hex = (buf: ArrayBuffer) =>
+  [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function pinDigest(pin: string, salt: string, rounds: number): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(`driftpad:${salt}`), iterations: rounds },
+    key, 256);
+  return hex(bits);
+}
+/** Salted, iterated PIN hash (v2). A bare SHA-256 of a 4-digit PIN
+ *  reverses instantly from local storage; salt + PBKDF2 100k rounds make
+ *  offline guessing expensive, and unlock throttling (PrivacyLock)
+ *  stops online guessing. */
+export async function hashPin(pin: string): Promise<string> {
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)).buffer as ArrayBuffer);
+  return `v2:${salt}:100000:${await pinDigest(pin, salt, 100000)}`;
+}
+/** Verify against v2 or legacy (pre-salt) hashes. `upgrade` is true
+ *  when a legacy hash matched and should be re-stored as v2. */
+export async function verifyPin(pin: string, stored: string): Promise<{ ok: boolean; upgrade: boolean }> {
+  if (stored.startsWith("v2:")) {
+    const [, salt, roundsRaw, want] = stored.split(":");
+    const rounds = Math.min(600_000, Math.max(1, Number(roundsRaw) || 100000));
+    return { ok: (await pinDigest(pin, salt ?? "", rounds)) === want, upgrade: false };
+  }
+  const legacy = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`driftpad:${pin}`)));
+  return { ok: legacy === stored, upgrade: legacy === stored };
 }
 
 /** Identity for this system from the UI snapshot. */
