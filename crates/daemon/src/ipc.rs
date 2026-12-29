@@ -182,6 +182,7 @@ pub struct MonitorSummary {
 /// Structured response returned by the daemon over local IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     /// Request rejected due to invalid bearer token.
     Unauthorized,
