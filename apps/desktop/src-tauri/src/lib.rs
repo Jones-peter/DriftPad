@@ -1805,13 +1805,13 @@ fn mascot_reminder_close(app: AppHandle) {
 /// Island shortcut: bring the main window forward.
 #[tauri::command]
 fn island_open_main(app: AppHandle, tab: Option<String>) {
-    if let Some(tab) = tab.as_deref() {
-        if matches!(
+    if let Some(tab) = tab.as_deref()
+        && matches!(
             tab,
             "home" | "chat" | "people" | "workdesk" | "transfers" | "settings"
-        ) {
-            let _ = app.emit_to("main", "driftpad://open-tab", tab.to_owned());
-        }
+        )
+    {
+        let _ = app.emit_to("main", "driftpad://open-tab", tab.to_owned());
     }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
